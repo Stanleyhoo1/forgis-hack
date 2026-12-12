@@ -212,9 +212,20 @@ class TestFallbackCalibrationAndRanking(unittest.TestCase):
             self.assertAlmostEqual(grip.actual_mm_to_command_m(75.0), 0.0810, places=4)
             self.assertAlmostEqual(grip.delta_m(41.0), 0.008, places=4)
             runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
-            # the closed pink tips (32 mm under the TCP) exactly min_floor_clearance_m over the 0.020 floor
-            self.assertAlmostEqual(runner.safe_grasp_z_m(0.0, 0.0), 0.020 + runner.min_floor_clearance_m
-                                   + FINGERTIP_BELOW_TCP_M, places=9)
+            # Calibrated gripper.json targets mid-block (+2.5 mm) at w_block while clamping actual tips at
+            # close_stop >= +1.0 mm and actual tips at preopen >= +5.0 mm over the 0.020 m floor.
+            gz_cal = runner.safe_grasp_z_m(0.0, 0.0)
+            w_stop = runner.close_stop_actual_mm()
+            w_pre = runner.preopen_actual_mm()
+            self.assertGreaterEqual(gz_cal - FINGERTIP_BELOW_TCP_M + grip.delta_m(w_stop), 0.020 + 0.001 - 1e-9)
+            self.assertGreaterEqual(gz_cal - FINGERTIP_BELOW_TCP_M + grip.delta_m(w_pre), 0.020 + 0.005 - 1e-9)
+            # Legacy uncalibrated gripper still keeps closed pink tips >= min_floor_clearance_m over the floor
+            legacy_runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=GripperCalibration(), dry_run_motions=True)
+            self.assertAlmostEqual(
+                legacy_runner.safe_grasp_z_m(0.0, 0.0),
+                0.020 + legacy_runner.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M,
+                places=9,
+            )
 
     def test_rank_candidates_prefers_newly_appeared_and_needed(self) -> None:
         prev = [BlockDetection("blue", 300, 240, 1200, 0.0, (280, 220, 40, 40))]
@@ -1495,41 +1506,58 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         for mm in (46.5, 40.9, 6.0):
             self.assertAlmostEqual(gc.actual_mm_for_reading_m(gc.reading_m_for_actual_mm(mm)), mm, places=2)
 
-        # Per-colour flat grasp widths & pre-open commands (~83 mm RS PRO, ~77-78 mm WTN 4)
+        # Per-colour flat grasp widths, pre-open commands, and partial close-stop commands
+        # (beige unified with WTN 4 40.9 mm; unknown/None defaults to RS PRO 46.5 mm)
         fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
-        for color, exp_w, exp_po, exp_cmd in (
-            ("blue", 46.5, 60.5, 0.0835),
-            ("black", 46.5, 60.5, 0.0835),
-            ("grey", 40.9, 54.9, 0.0779),
-            ("gray", 40.9, 54.9, 0.0779),
-            ("beige", 46.5, 60.5, 0.0835),
-            (None, 46.5, 60.5, 0.0835),
+        for color, exp_w, exp_po, exp_cmd, exp_stop, exp_stop_cmd in (
+            ("blue", 46.5, 60.5, 0.0835, 39.5, 0.0616),
+            ("black", 46.5, 60.5, 0.0835, 39.5, 0.0616),
+            ("beige", 40.9, 54.9, 0.0779, 33.9, 0.0562),
+            ("grey", 40.9, 54.9, 0.0779, 33.9, 0.0562),
+            ("gray", 40.9, 54.9, 0.0779, 33.9, 0.0562),
+            (None, 46.5, 60.5, 0.0835, 39.5, 0.0616),
         ):
             with self.subTest(color=color):
                 self.assertAlmostEqual(fb.grasp_width_mm_for_color(color), exp_w, places=2)
                 self.assertAlmostEqual(fb.preopen_actual_mm(color), exp_po, places=2)
                 self.assertAlmostEqual(fb.preopen_command_m(color), exp_cmd, places=4)
+                self.assertAlmostEqual(fb.close_stop_actual_mm(color), exp_stop, places=2)
+                self.assertAlmostEqual(fb.close_stop_command_m(color), exp_stop_cmd, places=4)
 
-        # safe_grasp_z_m with flat widths still enforces closed-tip >= min_floor_clearance_m (5 mm)
+        # Calibrated safe_grasp_z_m compensates 2F-140 delta(w): tips hit +2.5 mm at w_block (mid of 5.1/6.1 mm
+        # flat blocks), stay >= +1.0 mm at close_stop on a miss, and stay >= +5.0 mm at preopen on descent!
         cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
         cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
-        for w_mm in (46.5, 40.9):
+        fz = fc.z_at(cx, cy)
+        for color, w_mm in (("blue", 46.5), ("beige", 40.9)):
             gz = fb.safe_grasp_z_m(cx, cy, width_mm=w_mm)
-            self.assertGreaterEqual(gz - FINGERTIP_BELOW_TCP_M, fc.z_at(cx, cy) + fb.min_floor_clearance_m - 1e-9)
+            tips_at_blk = (gz - FINGERTIP_BELOW_TCP_M) + gc.delta_m(w_mm) - fz
+            tips_at_stop = (gz - FINGERTIP_BELOW_TCP_M) + gc.delta_m(fb.close_stop_actual_mm(color)) - fz
+            tips_at_pre = (gz - FINGERTIP_BELOW_TCP_M) + gc.delta_m(fb.preopen_actual_mm(color)) - fz
+            self.assertAlmostEqual(tips_at_blk, 0.0025, places=4)
+            self.assertGreaterEqual(tips_at_stop, 0.0010 - 1e-6)
+            self.assertGreaterEqual(tips_at_pre, 0.0050 - 1e-6)
 
-        # Calibrated check_grasp_width: RS PRO (~69 mm) & WTN 4 (~63 mm) pass; empty (<19 mm) & double fail
+        # Calibrated check_grasp_width: RS PRO (~69.2 mm) & WTN 4/beige (~63.0 mm) pass; close-stop misses
+        # (~61.5 mm RS PRO & ~56.0 mm WTN 4/beige), RS PRO width on beige, empty (<19 mm), and double FAIL!
         ok_rs, msg_rs = cal_check_grasp_width(0.0692, gripper_calib=gc, color="blue")
+        ok_rs_miss, _ = cal_check_grasp_width(gc.reading_m_for_actual_mm(39.5), gripper_calib=gc, color="blue")
         ok_wtn, msg_wtn = cal_check_grasp_width(0.0630, gripper_calib=gc, color="grey")
         ok_beige_wtn, _ = cal_check_grasp_width(0.0630, gripper_calib=gc, color="beige")
+        ok_beige_miss, _ = cal_check_grasp_width(gc.reading_m_for_actual_mm(33.9), gripper_calib=gc, color="beige")
+        ok_beige_rs_too_wide, _ = cal_check_grasp_width(0.0692, gripper_calib=gc, color="beige")
         ok_edge, msg_edge = cal_check_grasp_width(0.0245, gripper_calib=gc)
         ok_empty1, msg_e1 = cal_check_grasp_width(0.0159, gripper_calib=gc)
         ok_empty2, msg_e2 = cal_check_grasp_width(0.0185, gripper_calib=gc)
         ok_dbl, msg_dbl = cal_check_grasp_width(0.0800, gripper_calib=gc)
         self.assertTrue(ok_rs, msg_rs)
         self.assertIn("single_flat", msg_rs)
+        self.assertFalse(ok_rs_miss)
         self.assertTrue(ok_wtn, msg_wtn)
         self.assertIn("single_flat", msg_wtn)
         self.assertTrue(ok_beige_wtn)
+        self.assertFalse(ok_beige_miss)
+        self.assertFalse(ok_beige_rs_too_wide)
         self.assertTrue(ok_edge, msg_edge)
         self.assertFalse(ok_empty1)
         self.assertIn("empty", msg_e1)
@@ -1776,7 +1804,8 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
 
                     def gripper_move(self, width, force) -> dict:
                         self.gripper_cmds.append(float(width))
-                        self.width = exp_held_m if width <= gc.empty_close_m + 1e-4 else float(width)
+                        # Stall at held block width when closing below block width (force-limited partial close)
+                        self.width = exp_held_m if width <= exp_held_m else float(width)
                         return {"width": self.width}
 
                     def gripper_open(self) -> dict:
@@ -1810,6 +1839,9 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 self.assertTrue(res.ok, res.reason)
                 # Pre-open used per-colour calibrated command (~83.5 mm blue, ~77.9 mm grey)
                 self.assertAlmostEqual(cell.gripper_cmds[0], exp_cmd_m, places=4)
+                # Grasp close used force-limited partial close_stop_command_m (NOT empty_close_m!)
+                self.assertAlmostEqual(cell.gripper_cmds[1], fb.close_stop_command_m(color), places=4)
+                self.assertGreater(cell.gripper_cmds[1], gc.empty_close_m + 0.030)
                 # Release descent + post-release lift both executed via segmented IK move_j over kit_above
                 self.assertGreaterEqual(len(cell.kit_move_j_calls), 6)
                 # Ended back up at kit_above transit height
@@ -1891,7 +1923,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 return "move_j ok"
 
             def gripper_move(self, width, force) -> dict:
-                self.width = 0.0692 if width <= gc.empty_close_m + 1e-4 else float(width)
+                self.width = 0.0692 if width <= 0.0680 else float(width)
                 return {"width": self.width}
 
             def gripper_open(self) -> dict:
@@ -2248,6 +2280,112 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             fdets = detect_blocks(fimg)
             self.assertEqual(len(fdets), 1, f"failed area scaling at {fw}x{fh}: {fdets}")
             self.assertEqual(fdets[0].color, "black")
+
+    def test_flat_block_kinematic_arc_grasp_descend_close_stop_and_lift_on_real_configs(self) -> None:
+        from cell_api import CellError
+        from forgis import fk
+        from forgis.cell import MoveRefused
+        from forgis.fallback_pick import check_grasp_width as cal_check_grasp_width
+        from forgis.ik_move import solve_pose_ik
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        sa_quat = list(poses["source_above"]["tcp_pose"][3:7])
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+        sb = fc.source_bin
+        cx = 0.5 * (sb.x_min + sb.x_max)
+        cy = 0.5 * (sb.y_min + sb.y_max)
+
+        class _RefusingCell:
+            def __init__(self, q0: np.ndarray, width_m: float) -> None:
+                self.q = q0.copy()
+                self.width = float(width_m)
+                self.move_j_calls = 0
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "position": self.q.tolist(),
+                    "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                    "moving": False,
+                }
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def move_l(self, *_a, **_kw) -> str:
+                raise CellError(ur_refusal)
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                self.q = np.asarray(joints, dtype=float).copy()
+                self.move_j_calls += 1
+                return "ok"
+
+        fb0 = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        above_z = fb0._effective_transit_z_m()
+
+        for color, exp_w_blk, exp_w_stop in (("blue", 46.5, 39.5), ("beige", 40.9, 33.9)):
+            with self.subTest(color=color):
+                w_blk = fb0.grasp_width_mm_for_color(color)
+                w_pre = fb0.preopen_actual_mm(color)
+                w_stop = fb0.close_stop_actual_mm(color)
+                self.assertAlmostEqual(w_blk, exp_w_blk, places=2)
+                self.assertAlmostEqual(w_stop, exp_w_stop, places=2)
+                rd_held = gc.reading_m_for_actual_mm(w_blk)
+                rd_miss = gc.reading_m_for_actual_mm(w_stop)
+                self.assertTrue(cal_check_grasp_width(rd_held, gripper_calib=gc, color=color)[0])
+                self.assertFalse(cal_check_grasp_width(rd_miss, gripper_calib=gc, color=color)[0])
+
+                # Check across bin corners + centre on real tilted bin floor
+                for dx, dy in ((0.0, 0.0), (-0.04, -0.04), (0.04, 0.04)):
+                    x, y = cx + dx, cy + dy
+                    gz = fb0.safe_grasp_z_m(x, y, width_mm=w_blk)
+                    gquat, wok, why = fb0.select_grasp_quat(
+                        x, y, gz, sa_quat, opening_mm=w_pre, current_wrist3_rad=float(q_sa[5])
+                    )
+                    self.assertTrue(wok, why)
+                    q_above = solve_pose_ik(q_sa, [x, y, above_z] + gquat, max_joint_jump_rad=2.5)
+
+                    # 1. Pre-open _guarded_descend succeeds via IK fallback (actual tips >= 5 mm)
+                    c_desc = _RefusingCell(q_above, gc.reading_m_for_actual_mm(w_pre))
+                    fb_desc = FallbackPolicyRunner(cell=c_desc, estop_cell=c_desc, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                    fb_desc._guarded_descend([x, y, gz], gquat, threading.Event(), opening_mm=w_pre, color=color)
+                    self.assertAlmostEqual(float(fk.fk(c_desc.q)[2, 3]), gz, places=3)
+                    self.assertGreaterEqual(c_desc.move_j_calls, 2)
+
+                    # 2. lift_straight_up succeeds BOTH after held grasp (+2.5 mm tips) AND close-stop miss (+1.3 mm tips)
+                    q_at_grasp = c_desc.q.copy()
+                    for w_read in (rd_held, rd_miss):
+                        c_up = _RefusingCell(q_at_grasp, w_read)
+                        fb_up = FallbackPolicyRunner(cell=c_up, estop_cell=c_up, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                        fb_up.lift_straight_up(0.25)
+                        self.assertAlmostEqual(float(fk.fk(c_up.q)[2, 3]), above_z, places=3)
+
+                # 3. Negative safety checks: < 5 mm actual pre-open descent AND < 1 mm close-stop lift MUST refuse!
+                gz_c = fb0.safe_grasp_z_m(cx, cy, width_mm=w_blk)
+                gquat_c, _, _ = fb0.select_grasp_quat(
+                    cx, cy, gz_c, sa_quat, opening_mm=w_pre, current_wrist3_rad=float(q_sa[5])
+                )
+                q_ab_c = solve_pose_ik(q_sa, [cx, cy, above_z] + gquat_c, max_joint_jump_rad=2.5)
+                c_low_desc = _RefusingCell(q_ab_c, gc.reading_m_for_actual_mm(w_pre))
+                fb_ld = FallbackPolicyRunner(cell=c_low_desc, estop_cell=c_low_desc, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                with self.assertRaises(MoveRefused):
+                    fb_ld._guarded_descend([cx, cy, gz_c - 0.002], gquat_c, threading.Event(), opening_mm=w_pre, color=color)
+
+                q_sub1 = solve_pose_ik(q_ab_c, [cx, cy, gz_c - 0.001] + gquat_c, max_joint_jump_rad=1.5)
+                c_low_lift = _RefusingCell(q_sub1, rd_miss)
+                fb_ll = FallbackPolicyRunner(cell=c_low_lift, estop_cell=c_low_lift, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                with self.assertRaises(MoveRefused):
+                    fb_ll.lift_straight_up(0.25)
+
+                # Closed empty tips (0 mm actual) at flat grasp_z have negative clearance -> refused by lift_straight_up!
+                q_at_gz = solve_pose_ik(q_ab_c, [cx, cy, gz_c] + gquat_c, max_joint_jump_rad=1.5)
+                c_empty_lift = _RefusingCell(q_at_gz, gc.empty_close_m)
+                fb_el = FallbackPolicyRunner(cell=c_empty_lift, estop_cell=c_empty_lift, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                with self.assertRaises(MoveRefused):
+                    fb_el.lift_straight_up(0.25)
 
 
 if __name__ == "__main__":

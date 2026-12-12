@@ -520,21 +520,21 @@ class TestMoveLWithIKFallback(unittest.TestCase):
         sb = fc.source_bin
         cx = 0.5 * (sb.x_min + sb.x_max)
         cy = 0.5 * (sb.y_min + sb.y_max)
-        grasp_z = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)  # +5.0 mm closed tips above bin floor (~0.0205 m TCP)
+        # Closed-tip +5.0 mm pose above bin floor (tests zero-rise 5 mm scripted margin)
+        closed_5mm_z = fc.z_at(cx, cy) + 0.005 + _tool.FINGERTIP_BELOW_TCP_M
 
-        # Solve real grasp configuration at (cx, cy, grasp_z) with Y-aligned vertical orientation
         from forgis.ik_move import _R_to_quat_xyzw
 
         q_down_y = _R_to_quat_xyzw(np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])).tolist()
-        q_grasp = solve_pose_ik(REFUSED_Q_RAD, [cx, cy, grasp_z] + q_down_y, max_joint_jump_rad=math.pi)
+        q_closed_5mm = solve_pose_ik(REFUSED_Q_RAD, [cx, cy, closed_5mm_z] + q_down_y, max_joint_jump_rad=math.pi)
         lift_target = [cx, cy, fb._effective_transit_z_m()] + q_down_y
 
-        # Default (min_fingertip_floor_m=None): strict 10 mm fk.check_batch refuses +5 mm grasp_z
+        # Default (min_fingertip_floor_m=None): strict 10 mm fk.check_batch refuses +5 mm closed tips
         with self.assertRaises(MoveRefused):
-            plan_segmented_ik_path(q_grasp, lift_target, monotonic_z_dir="up", floor=fk_floor)
+            plan_segmented_ik_path(q_closed_5mm, lift_target, monotonic_z_dir="up", floor=fk_floor)
 
-        # Opt-in min_fingertip_floor_m=0.005: succeeds lifting from real grasp_z (+5 mm) up to transit_z!
-        cell_lift = FakeCell(q_grasp, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
+        # Opt-in min_fingertip_floor_m=0.005 (zero tip rise): succeeds lifting from +5 mm closed tips up to transit_z!
+        cell_lift = FakeCell(q_closed_5mm, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
         res_lift = move_l_with_ik_fallback(
             cell_lift,
             lift_target,
@@ -547,11 +547,82 @@ class TestMoveLWithIKFallback(unittest.TestCase):
         self.assertGreaterEqual(len(cell_lift.move_j_calls), 5)
         self.assertAlmostEqual(float(fk.fk(cell_lift.q)[2, 3]), fb._effective_transit_z_m(), places=3)
 
-        # Even if caller passes min_fingertip_floor_m=0.001 (below 5 mm), strictly clamped to >= 5 mm -> refuses +2 mm!
+        # With zero tip rise, min_fingertip_floor_m=0.001 is STILL clamped >= 5 mm -> refuses +2 mm closed tips!
         too_low_z = fc.z_at(cx, cy) + 0.002 + _tool.FINGERTIP_BELOW_TCP_M
-        q_low = solve_pose_ik(q_grasp, [cx, cy, too_low_z] + q_down_y, max_joint_jump_rad=0.5)
+        q_low = solve_pose_ik(q_closed_5mm, [cx, cy, too_low_z] + q_down_y, max_joint_jump_rad=0.5)
         with self.assertRaises(MoveRefused):
             plan_segmented_ik_path(q_low, lift_target, floor=fk_floor, min_fingertip_floor_m=0.001, workspace_x_m=ws_x)
+
+        # Opt-in calibrated gripper_tip_rise_m for real flat-block safe_grasp_z_m (RS PRO 46.5 & WTN 4 40.9):
+        q_above = solve_pose_ik(q_closed_5mm, lift_target, max_joint_jump_rad=math.pi)
+        for color in ("blue", "beige"):
+            w_blk = fb.grasp_width_mm_for_color(color)
+            w_pre = fb.preopen_actual_mm(color)
+            w_stop = fb.close_stop_actual_mm(color)
+            gz = fb.safe_grasp_z_m(cx, cy, width_mm=w_blk)
+            d_pre = gc.delta_m(w_pre)
+            d_stop = gc.delta_m(w_stop)
+
+            # Pre-open descent succeeds (>= 5 mm actual tips) with gripper_tip_rise_m=delta(preopen)
+            plan_desc = plan_segmented_ik_path(
+                q_above,
+                [cx, cy, gz] + q_down_y,
+                monotonic_z_dir="down",
+                floor=fk_floor,
+                min_fingertip_floor_m=0.005,
+                workspace_x_m=ws_x,
+                gripper_tip_rise_m=d_pre,
+            )
+            self.assertGreaterEqual(len(plan_desc.joint_waypoints), 3)
+
+            # Descent 2 mm lower (actual tips < 5 mm) is REFUSED even if min_fingertip_floor_m=0.001 is passed!
+            with self.assertRaises(MoveRefused):
+                plan_segmented_ik_path(
+                    q_above,
+                    [cx, cy, gz - 0.002] + q_down_y,
+                    monotonic_z_dir="down",
+                    floor=fk_floor,
+                    min_fingertip_floor_m=0.001,
+                    workspace_x_m=ws_x,
+                    gripper_tip_rise_m=d_pre,
+                )
+
+            # Monotonic-up lift from close-stop (>= 1 mm actual tips) PASSES; < 1 mm actual tips is REFUSED!
+            q_grasp = np.asarray(plan_desc.joint_waypoints[-1], dtype=float)
+            plan_up = plan_segmented_ik_path(
+                q_grasp,
+                lift_target,
+                monotonic_z_dir="up",
+                floor=fk_floor,
+                min_fingertip_floor_m=0.001,
+                workspace_x_m=ws_x,
+                gripper_tip_rise_m=d_stop,
+            )
+            self.assertGreaterEqual(len(plan_up.joint_waypoints), 3)
+
+            q_sub_1mm = solve_pose_ik(q_grasp, [cx, cy, gz - 0.001] + q_down_y, max_joint_jump_rad=0.5)
+            with self.assertRaises(MoveRefused):
+                plan_segmented_ik_path(
+                    q_sub_1mm,
+                    lift_target,
+                    monotonic_z_dir="up",
+                    floor=fk_floor,
+                    min_fingertip_floor_m=0.001,
+                    workspace_x_m=ws_x,
+                    gripper_tip_rise_m=d_stop,
+                )
+
+        # gripper_tip_rise_m outside [0.0, 0.013] or non-finite is strictly rejected
+        for bad_rise in (-0.001, 0.014, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                plan_segmented_ik_path(
+                    q_closed_5mm,
+                    lift_target,
+                    floor=fk_floor,
+                    min_fingertip_floor_m=0.005,
+                    workspace_x_m=ws_x,
+                    gripper_tip_rise_m=bad_rise,
+                )
 
         # Real reject_above (x = +0.5433 m > fk.WORKSPACE_X_M[1] = 0.45) release descent & lift
         poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
