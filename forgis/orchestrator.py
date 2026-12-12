@@ -479,6 +479,7 @@ def check_servo_speed_fence(
 
 
 HOVER_TCP_Z_M = (0.08, 0.16)  # run 2's 13 stage-1 demos hold their final hover at TCP z 0.089-0.146 m (FK)
+HOVER_MAX_TILT_DEG = 10.0  # fallback_pick's MAX_WALL_TILT_DEG: a more tilted hover makes the grasp's descent refuse
 STAGE1_HANDOVERS = ("pause", "hover")
 
 
@@ -539,6 +540,7 @@ class LiveCellPolicyRunner:
         camera_views: dict[str, Any] | None = None,
         stage1_handover: str = "pause",
         hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
+        hover_max_tilt_deg: float = HOVER_MAX_TILT_DEG,
         hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
         stop_and_go: bool = False,
         stop_and_go_steps: int = 16,
@@ -553,6 +555,7 @@ class LiveCellPolicyRunner:
         # the named block centred in cam2; run 2's demos pause mid-approach (9/13 would stop 16-59 % of the way).
         self.stage1_handover = stage1_handover
         self.hover_tcp_z_m = (float(hover_tcp_z_m[0]), float(hover_tcp_z_m[1]))
+        self.hover_max_tilt_deg = float(hover_max_tilt_deg)
         self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -1109,6 +1112,15 @@ class LiveCellPolicyRunner:
         lo, hi = self.hover_tcp_z_m
         if len(tcp) < 3 or not lo <= tcp[2] <= hi:
             return False, f"TCP z {tcp[2]:.3f} m outside hover {lo}-{hi} m" if len(tcp) >= 3 else "no TCP pose"
+        if len(tcp) < 7:
+            return False, "no TCP orientation"
+        qx, qy, qz, qw = (float(v) for v in tcp[3:7])
+        n2 = qx * qx + qy * qy + qz * qz + qw * qw
+        if not n2 > 0.0:
+            return False, "bad TCP orientation"
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, 2.0 * (qx * qx + qy * qy) / n2 - 1.0))))
+        if tilt > self.hover_max_tilt_deg:
+            return False, f"tool tilted {tilt:.1f} deg from straight down (max {self.hover_max_tilt_deg:g})"
         frame = obs.get("images", {}).get("cam2")
         if frame is None:
             return False, "no cam2 frame"

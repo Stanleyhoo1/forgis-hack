@@ -46,8 +46,8 @@ def test_hover_target_centred_finds_a_small_block_like_the_inspector():
 class _Cell:
     """Moves 0.1 rad on joint 0 over its first states, then holds still at TCP z `z`."""
 
-    def __init__(self, z):
-        self.z, self.n = z, 0
+    def __init__(self, z, quat=(1, 0, 0, 0)):
+        self.z, self.quat, self.n = z, list(quat), 0
 
     def capabilities(self):
         return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
@@ -55,7 +55,7 @@ class _Cell:
     def state(self):
         self.n += 1
         q = [min(0.1, 0.02 * self.n), 0, 0, 0, 0, 0]
-        return {"position": q, "tcp_pose": [0.3, 0.5, self.z, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+        return {"position": q, "tcp_pose": [0.3, 0.5, self.z, *self.quat], "mode": "ready", "stamp": 1.0}
 
     def gripper_state(self):
         return {"width": 0.138}
@@ -76,9 +76,9 @@ class _Cell:
         return "ok"
 
 
-def run(z, handover, check=None):
+def run(z, handover, check=None, quat=(1, 0, 0, 0)):
     runner = LiveCellPolicyRunner(
-        cell=_Cell(z), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        cell=_Cell(z, quat), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
         fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
         stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check)
     return runner.run_stage1(PROMPT, threading.Event())
@@ -93,6 +93,23 @@ def run(z, handover, check=None):
 ])
 def test_stage1_handover(z, handover, check, ok):
     res = run(z, handover, check)
+    assert res.ok == ok, res.reason
+    assert ok or res.error_kind == "timeout"
+
+
+def _tilted(deg):
+    """Tool straight down (180 deg about x), then tilted `deg` back about x."""
+    half = np.radians(180 - deg) / 2
+    return (float(np.sin(half)), 0.0, 0.0, float(np.cos(half)))
+
+
+@pytest.mark.parametrize("quat,ok", [
+    (_tilted(5), True),
+    (_tilted(15), False),   # past fallback_pick's 10 deg wall-tilt limit: the grasp would refuse, so no handover
+    ((), False),            # no orientation in the TCP pose
+])
+def test_hover_handover_needs_the_tool_near_vertical(quat, ok):
+    res = run(0.12, "hover", lambda f, p: (True, "c"), quat=quat)
     assert res.ok == ok, res.reason
     assert ok or res.error_kind == "timeout"
 
