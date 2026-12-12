@@ -76,11 +76,11 @@ class _Cell:
         return "ok"
 
 
-def run(z, handover, check=None, quat=(1, 0, 0, 0)):
+def run(z, handover, check=None, quat=(1, 0, 0, 0), **kw):
     runner = LiveCellPolicyRunner(
         cell=_Cell(z, quat), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
         fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
-        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check)
+        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check, **kw)
     return runner.run_stage1(PROMPT, threading.Event())
 
 
@@ -112,6 +112,23 @@ def test_hover_handover_needs_the_tool_near_vertical(quat, ok):
     res = run(0.12, "hover", lambda f, p: (True, "c"), quat=quat)
     assert res.ok == ok, res.reason
     assert ok or res.error_kind == "timeout"
+
+
+@pytest.mark.parametrize("z,misses,calls,why", [
+    (0.12, 2, 2, "settled at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
+    (0.12, 0, None, "stage 1 timeout reached"),    # 0: wait for the timeout
+    (0.30, 2, 0, "stage 1 timeout reached"),       # pauses above the band don't count
+])
+def test_settled_hover_misses_hand_to_scripted(z, misses, calls, why):
+    n = {"k": 0}
+
+    def wrong_block(_f, _p):
+        n["k"] += 1
+        return False, "beige block centred in cam2, want blue"
+
+    res = run(z, "hover", wrong_block, hover_max_misses=misses)
+    assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
+    assert calls is None or n["k"] == calls
 
 
 def test_rejects_unknown_handover():
