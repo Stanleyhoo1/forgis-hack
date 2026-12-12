@@ -311,16 +311,20 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
   **Never tune on it.**
 
 ### 5.3 Gate rules (in `kit_state`)
-- **Decision (Stanley, Sat 18:35): flip every block unless a defect is already visible.** Why: the audit (§5.1)
-  found 1 of the 7 known defects visible only on the closed side (a scratch), and blocks land on the side they're
-  dropped on, so one look never covers both faces.
-- **REJECT without flipping:** a defect is already visible on the face that is up (anomaly ≥ τ, outline broken, or
-  the inspector says not intact). Saves the flip.
-- **Otherwise flip, whichever face is up:** grasp → staging pad: tilt the claw ~100-110° so the block leans past its
-  edge, release 1-2 cm above the pad (it lands on its other face) → inspect → grasp again → KIT or REJECT.
+- **Decision (Stanley, Sat 20:33; replaces 18:35's "flip every block"): classify a block only with its OPEN side
+  seen.** Why: on the cell (blue, 3 good blocks, τ leaving one block out) the inspector catches missing metal
+  (1.40× τ) and a broken outline (1.41× τ) from the open side, but the closed-side scratch (the audit's one
+  closed-side-only defect, §5.1) scores 0.37-0.48× τ even with its closed side facing the camera: cam2 can't see it
+  at the hover, and can't get much closer (it sits 16 cm above the TCP). Flipping every block would cost
+  ~1.5-2 min per kit and catch nothing extra. **The scratched block is an accepted, documented miss.**
+- **Lying open side up:** inspect → KIT or REJECT. No flip.
+- **Lying closed side up:** a defect already visible (broken outline, crack) → REJECT without flipping. Otherwise
+  flip, whatever the colour: grasp → staging pad: tilt the claw ~115-120° so the block leans well past its edge,
+  release as low as the gripper allows (hand test: near vertical = 50/50, well past = nearly always) → inspect the
+  open side → grasp again → KIT or REJECT.
 - **KIT** only if all of these hold:
-  - **both faces were seen clean** (the one that was up, then the other after the flip);
-  - anomaly < τ on each face;
+  - **the open side was seen clean**;
+  - anomaly < τ;
   - the outline is OK;
   - colour confident and still needed.
 - **SKIP (no grasp; choose a new target):**
