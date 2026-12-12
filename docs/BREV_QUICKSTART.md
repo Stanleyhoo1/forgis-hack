@@ -92,6 +92,8 @@ cd ~/forgis-hack && echo "$DATA_ROOT $GR00T_DIR $FLORA_DIR"     # all three must
 gcloud auth activate-service-account --key-file ~/.config/forgis/team_key.json
 gcloud storage ls "$GCS_SRC" | head                             # GCS_SRC=gs://hackathon-nvidia/UR12e_2
 ```
+- The bucket also holds the organisers' 9-11 Dec test episodes. Don't train on them: run pipeline.sh with
+  `GCS_EXCLUDE='^(\.store_check/|UR12e_2-2026120|UR12e_2-2026121[01]-)'`.
 
 ### A5. Start the Flora download (in the background; it resumes if interrupted)
 **[rev]** Pick one:

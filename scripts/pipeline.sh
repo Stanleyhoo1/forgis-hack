@@ -4,7 +4,9 @@
 #   GCS_SRC=gs://<bucket>/<path> GR00T_DIR=~/Isaac-GR00T FLORA_DIR=~/Flora scripts/pipeline.sh <work dir> [launch_finetune args]
 #
 # Steps (each logged to <work>/pipeline_status.json; SKIP="3 4" skips steps by number):
-#   1 gcloud storage rsync of $GCS_SRC (episodes) and $SKILLS_SRC (skill logs) into <work>/episodes, <work>/skills
+#   1 gcloud storage rsync of $GCS_SRC (episodes) and $SKILLS_SRC (skill logs) into <work>/episodes, <work>/skills;
+#     GCS_EXCLUDE: a Python regex of paths under $GCS_SRC not to sync, e.g. the organisers' test episodes on UR12e_2:
+#     GCS_EXCLUDE='^(\.store_check/|UR12e_2-2026120|UR12e_2-2026121[01]-)'
 #   2 convert: a whole-episode copy for Flora (<work>/whole) and the HOLDOUT newest episodes as <work>/heldout
 #   3 Flora: Rewarder on new episodes (score < FLORA_MIN dropped, agreement with our outcomes), Captioner (annotation)
 #   4 Cosmos Transfer: runs $TRANSFER_CMD <work> if set (its output dataset in $TRANSFER_DATASET)
@@ -40,7 +42,8 @@ trap 'note state=failed failed_step="${CURRENT:-?}"' ERR
 note started="$(date -Iseconds)" run_dir="$RUN" state=running
 CURRENT=1; if ! skip 1; then
   step 1 rsync
-  gcloud storage rsync -r "${GCS_SRC:?set GCS_SRC to the gs:// path of the episodes}" "$EPISODES"
+  EXCLUDE_ARGS=(); [ -n "${GCS_EXCLUDE:-}" ] && EXCLUDE_ARGS=(--exclude "$GCS_EXCLUDE")
+  gcloud storage rsync -r "${EXCLUDE_ARGS[@]}" "${GCS_SRC:?set GCS_SRC to the gs:// path of the episodes}" "$EPISODES"
   [ -n "${SKILLS_SRC:-}" ] && gcloud storage rsync -r "$SKILLS_SRC" "$SKILLS"
 fi
 note episodes="$(find "$EPISODES" -name episode.json | wc -l)"
