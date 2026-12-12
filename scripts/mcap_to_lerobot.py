@@ -74,7 +74,7 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, next_j
 
     next_joints[k] is step k's action target (default: joints[k + 1], last step held). A step is still when its action
     moves every joint slower than still_rad_s. The pause is the first run of at least min_s still steps, after the arm
-    has moved moved_rad in total and before the gripper first closes past half.
+    has moved moved_rad away from its start and before the gripper first closes past half.
     """
     if len(joints) < 3:
         return None
@@ -82,7 +82,7 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, next_j
         next_joints = np.vstack([joints[1:], joints[-1:]])
     step = np.max(np.abs(next_joints - joints), axis=1)  # (N,) fastest joint move of each step's action
     speed = step * fps
-    travelled = np.concatenate([[0.0], np.cumsum(step[:-1])])
+    travelled = np.max(np.abs(joints - joints[0]), axis=1)  # displacement, so encoder jitter never adds up
     closes = np.flatnonzero(gripper > 0.5)
     stop = closes[0] if len(closes) else len(joints)
     need = max(2, int(round(min_s * fps)))
