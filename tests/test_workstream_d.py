@@ -1,0 +1,930 @@
+"""Unit and integration tests for Workstream D (PLAN.md §2.2: KitStateManager, Inspector, Orchestrator, Fallback, UI).
+
+Run with standard library unittest (or pytest if installed):
+    python -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from forgis.tool import FINGERTIP_BELOW_TCP_M, FINGERTIP_FROM_TOOL0_M
+from forgis.fallback_pick import (
+    DEFAULT_TABLE_Z_M,
+    BinFootprint,
+    BlockDetection,
+    FallbackPolicyRunner,
+    FisheyeCalibration,
+    FloorConfig,
+    GripperCalibration,
+    WorkspaceBox,
+    detect_blocks,
+    rank_candidates,
+)
+from forgis.inspector import (
+    CompositeInspector,
+    CosmosReason2Inspector,
+    MockInspector,
+    classify_color_hsv,
+    detect_torn_rows,
+    parse_vlm_json,
+    repair_torn_rows,
+)
+from forgis.kit_state import (
+    STAGE1_PROMPT,
+    InspectionVerdict,
+    KitStateManager,
+    RouteDecision,
+    check_grasp_width,
+    parse_instruction,
+    stage1_prompt,
+    stage2_prompt,
+)
+from forgis.orchestrator import (
+    DataEngineRecorder,
+    DryRunPolicyRunner,
+    KittingOrchestrator,
+    LiveCellPolicyRunner,
+    Stage,
+    check_servo_speed_fence,
+    ur12e_nominal_tcp_xyz,
+)
+from forgis.ui import start_server
+
+
+class TestInstructionParserAndPrompts(unittest.TestCase):
+    def test_standard_instruction_and_light_aliases(self) -> None:
+        inst = parse_instruction("2 blue, 2 black, 1 beige")
+        self.assertEqual(inst.counts, {"blue": 2, "black": 2, "beige": 1})
+        self.assertEqual(inst.warnings, ())
+
+        # PLAN.md §2.2 item 3: grey, gray, cream, white, ivory -> beige
+        for alias in ("grey", "gray", "cream", "white", "ivory"):
+            parsed = parse_instruction(f"2 blue, 2 black, 1 {alias}")
+            self.assertEqual(parsed.counts["beige"], 1, f"alias {alias} did not map to beige")
+
+    def test_beige_inventory_warning(self) -> None:
+        inst = parse_instruction("2 blue, 1 black, 2 beige")
+        self.assertTrue(any("beige" in w.lower() for w in inst.warnings))
+
+    def test_wrong_total_rejected(self) -> None:
+        for bad in ("2 blue, 2 black", "", "5 purple"):
+            with self.assertRaises(ValueError):
+                parse_instruction(bad)
+
+    def test_canonical_stage1_and_stage2_prompts(self) -> None:
+        self.assertEqual(stage1_prompt("blue", True), "approach and inspect the blue terminal block")
+        self.assertEqual(stage1_prompt("blue", False), STAGE1_PROMPT)
+        self.assertEqual(stage2_prompt("beige", RouteDecision.KIT),
+                         "pick the beige terminal block and place it in the kit tray")
+        self.assertEqual(stage2_prompt("black", RouteDecision.REJECT),
+                         "pick the black terminal block and place it in the reject bin")
+        self.assertIsNone(stage2_prompt("blue", RouteDecision.SKIP))
+
+
+class TestKitStateGateAndGrasp(unittest.TestCase):
+    def test_section_5_3_gate_rules(self) -> None:
+        km = KitStateManager("2 blue, 2 black, 1 beige", min_confidence=0.85, require_open_face=True)
+
+        # Open face intact needed -> KIT
+        v_good = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.9, anomaly_threshold=2.4, outline_ok=True)
+        self.assertEqual(km.decide(v_good).decision, RouteDecision.KIT)
+
+        # Closed face on non-scarce blue -> SKIP (no grasp)
+        v_closed_blue = InspectionVerdict("blue", True, 0.95, face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_blue).decision, RouteDecision.SKIP)
+
+        # Closed face on scarce beige -> FLIP (up to 3 tries, then REJECT)
+        v_closed_beige = InspectionVerdict("beige", True, 0.95, face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_beige, flip_count=0).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_beige, flip_count=3).decision, RouteDecision.REJECT)
+
+        # Uncertain scarce beige -> SECOND_LOOK on attempt 1, then REJECT on attempt 2
+        v_uncertain_beige = InspectionVerdict("beige", True, 0.72, face="open", outline_ok=True)
+        self.assertEqual(km.decide(v_uncertain_beige, attempt=1).decision, RouteDecision.SECOND_LOOK)
+        self.assertEqual(km.decide(v_uncertain_beige, attempt=2).decision, RouteDecision.REJECT)
+
+        # Anomaly >= tau -> REJECT; outline_ok=False -> REJECT
+        v_anom = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=2.8, anomaly_threshold=2.4, outline_ok=True)
+        self.assertEqual(km.decide(v_anom).decision, RouteDecision.REJECT)
+        v_out = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.5, anomaly_threshold=2.4, outline_ok=False)
+        self.assertEqual(km.decide(v_out).decision, RouteDecision.REJECT)
+
+        # Short clock visibly defective -> SKIP without grasp (unless judge dropped)
+        v_def = InspectionVerdict("black", False, 0.95, "missing screw", face="open")
+        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=False).decision, RouteDecision.SKIP)
+        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=True).decision, RouteDecision.REJECT)
+
+    def test_per_grasp_type_width_bands(self) -> None:
+        self.assertFalse(check_grasp_width(0.0148, grasp_type="pinch")[0])   # empty
+        self.assertTrue(check_grasp_width(0.0205, grasp_type="pinch")[0])    # on-edge 18-23 mm
+        self.assertFalse(check_grasp_width(0.0560, grasp_type="pinch")[0])   # wrong grasp band
+        self.assertTrue(check_grasp_width(0.0560, grasp_type="flat_rs")[0])  # RS PRO ~56 mm
+        self.assertTrue(check_grasp_width(0.0510, grasp_type="flat_wtn")[0]) # WTN 4 ~51 mm
+
+
+class TestInspector(unittest.TestCase):
+    def test_composite_inspector_explainer_does_not_reject_without_vote(self) -> None:
+        img = np.full((64, 64, 3), (200, 90, 20), dtype=np.uint8)
+        ok, buf = cv2.imencode(".jpg", img)
+        self.assertTrue(ok)
+        raw_jpg = buf.tobytes()
+
+        good_defect_fn = lambda _bgr: {"color": "blue", "intact": True, "confidence": 0.96, "face": "open", "outline_ok": True}
+
+        class _RejectingExplainer:
+            def inspect(self, _: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", False, 0.80, "looks glossy", source="cosmos-reason2")
+
+        # Without vote: Cosmos writes explanation only, does NOT override defect_fn's intact=True
+        comp_no_vote = CompositeInspector(defect_fn=good_defect_fn, explainer=_RejectingExplainer(), cosmos_has_vote=False)
+        v1 = comp_no_vote.inspect(raw_jpg)
+        self.assertTrue(v1.intact)
+        self.assertIn("glossy", v1.explanation)
+
+        # With vote enabled (after §5.3 gate): Cosmos reject vote takes effect
+        comp_vote = CompositeInspector(defect_fn=good_defect_fn, explainer=_RejectingExplainer(), cosmos_has_vote=True)
+        v2 = comp_vote.inspect(raw_jpg)
+        self.assertFalse(v2.intact)
+
+        # Fail-closed when defect_fn is missing
+        comp_missing = CompositeInspector(defect_fn=None)
+        self.assertFalse(comp_missing.inspect(raw_jpg).intact)
+
+    def test_hsv_and_vlm_json_and_torn_rows(self) -> None:
+        for expected, bgr_color in (("blue", (210, 95, 25)), ("black", (28, 30, 32)), ("beige", (155, 198, 222))):
+            img = np.full((120, 120, 3), bgr_color, dtype=np.uint8)
+            img[:25, :] = (255, 255, 255)
+            self.assertEqual(classify_color_hsv(img)[0], expected)
+
+        parsed = parse_vlm_json('<think>ok</think>```json\n{"color":"black","intact":false,"confidence":0.9}\n```')
+        self.assertFalse(parsed["intact"])
+
+        y = np.linspace(40, 200, 160, dtype=np.uint8)[:, None]
+        clean = np.repeat(np.repeat(y, 200, axis=1)[..., None], 3, axis=2)
+        self.assertEqual(int(np.count_nonzero(detect_torn_rows(clean))), 0)
+        torn = clean.copy()
+        torn[80:90:2] = 250
+        torn[81:90:2] = 15
+        rep, n_fixed = repair_torn_rows(torn)
+        self.assertGreaterEqual(n_fixed, 10)
+        self.assertLess(float(np.mean(np.abs(rep[80:90].astype(np.float32) - clean[80:90].astype(np.float32)))), 8.0)
+
+
+class TestFallbackCalibrationAndRanking(unittest.TestCase):
+    def test_cam2_fisheye_and_tilted_floor_plane(self) -> None:
+        calib = FisheyeCalibration.load()
+        tcp_pose = [-0.19, 0.68, 0.45, 1.0, 0.0, 0.0, 0.0]
+        floor = FloorConfig(plane_abc=(0.01, -0.005, 0.010))
+        hit = calib.pixel_to_plane_base(1024, 768, 2048, 1536, tcp_pose, floor=floor)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit[2], floor.z_at(hit[0], hit[1]), places=5)
+
+    def test_width_map_delta_w_and_grasp_z(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "floor.json"
+            gp = Path(td) / "gripper.json"
+            fp.write_text(json.dumps({"plane_abc": [0.0, 0.0, 0.020]}), encoding="utf-8")
+            gp.write_text(json.dumps({
+                "width_map": [[0, 0.0148], [50, 0.0588], [75, 0.0810]],
+                "delta_w_m": [[0, 0.0], [41, 0.008], [75, 0.018]],
+            }), encoding="utf-8")
+            floor = FloorConfig.load(fp)
+            grip = GripperCalibration.load(gp)
+            self.assertAlmostEqual(grip.actual_mm_to_command_m(75.0), 0.0810, places=4)
+            self.assertAlmostEqual(grip.delta_m(41.0), 0.008, places=4)
+            runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
+            # the closed pink tips (32 mm under the TCP) exactly min_floor_clearance_m over the 0.020 floor
+            self.assertAlmostEqual(runner.safe_grasp_z_m(0.0, 0.0), 0.020 + runner.min_floor_clearance_m
+                                   + FINGERTIP_BELOW_TCP_M, places=9)
+
+    def test_rank_candidates_prefers_newly_appeared_and_needed(self) -> None:
+        prev = [BlockDetection("blue", 300, 240, 1200, 0.0, (280, 220, 40, 40))]
+        curr = [
+            BlockDetection("blue", 302, 241, 1200, 0.0, (280, 220, 40, 40)),   # already present
+            BlockDetection("black", 500, 240, 1200, 0.0, (480, 220, 40, 40)),  # newly dropped by judge!
+        ]
+        ranked = rank_candidates(curr, needed_colors=("blue",), prev_detections=prev)
+        self.assertTrue(ranked[0].newly_appeared)
+        self.assertEqual(ranked[0].color, "black")
+
+
+class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
+    def test_per_stage_learned_fallback_and_skill_log_recording(self) -> None:
+        learned_runner = DryRunPolicyRunner(step_delay_s=0.01, fail_stage1_indices={0})
+        scripted_runner = DryRunPolicyRunner(step_delay_s=0.01, miss_grasp_indices={0})
+        script = [
+            InspectionVerdict("blue", True, 0.96, face="open"),   # miss grasp -> retry
+            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 1/2
+            InspectionVerdict("blue", True, 0.96, face="closed"), # non-scarce closed -> SKIP
+            InspectionVerdict("beige", True, 0.95, face="closed"),# scarce closed -> FLIP
+            InspectionVerdict("beige", True, 0.95, face="open"),  # beige 1/1
+            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 2/2
+            InspectionVerdict("black", False, 0.92, "crack", face="open"), # REJECT
+            InspectionVerdict("black", True, 0.95, face="open"),  # black 1/2
+            InspectionVerdict("black", True, 0.95, face="open"),  # black 2/2 -> COMPLETE
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            recorder = DataEngineRecorder(cell=None, skill_log_dir=td)
+            orch = KittingOrchestrator(
+                runner=learned_runner,
+                fallback_runner=scripted_runner,
+                inspector=MockInspector(script=script, delay_s=0.0),
+                stage1_mode="learned",
+                stage2_mode="scripted",
+                instruction="2 blue, 2 black, 1 beige",
+                recorder=recorder,
+            )
+            self.assertTrue(orch.start())
+            orch.wait(timeout=5.0)
+            snap = orch.snapshot()
+            self.assertEqual(snap["stage"], Stage.COMPLETE.value)
+            self.assertEqual(snap["kit"]["placed"], {"blue": 2, "black": 2, "beige": 1})
+            self.assertEqual(snap["kit"]["skipped"], 1)
+            self.assertEqual(snap["kit"]["flipped"], 1)
+            self.assertEqual(snap["kit"]["rejected"], 1)
+            self.assertGreaterEqual(snap["recoveries"], 2)  # stage1_fallback + missed_grasp
+
+            # Verify PR #1 compatible skills.jsonl files were written
+            logs = sorted(Path(td).glob("*.skills.jsonl"))
+            self.assertGreaterEqual(len(logs), 5)
+            first_line = json.loads(logs[0].read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(set(first_line.keys()), {"skill", "stage", "start", "end", "prompt"})
+            self.assertEqual(first_line["stage"], 1)
+
+    def test_fk_violation_drops_batch_and_estops(self) -> None:
+        class _FakeCell:
+            def __init__(self) -> None:
+                self.servo_called = False
+                self.stopped = False
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [0, 0, 0.4, 0, 0, 0, 1], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def gripper_move(self, _w, _f):
+                return {}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo(self, _t, _p):
+                self.servo_called = True
+            def servo_stop(self):
+                self.stopped = True
+                return "ok"
+            def stop(self):
+                self.stopped = True
+                return "ok"
+
+        fake = _FakeCell()
+        runner = LiveCellPolicyRunner(
+            cell=fake,
+            policy_fn=lambda obs, task: (np.zeros((16, 6)), 0.0),
+            fk_checker=lambda _pos: (False, "fingertip z below floor"),
+        )
+        res = runner.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_kind, "fk_violation")
+        self.assertFalse(fake.servo_called)
+        self.assertTrue(fake.stopped)
+
+    def test_ui_stage_modes_pipeline_status_and_block_crops(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pstatus = Path(td) / "pipeline_status.json"
+            pstatus.write_text(json.dumps({
+                "state": "done", "step": 8, "step_name": "serve", "episodes": 120,
+                "flora": {"flora_scored": 120, "flora_dropped": 8, "flora_agreement": 0.94},
+                "checkpoint": "runs/run1/checkpoint-5000", "eval_mse": 0.0012, "eval_mae": 0.021,
+                "served": "yes", "updated": "2026-12-12T23:45:00Z",
+            }), encoding="utf-8")
+            orch = KittingOrchestrator(
+                runner=DryRunPolicyRunner(step_delay_s=0.01),
+                inspector=MockInspector(delay_s=0.0),
+                pipeline_status_path=pstatus,
+            )
+            server, _ = start_server(orch, host="127.0.0.1", port=0)
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                # Toggle stage1_mode via API
+                req = urllib.request.Request(
+                    f"{base}/api/stage_modes",
+                    data=json.dumps({"stage1_mode": "learned"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(json.loads(r.read())["stage1_mode"], "learned")
+
+                # Run and check block crop + pipeline_status
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/start", data=b"{}", method="POST"), timeout=5)
+                orch.wait(timeout=5.0)
+                with urllib.request.urlopen(f"{base}/api/state", timeout=5) as r:
+                    st = json.loads(r.read())
+                self.assertEqual(st["stage"], "complete")
+                self.assertEqual(st["pipeline_status"]["episodes"], 120)
+                self.assertTrue(st["kit"]["history"][0]["has_crop"])
+                with urllib.request.urlopen(f"{base}/api/block_crop/1.jpg", timeout=5) as r:
+                    self.assertEqual(r.read()[:2], b"\xff\xd8")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_safety_fixes_fingers_walls_lockfree_estop_and_servo_fence(self) -> None:
+        # 1. Dark Robotiq fingers in bottom 36% of cam2 are NEVER detected as black blocks
+        img = np.full((480, 640, 3), (150, 150, 150), dtype=np.uint8)
+        cv2.rectangle(img, (180, 340), (460, 470), (15, 15, 18), -1)  # dark fingers at bottom
+        self.assertEqual(detect_blocks(img), [])
+
+        # 2. Bin wall clearance refuses open-finger descent near bin walls
+        sb = BinFootprint(x_min=-0.40, x_max=0.0, y_min=0.45, y_max=0.75, wall_top_z_m=0.130)
+        runner = FallbackPolicyRunner(cell=None, floor=FloorConfig(source_bin=sb), dry_run_motions=True)
+        ok_center, _ = runner.check_bin_wall_clearance(-0.20, 0.60, 0.05)
+        ok_wall, _ = runner.check_bin_wall_clearance(-0.39, 0.60, 0.05)
+        ok_above, _ = runner.check_bin_wall_clearance(-0.39, 0.60, 0.25)
+        self.assertTrue(ok_center)
+        self.assertFalse(ok_wall)
+        self.assertTrue(ok_above)
+
+        # 3. Lock-free E-STOP finishes immediately (< 0.1 s) even while move_l blocks holding _cell_lock
+        release_move = threading.Event()
+
+        class _BlockingCell:
+            def __init__(self) -> None:
+                self.stop_called = False
+            def move_l(self, *_a, **_kw):
+                release_move.wait(timeout=2.0)
+            def stop(self):
+                self.stop_called = True
+                release_move.set()
+                return "stopped"
+
+        c_move = _BlockingCell()
+        c_estop = _BlockingCell()
+        fb = FallbackPolicyRunner(cell=c_move, estop_cell=c_estop, dry_run_motions=False)
+        t_move = threading.Thread(
+            target=lambda: fb._safe_move_l([-0.2, 0.6, 0.25], [1, 0, 0, 0], threading.Event(), check_walls=False),
+            daemon=True,
+        )
+        t_move.start()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        msg = fb.emergency_stop()
+        dt = time.monotonic() - t0
+        release_move.set()
+        t_move.join(timeout=1.0)
+        self.assertIn("stopped", msg)
+        self.assertTrue(c_estop.stop_called)
+        self.assertLess(dt, 0.15)
+
+        # 4. Built-in UR12e DH FK matches live UR12e_2 pose & servo speed fence catches jumps/overspeed
+        flange = ur12e_nominal_tcp_xyz(np.radians([4.0, -88.7, 90.7, -89.1, -88.8, 3.5]), tcp_z_m=0.0)
+        self.assertLess(float(np.linalg.norm(flange - np.array([-0.684, -0.225, 0.651]))), 0.01)
+        q0 = np.zeros(6)
+        self.assertFalse(check_servo_speed_fence([[0.25, 0, 0, 0, 0, 0]], q0, [0.1])[0])  # > 0.1 rad jump
+        self.assertFalse(check_servo_speed_fence([[0.05, 0, 0, 0, 0, 0], [0.15, 0, 0, 0, 0, 0]], q0, [0.2, 0.25])[0])  # 2 rad/s
+        self.assertTrue(check_servo_speed_fence([[0.02, 0, 0, 0, 0, 0], [0.04, 0, 0, 0, 0, 0]], q0, [0.1, 0.2])[0])
+
+    def test_yubo_safety_recheck_items_fail_closed_latch_and_no_diagonal_fallback(self) -> None:
+        class _ServoFakeCell:
+            def __init__(self) -> None:
+                self.servo_started = False
+                self.servo_called = False
+                self.stop_calls: list[str] = []
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [0, 0.6, 0.4, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def gripper_move(self, _w, _f):
+                return {}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo_start(self):
+                self.servo_started = True
+                return "ok"
+            def servo(self, _t, _p):
+                self.servo_called = True
+                return "ok"
+            def servo_stop(self):
+                self.stop_calls.append("servo_stop")
+                return "ok"
+            def stop(self):
+                self.stop_calls.append("stop")
+                return "ok"
+            def gripper_stop(self):
+                self.stop_calls.append("gripper_stop")
+                return "ok"
+            def move_l(self, *_a, **_kw):
+                return "ok"
+
+        # Item 5: learned servo fails CLOSED when forgis.fk is missing, AND auto-loads real forgis.fk.check_batch
+        # (which refuses every batch when config/floor.json is absent!).
+        fake = _ServoFakeCell()
+        r_no_fk = LiveCellPolicyRunner(cell=fake, policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0), require_forgis_fk=True)
+        # Real forgis/fk.py auto-loaded: refuses batch before cell.servo() because config/floor.json doesn't exist yet
+        self.assertIsNotNone(r_no_fk.fk_checker)
+        res_real_fk = r_no_fk.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_real_fk.ok)
+        self.assertEqual(res_real_fk.error_kind, "fk_violation")
+        self.assertFalse(fake.servo_called)
+        # Explicitly clearing fk_checker simulates missing forgis/fk.py -> refuses BEFORE servo_start()
+        fake_missing = _ServoFakeCell()
+        r_missing = LiveCellPolicyRunner(cell=fake_missing, policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0), require_forgis_fk=True)
+        r_missing.fk_checker = None
+        res_fk = r_missing.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_fk.ok)
+        self.assertEqual(res_fk.error_kind, "fk_missing")
+        self.assertFalse(fake_missing.servo_started)
+
+        # Medium 4: NaN policy output rejected BEFORE cell.servo(), servo_start() called, gripper_stop() called on E-STOP
+        fake2 = _ServoFakeCell()
+        r_nan = LiveCellPolicyRunner(
+            cell=fake2,
+            policy_fn=lambda o, t: (np.full((16, 6), np.nan), 0.0),
+            fk_checker=lambda _p: (True, "ok"),
+        )
+        res_nan = r_nan.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_nan.ok)
+        self.assertEqual(res_nan.error_kind, "invalid_policy_output")
+        self.assertTrue(fake2.servo_started)
+        self.assertFalse(fake2.servo_called)
+        self.assertIn("gripper_stop", fake2.stop_calls)
+
+        # Item 3: Stage-2 timeout returns ok=False (never ok=True!)
+        fake3 = _ServoFakeCell()
+        r_to = LiveCellPolicyRunner(
+            cell=fake3,
+            policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0),
+            fk_checker=lambda _p: (True, "ok"),
+            stage2_timeout_s=0.05,
+            every_s=0.01,
+        )
+        res_to = r_to.run_stage2("pick the blue terminal block and place it in the kit tray", RouteDecision.KIT, threading.Event())
+        self.assertFalse(res_to.ok)
+        self.assertEqual(res_to.error_kind, "timeout")
+
+        # Item 4 + Latched E-STOP: fk_violation NEVER hands off to scripted stage2; latched E-STOP blocks start until reset
+        scripted_called = []
+
+        class _TrackingFallback(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                scripted_called.append("s1")
+                return super().run_stage1(prompt, stop_event)
+            def run_stage2(self, prompt, decision, stop_event):
+                scripted_called.append("s2")
+                return super().run_stage2(prompt, decision, stop_event)
+
+        class _FkFailLearned(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                from forgis.orchestrator import StageResult
+                return StageResult(ok=False, reason="fk", error_kind="fk_violation")
+
+        orch = KittingOrchestrator(
+            runner=_FkFailLearned(step_delay_s=0.0),
+            fallback_runner=_TrackingFallback(step_delay_s=0.0),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+        )
+        orch.start()
+        orch.wait(timeout=2.0)
+        self.assertEqual(scripted_called, [])
+        self.assertEqual(orch.snapshot()["stage"], Stage.ERROR.value)
+
+        # Latched E-STOP refuses start() and go_home() until reset()
+        orch.emergency_stop()
+        with self.assertRaises(RuntimeError):
+            orch.start()
+        with self.assertRaises(RuntimeError):
+            orch.go_home()
+        orch.reset()
+        self.assertFalse(orch.snapshot()["estop_latched"])
+
+    def test_touch_off_schema_and_moved_table_height(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. table-only floor.json from `touch_off.py table` MUST refuse live fallback
+            floor_p = Path(td) / "floor.json"
+            floor_p.write_text(
+                json.dumps({"table_plane_abc": [0.0, 0.0, 0.12], "table_z_m": 0.12}),
+                encoding="utf-8",
+            )
+            fc_table_only = FloorConfig.load(floor_p)
+            self.assertFalse(fc_table_only.has_bin_floor)
+            fb_only = FallbackPolicyRunner(cell=None, floor=fc_table_only, dry_run_motions=False)
+            self.assertIsNotNone(fb_only._require_live_calibration())
+
+            # 2. Raised table (+0.12 m) with tilted plane_abc + bin_floor_z_m + source_bin (with & without wall_top_z_m)
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.002, -0.001, 0.12],
+                        "table_z_m": 0.12,
+                        "plane_abc": [0.01, 0.0, 0.130],
+                        "bin_floor_z_m": 0.128,
+                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_no_wall = FloorConfig.load(floor_p)
+            self.assertFalse(fc_no_wall.source_bin.has_wall_top_z)
+            gc_real = GripperCalibration(source="config/gripper.json")
+            fb_no_wall = FallbackPolicyRunner(cell=None, floor=fc_no_wall, gripper_calib=gc_real, dry_run_motions=False)
+            self.assertIsNotNone(fb_no_wall._require_live_calibration())
+
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.002, -0.001, 0.12],
+                        "table_z_m": 0.12,
+                        "plane_abc": [0.01, 0.0, 0.130],
+                        "bin_floor_z_m": 0.128,
+                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80, "wall_top_z_m": 0.245,
+                                       "fingertip_from_tool0_m": FINGERTIP_FROM_TOOL0_M},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_high = FloorConfig.load(floor_p)
+            self.assertTrue(fc_high.has_bin_floor)
+            self.assertTrue(fc_high.source_bin.has_wall_top_z)
+            self.assertAlmostEqual(fc_high.bin_floor_z_m, 0.128, places=4)
+            self.assertAlmostEqual(fc_high.source_bin.wall_top_z_m, 0.245, places=4)
+            # Refuses if gripper.json is default; passes once gripper.json is loaded
+            fb_no_grip = FallbackPolicyRunner(cell=None, floor=fc_high, gripper_calib=GripperCalibration(), dry_run_motions=False)
+            self.assertIsNotNone(fb_no_grip._require_live_calibration())
+            fb_high = FallbackPolicyRunner(cell=None, floor=fc_high, gripper_calib=gc_real, dry_run_motions=False)
+            self.assertIsNone(fb_high._require_live_calibration())
+            self.assertGreaterEqual(fb_high._effective_transit_z_m(), 0.37)
+            # Workspace XY derived from moved floor.json (x shifted right to [0.10, 0.50] -> x_max >= 0.80!)
+            self.assertGreaterEqual(fb_high.workspace.x_max, 0.80)
+
+            # 3. Lowered table (-0.08 m): workspace z_min adapts below 0.015 so valid grasps aren't clamped
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.0, 0.0, -0.08],
+                        "table_z_m": -0.08,
+                        "plane_abc": [0.0, 0.0, -0.075],
+                        "bin_floor_z_m": -0.075,
+                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8, "wall_top_z_m": 0.045},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_low = FloorConfig.load(floor_p)
+            fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, gripper_calib=gc_real, dry_run_motions=False)
+            self.assertLess(fb_low.workspace.z_min, -0.09)
+            gz_low = fb_low.safe_grasp_z_m(-0.2, 0.6, width_mm=6.0)
+            self.assertAlmostEqual(gz_low, -0.073 + FINGERTIP_BELOW_TCP_M, places=3)   # pink tips 2 mm over the floor
+
+            # 4. Exact touch_off.py gripper schema (distinct command_m vs reading_m + delta_w_m + delta_by_reading)
+            grip_p = Path(td) / "gripper.json"
+            grip_p.write_text(
+                json.dumps(
+                    {
+                        "empty_close_m": 0.0148,
+                        "open_width_m": 0.1384,
+                        "width_map": [
+                            {"command_m": 0.015, "reading_m": 0.0148, "actual_mm": 0.0},
+                            {"command_m": 0.060, "reading_m": 0.0560, "actual_mm": 45.0},
+                            {"command_m": 0.138, "reading_m": 0.1384, "actual_mm": 140.0},
+                        ],
+                        "delta_w_m": [
+                            {"actual_mm": 0.0, "rise_m": 0.0},
+                            {"actual_mm": 45.0, "rise_m": 0.011},
+                            {"actual_mm": 140.0, "rise_m": 0.024},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gc = GripperCalibration.load(grip_p)
+            self.assertAlmostEqual(gc.actual_mm_to_command_m(45.0), 0.060, places=4)
+            self.assertAlmostEqual(gc.reading_m_to_actual_mm(0.0560), 45.0, places=2)
+            self.assertAlmostEqual(gc.delta_m(45.0), 0.011, places=4)
+
+            # delta_by_reading fallback when ruler gaps were skipped
+            grip_p.write_text(
+                json.dumps(
+                    {
+                        "empty_close_m": 0.0148,
+                        "open_width_m": 0.1384,
+                        "width_map": [],
+                        "delta_w_m": [],
+                        "delta_by_reading": [
+                            {"reading_m": 0.0148, "rise_m": 0.0},
+                            {"reading_m": 0.1384, "rise_m": 0.022},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gc_fb = GripperCalibration.load(grip_p)
+            self.assertAlmostEqual(gc_fb.delta_m(140.0), 0.022, places=3)
+
+    def test_yubo_7_findings_verified(self) -> None:
+        from forgis.orchestrator import StageResult
+
+        # 1. E-STOP or Soft Stop arriving DURING go_home's capabilities()/state() aborts BEFORE move_l/move_j!
+        moved: list[str] = []
+
+        class _MidHomeStopCell:
+            def __init__(self, on_state) -> None:
+                self._on_state = on_state
+            def capabilities(self):
+                return {
+                    "joint_names": [f"j{i}" for i in range(6)],
+                    "joint_min": [-3.14] * 6,
+                    "joint_max": [3.14] * 6,
+                }
+            def state(self):
+                self._on_state()
+                return {"position": [0.0] * 6, "tcp_pose": [0.0, 0.5, 0.10, 1, 0, 0, 0], "mode": "ready"}
+            def move_l(self, *_a, **_kw):
+                moved.append("move_l")
+                return "ok"
+            def move_j(self, *_a, **_kw):
+                moved.append("move_j")
+                return "ok"
+            def stop(self):
+                return "nothing was moving"
+
+        fb_ref: list[FallbackPolicyRunner] = []
+        cell_mid = _MidHomeStopCell(on_state=lambda: fb_ref[0].soft_stop())
+        fb_mid = FallbackPolicyRunner(cell=cell_mid, estop_cell=cell_mid, dry_run_motions=False)
+        fb_ref.append(fb_mid)
+        with self.assertRaises(RuntimeError):
+            fb_mid.go_home()
+        self.assertEqual(moved, [])  # NEVER reached move_l or move_j!
+
+        # 4. gripper_fault & unconfigured NEVER hand off to scripted Stage 1; stale _target_xyz NEVER reused
+        for err_kind in ("gripper_fault", "unconfigured"):
+            scripted_calls: list[str] = []
+
+            class _TrackFb(DryRunPolicyRunner):
+                def run_stage1(self, prompt, stop_event, **kw):
+                    scripted_calls.append("s1")
+                    return super().run_stage1(prompt, stop_event)
+
+            class _ErrLearned(DryRunPolicyRunner):
+                def run_stage1(self, prompt, stop_event, **kw):
+                    return StageResult(ok=False, reason=err_kind, error_kind=err_kind)
+
+            orch_e = KittingOrchestrator(
+                runner=_ErrLearned(step_delay_s=0.0),
+                fallback_runner=_TrackFb(step_delay_s=0.0),
+                stage1_mode="learned",
+                stage2_mode="scripted",
+            )
+            orch_e.start()
+            orch_e.wait(timeout=2.0)
+            self.assertEqual(scripted_calls, [], f"{err_kind} must NEVER fall back to scripted Stage 1")
+            self.assertEqual(orch_e.snapshot()["stage"], Stage.ERROR.value)
+
+        # Learned Stage 1 + scripted Stage 2 clears previous cycle's _target_xyz and fails cleanly if no fresh block
+        fb_stale = FallbackPolicyRunner(
+            cell=None,
+            floor=FloorConfig(
+                plane_abc=(0.0, 0.0, 0.005),
+                table_z_m=0.0,
+                source_bin=BinFootprint(-0.4, 0.0, 0.4, 0.8, wall_top_z_m=0.125, has_wall_top_z=True),
+                source="floor.json",
+                has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=True,
+                has_table_z=True,
+                mean_bin_floor_z_m=0.005,
+            ),
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True,
+        )
+        fb_stale._target_xyz = np.array([-0.2, 0.6, 0.005])
+        fb_stale.clear_target()
+        self.assertIsNone(fb_stale._target_xyz)
+        res_no_target = fb_stale.run_stage2("pick", RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertFalse(res_no_target.ok)
+        self.assertEqual(res_no_target.error_kind, "no_target")
+
+        # 5. check_servo_speed_fence credits ~150ms inference latency on step 0 (0.15 rad/s passes; jumps/overspeed fail)
+        q_obs = np.zeros(6)
+        # Moving arm case: arm moved 0.0225 rad during 150ms inference, target 50ms later is 0.030 rad (0.15 rad/s)
+        q_send = np.array([0.0225, 0, 0, 0, 0, 0])
+        ok_mov, msg_mov = check_servo_speed_fence(
+            [[0.030, 0, 0, 0, 0, 0], [0.045, 0, 0, 0, 0, 0]],
+            q_obs,
+            [0.05, 0.15],
+            obs_latency_s=0.15,
+            q_send=q_send,
+        )
+        self.assertTrue(ok_mov, msg_mov)
+        # Stationary arm / latency-credited case: 0.030 rad over (0.034 + 0.150) s = 0.163 rad/s <= 0.5 rad/s
+        ok_lat, msg_lat = check_servo_speed_fence(
+            [[0.030, 0, 0, 0, 0, 0]],
+            q_obs,
+            [0.034],
+            obs_latency_s=0.15,
+            q_send=q_obs,
+        )
+        self.assertTrue(ok_lat, msg_lat)
+        # Real overspeed between steps 0->1 STILL caught (zero latency credit on idx >= 1)
+        self.assertFalse(
+            check_servo_speed_fence(
+                [[0.030, 0, 0, 0, 0, 0], [0.150, 0, 0, 0, 0, 0]],
+                q_obs,
+                [0.05, 0.10],
+                obs_latency_s=0.15,
+                q_send=q_send,
+            )[0]
+        )
+
+        # 6. Hover re-detect ignores different colour AND rejects a >30 mm jump onto a neighbouring same-colour block!
+        self.assertAlmostEqual(fb_stale.max_hover_redetect_jump_m, 0.030, places=4)
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        # Survey frame: blue block near image center (320, 160); Hover frame: black block at (320, 160) + blue block
+        # shifted +220 px in u (~62 mm away at hover height ~0.14 m) -> BOTH must be rejected!
+        survey_img = np.full((480, 640, 3), (180, 180, 180), dtype=np.uint8)
+        cv2.rectangle(survey_img, (295, 135), (345, 185), (210, 60, 20), -1)  # BGR blue
+        hover_img = np.full((480, 640, 3), (180, 180, 180), dtype=np.uint8)
+        cv2.rectangle(hover_img, (295, 135), (345, 185), (15, 15, 18), -1)  # wrong colour (black) at center
+        cv2.rectangle(hover_img, (480, 135), (530, 185), (210, 60, 20), -1)  # same colour (blue) >54 mm away
+        _, survey_jpg = cv2.imencode(".jpg", survey_img)
+        _, hover_jpg = cv2.imencode(".jpg", hover_img)
+
+        class _HoverJumpCell:
+            def __init__(self) -> None:
+                self.n_img = 0
+                self.tcp = [-0.20, 0.60, 0.35, 1.0, 0.0, 0.0, 0.0]  # +X right, -Y up, -Z down
+            def state(self):
+                z = 0.35 if self.n_img == 0 else 0.145
+                return {"tcp_pose": [-0.20, 0.60, z, 1.0, 0.0, 0.0, 0.0], "moving": False, "mode": "ready"}
+            def image(self, _cam: str):
+                self.n_img += 1
+                return survey_jpg.tobytes() if self.n_img == 1 else hover_jpg.tobytes()
+
+        fb_jump = FallbackPolicyRunner(
+            cell=_HoverJumpCell(),
+            calib=pinhole_calib,
+            floor=FloorConfig(
+                plane_abc=(0.0, 0.0, 0.005),
+                table_z_m=0.0,
+                source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+                source="floor.json",
+                has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=True,
+                has_table_z=True,
+                mean_bin_floor_z_m=0.005,
+            ),
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True,
+            settle_s=0.0,
+        )
+        res_j = fb_jump.run_stage1("approach", threading.Event(), needed_colors=["blue"])
+        self.assertTrue(res_j.ok, res_j.reason)
+        self.assertIsNotNone(fb_jump._target_xyz)
+        # Original survey blue block was at u=320 -> x=-0.200 (must NOT jump to +0.05 or onto wrong-colour blob!)
+        self.assertAlmostEqual(float(fb_jump._target_xyz[0]), -0.200, places=2)
+
+        # 7. Protective-stop recovery asks ONCE, recovers+homes, and stops in Stage.STOPPED (does NOT auto-resume!)
+        confirm_prompts = 0
+        s1_calls = 0
+
+        class _PStopRunner(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                nonlocal s1_calls
+                s1_calls += 1
+                return StageResult(ok=False, reason="arm protective_stop", error_kind="protective_stop")
+
+        orch_p = KittingOrchestrator(
+            runner=_PStopRunner(step_delay_s=0.0),
+            fallback_runner=DryRunPolicyRunner(step_delay_s=0.0),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            protective_wait_s=0.02,
+            auto_recover_protective_stop=False,
+        )
+        orch_p.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not orch_p.snapshot()["awaiting_recovery_confirm"]:
+            time.sleep(0.01)
+        self.assertTrue(orch_p.snapshot()["awaiting_recovery_confirm"])
+        confirm_prompts += 1
+        self.assertTrue(orch_p.confirm_recovery())
+        orch_p.wait(timeout=2.0)
+        # Asked ONCE, recovered + homed, then STOPPED cleanly (did NOT call Stage 1 a second time!)
+        self.assertEqual(confirm_prompts, 1)
+        self.assertEqual(s1_calls, 1)
+        self.assertEqual(orch_p.snapshot()["stage"], Stage.STOPPED.value)
+        self.assertFalse(orch_p.snapshot()["awaiting_recovery_confirm"])
+
+    def test_real_forgis_fk_and_go_home_should_stop_integration(self) -> None:
+        from forgis import fk as real_fk
+        from forgis.cell import StopRequested
+
+        # 1. LiveCellPolicyRunner passes current + latency-adjusted times to real forgis.fk.check_batch
+        home_q = np.radians([-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
+        floor_dict = {"table_plane_abc": [0.0, 0.0, 0.0], "table_z_m": 0.0}
+        fk_calls: list[tuple[int, bool]] = []
+
+        def _real_fk_with_floor(positions, *, current=None, times=None):
+            ok, reason = real_fk.check_batch(positions, current=current, times=times, floor=floor_dict)
+            fk_calls.append((len(positions), ok))
+            return ok, reason
+
+        class _HomeServoCell:
+            def __init__(self) -> None:
+                self.servo_calls = 0
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": home_q.tolist(), "tcp_pose": [-0.15, 0.65, 0.50, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo_start(self):
+                return "ok"
+            def servo(self, _t, _p):
+                self.servo_calls += 1
+                return "ok"
+            def servo_stop(self):
+                return "ok"
+            def stop(self):
+                return "ok"
+
+        c_ok = _HomeServoCell()
+        # Simulate 150ms inference latency with gentle 0.15 rad/s joint-0 drift from home_q
+        def _slow_policy(obs, _prompt):
+            time.sleep(0.05)
+            rows = [home_q + np.array([0.15 * (k + 1) * (1.0 / 15.0), 0, 0, 0, 0, 0]) for k in range(10)]
+            return np.asarray(rows), 1.0
+
+        runner = LiveCellPolicyRunner(
+            cell=c_ok,
+            policy_fn=_slow_policy,
+            fk_checker=_real_fk_with_floor,
+            step_s=1.0 / 15.0,
+            every_s=0.02,
+            stage1_timeout_s=0.12,
+        )
+        runner.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertGreaterEqual(len(fk_calls), 1)
+        self.assertTrue(all(ok for _, ok in fk_calls))
+        self.assertGreaterEqual(c_ok.servo_calls, 1)
+
+        # 2. forgis.cell.go_home should_stop= raises StopRequested when E-STOP/soft-stop fires between lift and move_j
+        move_j_called = False
+
+        class _LiftThenStopCell:
+            def __init__(self, on_lift) -> None:
+                self._on_lift = on_lift
+            def capabilities(self):
+                return {
+                    "joint_names": [f"j{i}" for i in range(6)],
+                    "joint_min": [-3.14] * 6,
+                    "joint_max": [3.14] * 6,
+                }
+            def state(self):
+                return {"position": home_q.tolist(), "tcp_pose": [-0.15, 0.65, 0.10, 1, 0, 0, 0], "mode": "ready"}
+            def move_l(self, *_a, **_kw):
+                self._on_lift()
+                return "lifted"
+            def move_j(self, *_a, **_kw):
+                nonlocal move_j_called
+                move_j_called = True
+                return "ok"
+            def stop(self):
+                return "stopped"
+
+        r_home_ref: list[LiveCellPolicyRunner] = []
+        c_lift = _LiftThenStopCell(on_lift=lambda: r_home_ref[0].emergency_stop())
+        r_home = LiveCellPolicyRunner(cell=c_lift, estop_cell=c_lift, policy_fn=None)
+        r_home_ref.append(r_home)
+        with self.assertRaises((StopRequested, RuntimeError)):
+            r_home.go_home()
+        self.assertFalse(move_j_called)
+
+
+if __name__ == "__main__":
+    unittest.main()

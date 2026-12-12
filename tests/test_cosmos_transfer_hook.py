@@ -1,4 +1,4 @@
-"""Comprehensive unit tests for scripts/cosmos_transfer_hook.py and scripts/transfer_hook.sh.
+"""Comprehensive unit tests for scripts/cosmos_transfer_hook.py and scripts/cosmos_transfer_hook.sh.
 
 Run with either:
   python3 -m unittest -v tests/test_cosmos_transfer_hook.py
@@ -910,7 +910,7 @@ with open({str(record_file)!r}, "a") as f:
 set -euo pipefail
 WORK={str(work)!r}
 export TRANSFER_DATASET={str(transfer_dst)!r}
-export TRANSFER_CMD={str(REPO / 'scripts' / 'transfer_hook.sh')!r}
+export TRANSFER_CMD={str(REPO / 'scripts' / 'cosmos_transfer_hook.sh')!r}
 export PY={sys.executable!r}
 export FFMPEG_BIN={FFMPEG_BIN!r}
 {f'export FFPROBE_BIN={FFPROBE_BIN!r}' if FFPROBE_BIN else 'unset FFPROBE_BIN || true'}
@@ -1142,9 +1142,9 @@ for s in specs:
         self.assertTrue(bench_rep["clip"]["output_path"].endswith("render.mp4"))
 
     def test_wrapper_syntax_and_no_hardcoded_secrets(self) -> None:
-        wrapper = REPO / "scripts" / "transfer_hook.sh"
+        wrapper = REPO / "scripts" / "cosmos_transfer_hook.sh"
         py_script = REPO / "scripts" / "cosmos_transfer_hook.py"
-        self.assertTrue(bool(wrapper.stat().st_mode & stat.S_IXUSR), "transfer_hook.sh must be executable")
+        self.assertTrue(bool(wrapper.stat().st_mode & stat.S_IXUSR), "cosmos_transfer_hook.sh must be executable")
         self.assertTrue(bool(py_script.stat().st_mode & stat.S_IXUSR), "cosmos_transfer_hook.py must be executable")
 
         res = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True, check=False)

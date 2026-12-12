@@ -1,0 +1,154 @@
+"""Launch the UR12e_2 Switchgear Kitting Operator Console (Workstream D, PLAN.md §2.2).
+
+    python scripts/operator_ui.py --dry-run                                       # offline demo & tests (default)
+    python scripts/operator_ui.py --live --stage1 scripted --stage2 scripted      # all-scripted fallback on UR12e_2
+    python scripts/operator_ui.py --live --stage1 learned --stage2 scripted \\
+        --groot-host <brev-ip> --groot-port 5555 --cosmos-url http://<brev>:8000  # learned S1 + scripted S2 + explainer
+
+Runs on http://127.0.0.1:8080 by default (zero extra web deps; Python stdlib only).
+Press Ctrl-C to stop cleanly (triggers E-STOP on live cell before exiting).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from forgis.inspector import CompositeInspector, CosmosReason2Inspector, MockInspector  # noqa: E402
+from forgis.orchestrator import (  # noqa: E402
+    VALID_STAGE_MODES,
+    DataEngineRecorder,
+    DryRunPolicyRunner,
+    KittingOrchestrator,
+    LiveCellPolicyRunner,
+)
+from forgis.ui import start_server  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="run offline with simulated arm & cameras (default)")
+    mode.add_argument("--live", action="store_true", help="connect to UR12e_2 via forgis.cell (.env)")
+    mode.add_argument("--fallback", action="store_true", help="alias for --live --stage1 scripted --stage2 scripted")
+
+    ap.add_argument("--stage1", choices=VALID_STAGE_MODES, default="scripted", help="stage 1 mode (learned|scripted)")
+    ap.add_argument("--stage2", choices=VALID_STAGE_MODES, default="scripted", help="stage 2 mode (learned|scripted)")
+    ap.add_argument("--color-agnostic-stage1", action="store_true", help="use colour-agnostic Stage-1 prompt")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8080, help="HTTP port (default 8080)")
+    ap.add_argument("--instruction", default="2 blue, 2 black, 1 beige", help="initial kitting instruction")
+    ap.add_argument("--min-confidence", type=float, default=0.85, help="recall-biased intact confidence gate")
+    ap.add_argument("--cosmos-url", default="", help="OpenAI-compatible Cosmos Reason 2 URL (explainer by default)")
+    ap.add_argument("--cosmos-model", default="nvidia/Cosmos-Reason2-8B", help="Cosmos Reason 2 model name")
+    ap.add_argument("--cosmos-vote", action="store_true", help="allow Cosmos Reason reject vote (only after §5.3 gate)")
+    ap.add_argument("--groot-host", default="", help="GR00T N1.7 ZMQ server host (uses forgis.groot_client)")
+    ap.add_argument("--groot-port", type=int, default=5555, help="GR00T N1.7 ZMQ server port (default 5555)")
+    ap.add_argument("--groot-token", default="", help="optional GR00T server token (defaults to GROOT_API_TOKEN)")
+    ap.add_argument("--groot-jpeg", type=int, default=90, help="JPEG quality for GR00T transport (0 = raw, default 90)")
+    ap.add_argument("--no-parallel-cams", action="store_true", help="fetch cam1/cam2 sequentially on one Cell handle")
+    ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
+    ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
+    ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
+    ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
+    ap.add_argument("--pipeline-status", default="", help="path to scripts/pipeline.sh pipeline_status.json")
+    ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
+    args = ap.parse_args(argv)
+
+    stage1_mode = "scripted" if args.fallback else args.stage1
+    stage2_mode = "scripted" if args.fallback else args.stage2
+    recorder = None
+
+    if args.live or args.fallback:
+        from forgis.cell import connect
+        from forgis.fallback_pick import FallbackPolicyRunner
+
+        # Dedicated Cell handles:
+        #   move_cell (60s): blocking move_l/move_j in FallbackPolicyRunner & go_home (never time out mid-move!)
+        #   ctrl_cell (15s): servo + state polling (tolerates venue Wi-Fi spikes while estop_cell stays at 1.5s)
+        #   estop_cell (1.5s): dedicated lock-free E-STOP handle
+        #   cam_cells (15s): parallel cam1/cam2 handles matching cell_monitor's 15s timeout for 3-8s Wi-Fi JPEGs
+        move_cell = connect(timeout_s=60.0)
+        ctrl_cell = connect(timeout_s=15.0)
+        estop_cell = connect(timeout_s=1.5)
+        cam_cells = (
+            None
+            if args.no_parallel_cams
+            else {"cam1": connect(timeout_s=15.0), "cam2": connect(timeout_s=15.0)}
+        )
+        policy_fn = None
+        if args.groot_host:
+            from forgis.groot_client import GrootPolicy
+
+            token = args.groot_token or os.environ.get("GROOT_API_TOKEN") or None
+            kwargs = {"host": args.groot_host, "port": args.groot_port, "api_token": token}
+            if args.groot_jpeg > 0:
+                kwargs["jpeg_quality"] = args.groot_jpeg
+            policy_fn = GrootPolicy(**kwargs)
+
+        learned_runner = LiveCellPolicyRunner(
+            cell=ctrl_cell, policy_fn=policy_fn, estop_cell=estop_cell, cam_cells=cam_cells
+        )
+        fallback_runner = FallbackPolicyRunner(
+            cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
+        )
+        explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
+        inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)
+        if args.record:
+            recorder = DataEngineRecorder(
+                ctrl_cell,
+                skill_log_dir=args.skill_log_dir,
+                gcs_skills_dest=args.skills_gcs or None,
+            )
+        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode})"
+    else:
+        learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
+        fallback_runner = learned_runner
+        explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
+        inspector = (
+            CompositeInspector(defect_fn=lambda _: MockInspector(delay_s=0.0).inspect(b""), explainer=explainer)
+            if explainer is not None
+            else MockInspector(delay_s=args.step_delay)
+        )
+        if args.record:
+            recorder = DataEngineRecorder(
+                None,
+                skill_log_dir=args.skill_log_dir,
+                gcs_skills_dest=args.skills_gcs or None,
+            )
+        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode})"
+
+    orch = KittingOrchestrator(
+        runner=learned_runner,
+        fallback_runner=fallback_runner,
+        inspector=inspector,
+        stage1_mode=stage1_mode,
+        stage2_mode=stage2_mode,
+        color_conditioned_stage1=not args.color_agnostic_stage1,
+        instruction=args.instruction,
+        min_confidence=args.min_confidence,
+        recorder=recorder,
+        data_engine_mode=args.record,
+        pipeline_status_path=args.pipeline_status or None,
+    )
+    server, _ = start_server(orch, host=args.host, port=args.port)
+    actual_port = server.server_address[1]
+    print(f"Operator Console ({label}) listening at http://{args.host}:{actual_port}")
+    print("Press Ctrl-C to stop (triggers E-STOP on exit).")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down: triggering E-STOP...")
+        orch.emergency_stop()
+        server.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

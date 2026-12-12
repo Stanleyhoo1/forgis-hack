@@ -1,0 +1,21 @@
+# Isaac Sim side of the twin: the GPU box ONLY (Linux x86_64, glibc >= 2.35, Python 3.12,
+# NVIDIA driver 580.95+ / 595.58+). NOT for sim/.venv (the CPU preview); see sim/isaac/NOTES.md section 1.
+#
+# In a fresh Python 3.12 venv, in this order:
+#   export OMNI_KIT_ACCEPT_EULA=YES
+#   uv pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+#   uv pip install -r sim/isaac/requirements-isaac.txt --index-strategy unsafe-best-match
+# (plain pip: same two commands with `pip install`, no --index-strategy). isaacsim-core pins torch==2.11.0,
+# torchvision==0.26.0, torchaudio==2.11.0: install them first from the cu128 index, or the resolver takes PyPI's
+# CUDA-13 builds. One dependency (idna-ssl==1.1.0) is sdist-only and gets built during the install.
+#
+# Isaac Sim already pins what our Isaac-side scripts need, so DON'T add other versions of these here: numpy==2.3.1,
+# opencv-python-headless-noffmpeg==4.14.0.94rc3 (cv2.fisheye, cv2.imencode; no ffmpeg), trimesh==4.11.1 (STL
+# loading), scipy==1.17.0, pyyaml==6.0.3, Pillow 12.x. The LeRobot writer (pandas, pyarrow, the ffmpeg CLI) runs
+# in sim/.venv, not here (NOTES.md section 5).
+--extra-index-url https://pypi.nvidia.com
+isaacsim[all,extscache]==6.2.0.0
+# Pre-releases that isaacsim-core pins itself. pip accepts them as they come; uv only accepts pre-releases that
+# are named here (without these lines uv fails, and with --prerelease=allow it picks dev builds such as warp-lang).
+tinyobjloader==2.0.0rc13
+opencv-python-headless-noffmpeg==4.14.0.94rc3
