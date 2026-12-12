@@ -3054,6 +3054,164 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertTrue(rel_ok)
         self.assertIn("close=69.1mm(ok), lift3cm=69.0mm(ok), pre_release=68.9mm(ok)", res_ok.reason)
 
+    def test_verifier_127_fail_closed_post_cycle_lifts_and_reject_above_live_ik_lift(self) -> None:
+        from cell_api import CellError
+        from forgis import fk
+        from forgis.ik_move import solve_pose_ik
+        from forgis.orchestrator import StageResult
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        q_rej = np.radians(poses["reject_above"]["joints_deg"])
+        p_rej = TestFallbackPickReadyUnified._pose_from_q(q_rej)
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+
+        # 1. Failing LiveCellPolicyRunner lift in hover_only AND SKIP halts in Stage.ERROR on cycle 1 (never runs cycle 2+!)
+        for hover_only in (True, False):
+            with self.subTest(runner="live", hover_only=hover_only):
+                s1_calls = 0
+
+                class _FailingMoveCell:
+                    def state(self) -> dict:
+                        return {
+                            "mode": "ready",
+                            "position": [0.0] * 6,
+                            "tcp_pose": [0.22, 0.58, 0.14, 1.0, 0.0, 0.0, 0.0],
+                            "moving": False,
+                        }
+
+                    def move_l(self, *_a, **_kw) -> str:
+                        raise CellError("refused: protective stop active")
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                class _LiveS1Stub(LiveCellPolicyRunner):
+                    def run_stage1(self, prompt, stop_event, **_kw) -> StageResult:
+                        nonlocal s1_calls
+                        s1_calls += 1
+                        return StageResult(ok=True, reason="hovered")
+
+                    def hold_and_inspect(self, stop_event, inspect_fn):
+                        return inspect_fn(b""), b""
+
+                c_fail = _FailingMoveCell()
+                live_r = _LiveS1Stub(cell=c_fail, estop_cell=c_fail, policy_fn=None)
+
+                class _SurplusInspector:
+                    def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                        return InspectionVerdict("black", True, 0.95, face="open")
+
+                orch = KittingOrchestrator(
+                    runner=live_r,
+                    fallback_runner=live_r,
+                    inspector=_SurplusInspector(),
+                    instruction="5 blue",
+                    max_cycles=3,
+                    hover_only=hover_only,
+                    stage1_mode="learned",
+                    inspect_log_dir=None,
+                )
+                orch.start()
+                orch.wait(timeout=5.0)
+                snap = orch.snapshot()
+                self.assertEqual(snap["stage"], Stage.ERROR.value, snap)
+                self.assertEqual(s1_calls, 1, "must halt on cycle 1 when post-cycle lift fails")
+
+        # 2. Non-ready FallbackPolicyRunner (mode="protective_stop") during post-cycle lift in hover_only AND SKIP
+        #    halts fail-closed in Stage.ERROR on cycle 1!
+        for hover_only in (True, False):
+            with self.subTest(runner="fallback_nonready", hover_only=hover_only):
+                s1_calls = 0
+
+                class _NonReadyCell:
+                    def state(self) -> dict:
+                        return {
+                            "mode": "protective_stop",
+                            "position": [0.0] * 6,
+                            "tcp_pose": [0.22, 0.58, 0.14, 1.0, 0.0, 0.0, 0.0],
+                            "moving": False,
+                        }
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                class _FbS1Stub(FallbackPolicyRunner):
+                    def run_stage1(self, prompt, stop_event, **_kw) -> StageResult:
+                        nonlocal s1_calls
+                        s1_calls += 1
+                        return StageResult(ok=True, reason="hovered")
+
+                    def hold_and_inspect(self, stop_event, inspect_fn):
+                        return inspect_fn(b""), b""
+
+                c_nr = _NonReadyCell()
+                fb_r = _FbS1Stub(cell=c_nr, estop_cell=c_nr, floor=fc, gripper_calib=gc, dry_run_motions=False)
+
+                class _SurplusInspector2:
+                    def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                        return InspectionVerdict("black", True, 0.95, face="open")
+
+                orch_fb = KittingOrchestrator(
+                    runner=fb_r,
+                    fallback_runner=fb_r,
+                    inspector=_SurplusInspector2(),
+                    instruction="5 blue",
+                    max_cycles=3,
+                    hover_only=hover_only,
+                    stage1_mode="scripted",
+                    inspect_log_dir=None,
+                )
+                orch_fb.start()
+                orch_fb.wait(timeout=5.0)
+                snap_fb = orch_fb.snapshot()
+                self.assertEqual(snap_fb["stage"], Stage.ERROR.value, snap_fb)
+                self.assertEqual(s1_calls, 1, "must halt on cycle 1 when FallbackPolicyRunner is non-ready")
+
+        # 3. LiveCellPolicyRunner.lift_straight_up IK fallback succeeds straight up over real reject_above (x = +0.543 m)!
+        self.assertGreater(p_rej[0], fk.WORKSPACE_X_M[1])
+        low_rej_pose = [p_rej[0], p_rej[1], 0.160] + p_rej[3:7]
+        q_low_rej = solve_pose_ik(q_rej, low_rej_pose, max_joint_jump_rad=1.5)
+
+        class _RejectAboveRefusingCell:
+            def __init__(self, q0: np.ndarray) -> None:
+                self.q = q0.copy()
+                self.move_l_calls = 0
+                self.move_j_calls: list[list[float]] = []
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "position": self.q.tolist(),
+                    "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                    "moving": False,
+                }
+
+            def move_l(self, *_a, **_kw) -> str:
+                self.move_l_calls += 1
+                raise CellError(ur_refusal)
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                self.q = np.asarray(joints, dtype=float).copy()
+                self.move_j_calls.append(list(joints))
+                return "move_j ok"
+
+            def stop(self) -> str:
+                return "stopped"
+
+        c_rej = _RejectAboveRefusingCell(q_low_rej)
+        live_rej = LiveCellPolicyRunner(cell=c_rej, estop_cell=c_rej, policy_fn=None)
+        msg_rej = live_rej.lift_straight_up(0.25, raise_on_error=True)
+        self.assertIn("move_j", msg_rej)
+        self.assertEqual(c_rej.move_l_calls, 1)
+        self.assertGreaterEqual(len(c_rej.move_j_calls), 3)
+        self.assertAlmostEqual(float(fk.fk(c_rej.q)[0, 3]), p_rej[0], places=3)
+        self.assertGreaterEqual(float(fk.fk(c_rej.q)[2, 3]), 0.260)
+
 
 if __name__ == "__main__":
     unittest.main()

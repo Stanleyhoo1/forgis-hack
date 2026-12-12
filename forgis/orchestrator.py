@@ -831,6 +831,7 @@ class LiveCellPolicyRunner:
                 monotonic_z_dir="up",
                 ik_speed=0.15,
                 dry_run=False,
+                workspace_x_m=(-0.80, 0.70),
             )
             msgs = res.get("messages") or []
             return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
@@ -1529,6 +1530,44 @@ class KittingOrchestrator:
             if source is not None:
                 self._active_stage_source = source
 
+    def _invoke_lift_fail_closed(self, lift_fn: Callable[..., Any], min_z_m: float) -> Any:
+        import inspect
+
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(lift_fn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_varkw or "stop_event" in params:
+                kwargs["stop_event"] = self._stop_event
+            if has_varkw or "raise_on_error" in params:
+                kwargs["raise_on_error"] = True
+        except (TypeError, ValueError):
+            pass
+        return lift_fn(min_z_m, **kwargs)
+
+    def _post_cycle_lift(self, active_runner: PolicyRunner, cycle: int, label: str) -> bool:
+        """Fail-closed straight-up lift after hover_only / SKIP before starting the next cycle."""
+        if self._stop_event.is_set() or self._estop_latched.is_set():
+            return False
+        lift_fn = getattr(active_runner, "lift_straight_up", None)
+        if not callable(lift_fn):
+            for r in (self.fallback_runner, self.runner):
+                cand = getattr(r, "lift_straight_up", None)
+                if callable(cand):
+                    lift_fn = cand
+                    break
+        if not callable(lift_fn):
+            return True
+        try:
+            self._invoke_lift_fail_closed(lift_fn, 0.25)
+            return True
+        except Exception as exc:
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                self._set_state(Stage.STOPPED, f"Stopped during {label} ({exc})", "", "")
+            else:
+                self._set_state(Stage.ERROR, f"Cycle {cycle}: {label} failed: {exc}", "", "")
+            return False
+
     def _lift_straight_up(self, min_z_m: float = 0.25) -> None:
         for r in (self.fallback_runner, self.runner):
             fn = getattr(r, "lift_straight_up", None)
@@ -1791,19 +1830,8 @@ class KittingOrchestrator:
                         f"Cycle {cycle}/{self.max_cycles}: hover_only saved close-up (stage 2 skipped)",
                         "",
                     )
-                    if not self._stop_event.is_set() and not self._estop_latched.is_set():
-                        lift_fn = getattr(active_runner, "lift_straight_up", None)
-                        if callable(lift_fn):
-                            try:
-                                lift_fn(0.25)
-                            except Exception as exc:
-                                if self._stop_event.is_set() or self._estop_latched.is_set():
-                                    self._set_state(Stage.STOPPED, f"Stopped during post-hover lift ({exc})", "", "")
-                                else:
-                                    self._set_state(Stage.ERROR, f"Cycle {cycle}: post-hover lift failed: {exc}", "", "")
-                                return
-                        else:
-                            self._lift_straight_up(0.25)
+                    if not self._post_cycle_lift(active_runner, cycle, "post-hover lift"):
+                        return
                     continue
 
                 if action.decision == RouteDecision.SKIP:
@@ -1817,19 +1845,8 @@ class KittingOrchestrator:
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=True)
                     self._set_state(Stage.VERIFYING, f"Cycle {cycle}: skipped ({action.reason})", "")
-                    if not self._stop_event.is_set() and not self._estop_latched.is_set():
-                        lift_fn = getattr(active_runner, "lift_straight_up", None)
-                        if callable(lift_fn):
-                            try:
-                                lift_fn(0.25)
-                            except Exception as exc:
-                                if self._stop_event.is_set() or self._estop_latched.is_set():
-                                    self._set_state(Stage.STOPPED, f"Stopped during post-skip lift ({exc})", "", "")
-                                else:
-                                    self._set_state(Stage.ERROR, f"Cycle {cycle}: post-skip lift failed: {exc}", "", "")
-                                return
-                        else:
-                            self._lift_straight_up(0.25)
+                    if not self._post_cycle_lift(active_runner, cycle, "post-skip lift"):
+                        return
                     continue
 
                 # Stage 2: KIT / REJECT / FLIP
