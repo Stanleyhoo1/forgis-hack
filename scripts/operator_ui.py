@@ -1,0 +1,80 @@
+"""Launch the UR12e_2 Switchgear Kitting Operator Console (Workstream D).
+
+    python scripts/operator_ui.py --dry-run                             # offline demo & testing (default)
+    python scripts/operator_ui.py --live                                # connect to UR12e_2 from .env
+    python scripts/operator_ui.py --live --cosmos-url http://brev:8000  # live cell + Cosmos Reason 2
+
+Runs on http://127.0.0.1:8080 by default (no extra web frameworks needed; Python stdlib only).
+Press Ctrl-C to stop cleanly (triggers E-STOP on live cell before exiting).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from forgis.inspector import CosmosReason2Inspector, MockInspector  # noqa: E402
+from forgis.orchestrator import DryRunPolicyRunner, KittingOrchestrator, LiveCellPolicyRunner  # noqa: E402
+from forgis.ui import start_server  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="run offline with simulated arm & cameras (default)")
+    mode.add_argument("--live", action="store_true", help="connect to UR12e_2 via forgis.cell.connect() (.env)")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8080, help="HTTP port (default 8080)")
+    ap.add_argument("--instruction", default="2 blue, 2 black, 1 beige", help="initial kitting instruction")
+    ap.add_argument("--min-confidence", type=float, default=0.85, help="recall-biased intact confidence gate")
+    ap.add_argument("--cosmos-url", default="", help="OpenAI-compatible Cosmos Reason 2 base URL")
+    ap.add_argument("--cosmos-model", default="nvidia/Cosmos-Reason2-8B", help="Cosmos Reason 2 model name")
+    ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
+    args = ap.parse_args(argv)
+
+    if args.live:
+        from forgis.cell import connect
+
+        cell = connect(timeout_s=5.0)
+        runner = LiveCellPolicyRunner(cell=cell)
+        inspector = (
+            CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model)
+            if args.cosmos_url
+            else CosmosReason2Inspector(model=args.cosmos_model)
+        )
+        label = "LIVE UR12e_2"
+    else:
+        runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
+        inspector = (
+            CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model)
+            if args.cosmos_url
+            else MockInspector(delay_s=args.step_delay)
+        )
+        label = "DRY-RUN"
+
+    orch = KittingOrchestrator(
+        runner=runner,
+        inspector=inspector,
+        instruction=args.instruction,
+        min_confidence=args.min_confidence,
+    )
+    server, _ = start_server(orch, host=args.host, port=args.port)
+    actual_port = server.server_address[1]
+    print(f"Operator Console ({label}) listening at http://{args.host}:{actual_port}")
+    print("Press Ctrl-C to stop (triggers E-STOP on exit).")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down: triggering E-STOP...")
+        orch.emergency_stop()
+        server.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
