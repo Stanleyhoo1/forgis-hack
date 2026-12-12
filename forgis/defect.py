@@ -350,6 +350,7 @@ class Sample:
     label: str  # "good" | "defect" | other
     color: str | None  # expected colour if known
     face: str | None  # labelled face if known
+    block_id: str | None = None  # the physical block, when the label says (capture_blocks' <colour>_<good>_<id>_...)
 
 
 def iter_samples(folders: Iterable[Path | str]) -> list[Sample]:
@@ -368,8 +369,9 @@ def iter_samples(folders: Iterable[Path | str]) -> list[Sample]:
                 raw = str(rec.get("label") or "")
                 parsed = parse_capture_label(raw)
                 if parsed:  # capture_blocks: <colour>_<good|defect>_<id>_<face>
-                    color, good, _id, face, _detail = parsed
-                    out.append(Sample(img, "good" if good else "defect", color, face if face in FACES else None))
+                    color, good, bid, face, _detail = parsed
+                    out.append(Sample(img, "good" if good else "defect", color, face if face in FACES else None,
+                                      f"{color}_{bid}" if bid else None))
                 else:
                     color = rec.get("target_color") or rec.get("colour") or rec.get("color")
                     out.append(Sample(img, raw.strip().lower() or "unlabelled", color if color in COLORS else None,
@@ -408,8 +410,11 @@ def _two_means(z: np.ndarray, iters: int = 20) -> tuple[np.ndarray, np.ndarray]:
     return lab, c
 
 
-def _fit_key(key: str, alis_list: list[list[Aligned]]) -> tuple[dict[str, Any], list[float], list[float], list[float]]:
-    """Template + feature model + taus for one colour/face from its good images (both turns of each)."""
+def _fit_key(key: str, alis_list: list[list[Aligned]], groups: Sequence[str] | None = None
+             ) -> tuple[dict[str, Any], list[float], list[float], list[float]]:
+    """Template + feature model + taus for one colour/face from its good images (both turns of each). With `groups`
+    (the physical block of each image) and >= 2 blocks, tau comes from leaving one BLOCK out at a time (PLAN.md
+    §5.2), which sees how much good blocks differ from each other; else one image at a time."""
     chosen = [a[0] for a in alis_list]
     for _ in range(3):  # settle which end is which against the evolving template
         tpl = Template.of(chosen)
@@ -419,15 +424,20 @@ def _fit_key(key: str, alis_list: list[list[Aligned]]) -> tuple[dict[str, Any], 
     scorer = BlockAnomalyScorer()
     scorer.fit_features(key, feats)
     loo: dict[str, list[float]] = {"outline": [], "appearance": [], "features": []}
-    for j in range(len(chosen)):  # leave one image out (the hover log has no physical block ids)
-        rest = [a for k, a in enumerate(chosen) if k != j]
-        t2 = Template.of(rest)
+    if not groups or len(set(groups)) < 2:
+        groups = [str(j) for j in range(len(chosen))]
+    for g in sorted(set(groups)):  # leave one block (or image) out
+        keep = [k for k in range(len(chosen)) if groups[k] != g]
+        if len(keep) < 2:
+            continue
+        t2 = Template.of([chosen[k] for k in keep])
         s2 = BlockAnomalyScorer()
-        s2.fit_features(key, [f for k, f in enumerate(feats) if k != j])
-        a = t2.pick(alis_list[j])
-        loo["outline"].append(t2.outline(a))
-        loo["appearance"].append(t2.appearance(a))
-        loo["features"].append(_feature_score(s2, key, a))
+        s2.fit_features(key, [feats[k] for k in keep])
+        for j in (k for k in range(len(chosen)) if groups[k] == g):
+            a = t2.pick(alis_list[j])
+            loo["outline"].append(t2.outline(a))
+            loo["appearance"].append(t2.appearance(a))
+            loo["features"].append(_feature_score(s2, key, a))
     tau = {k: max(TAU_MARGIN * max(v), TAU_FLOOR[k]) for k, v in loo.items()}
     m = scorer.models[key]
     entry = {"count": len(chosen), "tau": tau, "template": tpl.to_json(),
@@ -488,10 +498,13 @@ def fit(samples: Sequence[Sample]) -> tuple[dict[str, Any], list[str]]:
                 if good:
                     report.append(f"{key}: {len(good)} good image(s), need {MIN_GOOD_PER_KEY}: no model (fail-closed)")
                 continue
-            entry, lo, la, lf = _fit_key(key, [rows[i][3] for i in good])
+            ids = [rows[i][0].block_id or "" for i in good]
+            groups = ids if all(ids) else None
+            entry, lo, la, lf = _fit_key(key, [rows[i][3] for i in good], groups)
             data["keys"][key] = entry
             t = entry["tau"]
-            report.append(f"{key}: {len(good)} good; leave-one-out max outline {max(lo):.3f} appearance {max(la):.2f} "
+            how = f"{len(set(groups))} blocks, leave-one-block-out" if groups and len(set(groups)) >= 2 else "leave-one-image-out"
+            report.append(f"{key}: {len(good)} good ({how}); max outline {max(lo):.3f} appearance {max(la):.2f} "
                           f"features {max(lf):.2f} -> tau {t['outline']:.3f} / {t['appearance']:.2f} / {t['features']:.2f}")
     return data, report
 
