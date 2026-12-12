@@ -236,9 +236,8 @@ scp -3 -r <GPU F>:sim_out/lerobot_sim_stage1 <GPU A>:
 ```
 On A, set `SIM_DATASET=~/lerobot_sim_stage1` when you run `pipeline.sh`.
 
-- **[rev] Open issue, check before run 2+sim:** since PR #7 the real dataset's `front` view (cam1) is cropped to
-  the table (`config/cameras.json`). The sim writer (`sim/twin/lerobot_writer.py`, `write_dataset.py`) doesn't
-  apply that crop, so sim and real `front` images differ. Ask Yubo's agent to fix this before mixing them.
+- `sim/twin/lerobot_writer.py` and `sim/isaac/write_dataset.py` apply the same `config/cameras.json` crop as
+  `scripts/mcap_to_lerobot.py` by default (pass `--no-crop` to disable, or `--cameras-config` to override).
 
 If F later trains run 2+sim, set up GR00T there too. First, on F, do the A0 `team_key.json` copy, the A2 secrets
 steps and the A4 gcloud steps. **[rev]** Use a fresh shell, or `deactivate` the Isaac venv first: pipeline.sh uses
