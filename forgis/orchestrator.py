@@ -512,6 +512,12 @@ class LiveCellPolicyRunner:
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
         camera_views: dict[str, Any] | None = None,
+        stop_and_go: bool = False,
+        stop_and_go_steps: int = 16,
+        stop_and_go_settle_s: float = 0.3,
+        stop_and_go_wall_s: float | None = None,
+        stop_and_go_still_tol_rad: float = 0.002,
+        frame_source: Any | None = None,
     ) -> None:
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -536,6 +542,21 @@ class LiveCellPolicyRunner:
         self.gripper_closed_m = float(gripper_closed_m)
         self.gripper_force_n = float(gripper_force_n)
         self.policy_image_size = policy_image_size
+        # Stop-and-go (for a slow camera link: each image() is 2-10 s over the venue Wi-Fi, so a chunk is stale long
+        # before it could be sent): the arm stands still while both cameras are read and the policy runs, then one
+        # chunk's first stop_and_go_steps targets run in their own servo session, timed from when the batch is sent
+        # (the arm hasn't moved since the observation, so that is when the chunk starts); the loop waits the chunk
+        # out plus stop_and_go_settle_s, ends the servo and observes again. A stage's timeout then counts the
+        # seconds of policy motion executed; stop_and_go_wall_s (default 8 x the timeout) caps the wall clock.
+        self.stop_and_go = bool(stop_and_go)
+        self.stop_and_go_steps = max(1, int(stop_and_go_steps))
+        self.stop_and_go_settle_s = max(0.0, float(stop_and_go_settle_s))
+        self.stop_and_go_wall_s = None if stop_and_go_wall_s is None else float(stop_and_go_wall_s)
+        self.stop_and_go_still_tol_rad = float(stop_and_go_still_tol_rad)
+        # Where the policy's camera frames come from: a forgis.frame_client.FrameServerCams (both cameras' newest JPEGs
+        # from scripts/jetson_frame_server.py in one ~0.2 s request) or, without one, cell.image() per camera.
+        self.frame_source = frame_source
+        self._frame_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame-fetch") if frame_source else None
         # The crop the training data was made with (config/cameras.json, forgis/camera_view.py), applied to the
         # upright, as-recorded frame exactly as scripts/mcap_to_lerobot.py does: train and serve see the same pixels.
         if camera_views is None:
@@ -672,7 +693,34 @@ class LiveCellPolicyRunner:
         import cv2
 
         at = time.monotonic()
-        if self._cam_pool is not None and "cam1" in self.cam_cells and "cam2" in self.cam_cells:
+        if self.frame_source is not None:
+            if self.stop_and_go:
+                # The state first, then both cameras in one request for frames that reached the Jetson after the
+                # request did: they show the arm where it stands still, and the loop refuses the chunk if the arm
+                # moved after this state was read.
+                with self._cell_lock:
+                    st = self.cell.state()
+                    gs = self.cell.gripper_state()
+                raw1, raw2 = self.frame_source.image_pair(fresh=True)
+            else:
+                # Both cameras' newest frames (~0.1 s) fetched while the state and gripper are read (~0.15 + 0.2 s).
+                assert self._frame_pool is not None
+                pair = self._frame_pool.submit(self.frame_source.image_pair, False)
+                with self._cell_lock:
+                    st = self.cell.state()
+                    gs = self.cell.gripper_state()
+                raw1, raw2 = pair.result()
+        elif self.stop_and_go and "cam1" in self.cam_cells and "cam2" in self.cam_cells:
+            # The arm is still, so there's no hurry: one image at a time (in parallel they share the slow link and
+            # both arrive later), on the camera handles so the control handle stays free. The state is read FIRST:
+            # the loop compares it with the arm's position just before sending, so any motion while the images were
+            # read (or the policy ran) refuses the chunk.
+            with self._cell_lock:
+                st = self.cell.state()
+                gs = self.cell.gripper_state()
+            raw1 = self.cam_cells["cam1"].image("cam1")
+            raw2 = self.cam_cells["cam2"].image("cam2")
+        elif self._cam_pool is not None and "cam1" in self.cam_cells and "cam2" in self.cam_cells:
             f1 = self._cam_pool.submit(self.cam_cells["cam1"].image, "cam1")
             f2 = self._cam_pool.submit(self.cam_cells["cam2"].image, "cam2")
             with self._cell_lock:
@@ -765,6 +813,14 @@ class LiveCellPolicyRunner:
         low = np.asarray(caps["joint_min"], dtype=np.float64)
         high = np.asarray(caps["joint_max"], dtype=np.float64)
         t0 = time.monotonic()
+        policy_s = 0.0  # seconds of policy motion sent (the stage clock in stop-and-go)
+        wall_s = self.stop_and_go_wall_s if self.stop_and_go_wall_s is not None else 8.0 * timeout_s
+
+        def time_left() -> bool:
+            if self.stop_and_go:
+                return policy_s < timeout_s and (time.monotonic() - t0) < wall_s
+            return (time.monotonic() - t0) < timeout_s
+
         still_since: float | None = None
         start_pos: np.ndarray | None = None
         min_width: float | None = None
@@ -778,14 +834,14 @@ class LiveCellPolicyRunner:
         servo_started = False
         try:
             self._check_not_stopped(stop_event)
-            if hasattr(self.cell, "servo_start"):
+            if hasattr(self.cell, "servo_start") and not self.stop_and_go:  # stop-and-go: one servo per chunk
                 self.cell.servo_start()
                 servo_started = True
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
                 and not self._soft_stopped.is_set()
-                and (time.monotonic() - t0) < timeout_s
+                and time_left()
             ):
                 obs, width_m, mode = self._observe_for_policy()
                 if "protective" in mode.lower():
@@ -828,8 +884,15 @@ class LiveCellPolicyRunner:
 
                 times, positions = [], []
                 for idx, row in enumerate(targets_arr):
-                    t_rel = (idx + 1) * self.step_s - elapsed
-                    if t_rel <= 0.02 or t_rel > 2.95:
+                    if self.stop_and_go:
+                        # Timed from the batch reaching the cell: the arm has stood at obs["position"] since the
+                        # observation, so the chunk starts now, whatever the cameras and inference took.
+                        if idx >= self.stop_and_go_steps:
+                            break
+                        t_rel = (idx + 1) * self.step_s
+                    else:
+                        t_rel = (idx + 1) * self.step_s - elapsed
+                    if (t_rel <= 0.02 and not self.stop_and_go) or t_rel > 2.95:
                         continue
                     clamped = np.clip(row, low, high)
                     times.append(round(t_rel, 4))
@@ -844,13 +907,28 @@ class LiveCellPolicyRunner:
                         return StageResult(ok=False, reason=f"arm in {st_send.get('mode')}", error_kind="protective_stop",
                                            steps=steps, elapsed_s=time.monotonic() - t0)
                     q_send = np.asarray(st_send["position"], dtype=np.float64)
+                    if self.stop_and_go:
+                        # Nothing has been commanded since the observation: if the arm moved anyway, someone or
+                        # something else is driving it, and the chunk no longer starts where the policy thought.
+                        drift = float(np.max(np.abs(q_send - obs["position"])))
+                        moving = st_send.get("moving")  # NaN when the robot gives nothing: only a real True counts
+                        if drift > self.stop_and_go_still_tol_rad or (isinstance(moving, (bool, np.bool_)) and moving):
+                            self.emergency_stop()
+                            return StageResult(
+                                ok=False,
+                                reason=f"arm moved while it should have been still (by {drift:.4f} rad, "
+                                f"moving={st_send.get('moving')}) before a stop-and-go chunk",
+                                error_kind="arm_moved",
+                                steps=steps,
+                                elapsed_s=time.monotonic() - t0,
+                            )
                     spd_ok, spd_reason = check_servo_speed_fence(
                         positions,
                         obs["position"],
                         times,
                         max_speed_rad_s=self.max_servo_speed_rad_s,
                         max_first_jump_rad=self.max_servo_jump_rad,
-                        obs_latency_s=elapsed,
+                        obs_latency_s=0.0 if self.stop_and_go else elapsed,
                         q_send=q_send,
                     )
                     if not spd_ok:
@@ -867,8 +945,8 @@ class LiveCellPolicyRunner:
                     # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
                     # obs["position"] + [t + elapsed for t in times] so inference latency doesn't cause false refusals).
                     arm_moved = float(np.max(np.abs(q_send - obs["position"]))) > 1e-4
-                    fk_current = q_send if arm_moved else obs["position"]
-                    fk_times = times if arm_moved else [round(t + max(0.0, elapsed), 4) for t in times]
+                    fk_current = q_send if (arm_moved or self.stop_and_go) else obs["position"]
+                    fk_times = times if (arm_moved or self.stop_and_go) else [round(t + max(0.0, elapsed), 4) for t in times]
                     try:
                         fk_ok, fk_reason = active_fk(positions, current=fk_current, times=fk_times)
                     except TypeError:
@@ -886,9 +964,32 @@ class LiveCellPolicyRunner:
                 if times:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
+                    if self.stop_and_go:
+                        self.cell.servo_start()
+                        servo_started = True
                     self.cell.servo(times, positions)
+                    if self.stop_and_go:
+                        policy_s += float(times[-1])
                 if grip_act is not None:
                     gripper.ask(self._width_from_action(grip_act))
+                if self.stop_and_go and servo_started:
+                    # Wait the chunk out (times count from the batch reaching the cell, before servo() returned),
+                    # let the arm settle on its last target, then end this chunk's servo before observing again.
+                    chunk_end = time.monotonic() + (float(times[-1]) if times else 0.0) + self.stop_and_go_settle_s
+                    while time.monotonic() < chunk_end:
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        time.sleep(0.02)
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
+                    try:
+                        self.cell.servo_stop()
+                    except Exception:
+                        # The cell ends a servo by itself 1 s after the last batch ran out (a slow servo() reply
+                        # can get us here that late); that's fine as long as the arm is back to ready.
+                        if str(self.cell.state().get("mode", "")).lower() != "ready":
+                            raise
+                    servo_started = False
                 if gripper.error:
                     return StageResult(ok=False, reason=f"gripper fault: {gripper.error}", error_kind="gripper_fault",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -972,6 +1073,10 @@ class LiveCellPolicyRunner:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 fut: Future[InspectionVerdict] = pool.submit(inspect_fn, frame)
                 while not fut.done() and not stop_event.is_set():
+                    if self.stop_and_go:
+                        # Stop-and-go ended its last servo: the arm is idle in 'ready' and holds by itself.
+                        time.sleep(0.05)
+                        continue
                     try:
                         times = [round((k + 1) * self.step_s, 4) for k in range(22)]
                         with self._cell_lock:
