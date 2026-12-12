@@ -18,12 +18,20 @@ DATASET=$(realpath -m "$DATASET"); OUT=$(realpath -m "$OUT")
 "$PY" "$REPO/scripts/mcap_to_lerobot.py" "$EPISODES" --out "$DATASET" --flip cam1
 cd "$GR00T_DIR"
 uv run python gr00t/data/stats.py --dataset-path "$DATASET" --embodiment-tag NEW_EMBODIMENT --modality-config-path "$CONFIG"
-uv run python gr00t/experiment/launch_finetune.py \
+NUM_GPUS=${NUM_GPUS:-1}
+if [ "$NUM_GPUS" = "1" ]; then
+  # one GPU: keep HF Trainer from wrapping the model in DataParallel (as Isaac-GR00T's examples/finetune.sh does)
+  export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+  LAUNCH=(uv run python)
+else
+  LAUNCH=(uv run torchrun --nproc_per_node="$NUM_GPUS" --master_port="${MASTER_PORT:-29500}")
+fi
+"${LAUNCH[@]}" gr00t/experiment/launch_finetune.py \
   --base-model-path "${BASE_MODEL:-nvidia/GR00T-N1.7-3B}" \
   --dataset-path "$DATASET" \
   --embodiment-tag NEW_EMBODIMENT \
   --modality-config-path "$CONFIG" \
-  --num-gpus "${NUM_GPUS:-1}" \
+  --num-gpus "$NUM_GPUS" \
   --output-dir "$OUT" \
   --save-total-limit 3 --save-steps "${SAVE_STEPS:-1000}" --max-steps "${MAX_STEPS:-5000}" \
   --global-batch-size "${BATCH:-32}" \
