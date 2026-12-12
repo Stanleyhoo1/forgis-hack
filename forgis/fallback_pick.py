@@ -287,6 +287,32 @@ class BinFootprint:
             return math.atan2(float(self.wall_y_min_line[1]), 1.0)
         return 0.0
 
+    def east_wall_inner_edge_x(
+        self,
+        y: float,
+        *,
+        inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M,
+    ) -> float:
+        """East-wall (x_max) inner rim edge X (m) at base Y: wall_lines['x_max'](y) + inner_edge_offset_m
+        (falls back to x_max + inner_edge_offset_m when wall_lines is absent)."""
+        if self.wall_x_max_line is not None:
+            a, s = self.wall_x_max_line
+            return float(a) + float(s) * float(y) + float(inner_edge_offset_m)
+        return float(self.x_max) + float(inner_edge_offset_m)
+
+    def west_wall_inner_edge_x(
+        self,
+        y: float,
+        *,
+        inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M,
+    ) -> float:
+        """West-wall (x_min) inner rim edge X (m) at base Y: wall_lines['x_min'](y) - inner_edge_offset_m
+        (falls back to x_min - inner_edge_offset_m when wall_lines is absent)."""
+        if self.wall_x_min_line is not None:
+            a, s = self.wall_x_min_line
+            return float(a) + float(s) * float(y) - float(inner_edge_offset_m)
+        return float(self.x_min) - float(inner_edge_offset_m)
+
     def east_wall_angle_rad(self) -> float:
         """East-wall (x_max) tangent angle in base XY plane along +Y (pi/2 if axis-aligned)."""
         if self.wall_x_max_line is not None:
@@ -1311,6 +1337,7 @@ class RimLedgeFlipPlan:
     min_arm_floor_clearance_m: float
     max_cartesian_drift_m: float
     waypoints: tuple[RimFlipWaypoint, ...]
+    used_measured_grasp_offset: bool = False
 
 
 def _decode_jpeg_safe(raw: bytes | None) -> np.ndarray | None:
@@ -1974,6 +2001,8 @@ class FallbackPolicyRunner:
         self._kit_drop_count: int = 0
         self._reject_drop_count: int = 0
         self._last_grasp_hit_xy: tuple[float, float] | None = None
+        self._last_grasp_tcp_z_m: float | None = None
+        self._last_grasp_floor_z_m: float | None = None
         self._last_grasp_checkpoints: tuple[str, str, float | None, float | None] | None = None
         self._last_flip_plan_info: dict[str, Any] = {}
         self._last_flip_waypoints: list[TiltFlipWaypoint] = []
@@ -2041,6 +2070,8 @@ class FallbackPolicyRunner:
         self._last_rim_flip_plan = None
         self._last_survey_blocks = []
         self._last_grasp_hit_xy = None
+        self._last_grasp_tcp_z_m = None
+        self._last_grasp_floor_z_m = None
         self._last_flip_waypoints = []
         self._last_flip_plan_info = {}
         self._last_flip_pad_kind = None
@@ -3564,6 +3595,10 @@ class FallbackPolicyRunner:
         occupied_xy: Sequence[Sequence[float]] | None = None,
         exclude_xy: Sequence[float] | None = None,
         q_start: Sequence[float] | None = None,
+        start_tcp: Sequence[float] | None = None,
+        current_wrist3_rad: float | None = None,
+        grasp_tcp_z_m: float | None = None,
+        grasp_floor_z_m: float | None = None,
         home_wrist3_deg: float | None = None,
         require_fk: bool = False,
     ) -> RimLedgeFlipPlan:
@@ -3694,16 +3729,19 @@ class FallbackPolicyRunner:
                         )
                     )
             if wall == "east":
-                x_edge = float(sb.x_max)
                 inward_sign = -1.0
                 theta_wall = sb.east_wall_angle_rad()
             else:
-                x_edge = float(sb.x_min)
                 inward_sign = +1.0
                 theta_wall = sb.west_wall_angle_rad()
             best_key = None
             best_geom = None
             for pref_idx, cy in enumerate(cand_ys):
+                x_edge = (
+                    sb.east_wall_inner_edge_x(cy, inner_edge_offset_m=eff_edge_off)
+                    if wall == "east"
+                    else sb.west_wall_inner_edge_x(cy, inner_edge_offset_m=eff_edge_off)
+                )
                 tx, ty = x_edge + inward_sign * eff_inset, cy
                 land = (x_edge + inward_sign * RIM_FLIP_SIDE_LANDING_INWARD_M, cy)
                 if wall == "east":
@@ -3728,7 +3766,8 @@ class FallbackPolicyRunner:
             assert best_geom is not None
             x_tgt, y_tgt, edge_coord, y_inner_opt, landing_xy, occ_count = best_geom
 
-        # Compute release TCP Z (block underside & open tips both >= wall_top_z + rim_clearance_m)
+        # Compute release TCP Z (measured grasp offset + > 10 mm sanity refusal when available;
+        # falls back to calibrated 0.032 - delta(w_block) for standalone bench calls).
         w_blk = self.grasp_width_mm_for_color(color) if width_mm is None else _finite_float(width_mm, "width_mm")
         if width_mm is None:
             preopen_mm = self.preopen_actual_mm(color)
@@ -3740,7 +3779,28 @@ class FallbackPolicyRunner:
         wall_top_z = float(sb.wall_top_z_m)
         floor_here = self.floor_under_m(x_tgt, y_tgt)
 
-        rel_z_blk = wall_top_z + eff_clr + FINGERTIP_BELOW_TCP_M - delta_blk
+        used_measured_offset = False
+        if grasp_tcp_z_m is not None:
+            g_tcp_z = _finite_float(grasp_tcp_z_m, "grasp_tcp_z_m")
+            g_floor_z = (
+                _finite_float(grasp_floor_z_m, "grasp_floor_z_m")
+                if grasp_floor_z_m is not None
+                else (
+                    self._last_grasp_floor_z_m
+                    if self._last_grasp_floor_z_m is not None
+                    else float(self.floor.bin_floor_z_m)
+                )
+            )
+            planned_grasp_z = self._calibrated_grasp_z_for_surface(g_floor_z, w_blk)
+            if abs(g_tcp_z - planned_grasp_z) > 0.010:
+                raise ValueError(
+                    f"refused rim ledge flip ({wall}): measured grasp_tcp_z={g_tcp_z:.4f} m differs from "
+                    f"planned grasp_z={planned_grasp_z:.4f} m by {(g_tcp_z - planned_grasp_z) * 1000:+.1f} mm (> 10 mm)"
+                )
+            rel_z_blk = wall_top_z + eff_clr + (g_tcp_z - g_floor_z)
+            used_measured_offset = True
+        else:
+            rel_z_blk = wall_top_z + eff_clr + FINGERTIP_BELOW_TCP_M - delta_blk
         rel_z_open = wall_top_z + eff_clr + FINGERTIP_BELOW_TCP_M - delta_pre
         min_floor_z = floor_here + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
         release_tcp_z = max(self.workspace.z_min, rel_z_blk, rel_z_open, min_floor_z)
@@ -3760,17 +3820,44 @@ class FallbackPolicyRunner:
                     f"[{x_tgt:.4f}, {y_tgt:.4f}, {z_val:.4f}] outside safe workspace {self.workspace}"
                 )
 
-        # Build the two pure-vertical (0 deg tilt) wall-aligned orientations (+u_wall and -u_wall)
-        cand_quats: list[tuple[float, tuple[float, float, float, float], np.ndarray]] = []
+        # Build the two pure-vertical (0 deg tilt) wall-aligned orientations {theta_wall, theta_wall + pi}.
+        # Order/select by predicted wrist_3 nearest HOME_WRIST3 (NEVER nearest tool_x, which winds up on 90 deg ties!).
+        def _wrap_pi(rad: float) -> float:
+            return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+        home_w3_deg = _load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)
+        w3_now_rad: float | None = None
+        tool_yaw_now_rad: float | None = None
+        if q_start is not None:
+            q0_tmp = np.asarray([float(v) for v in q_start], dtype=np.float64)
+            if q0_tmp.shape == (6,) and np.all(np.isfinite(q0_tmp)):
+                from forgis import fk as _fk_yaw
+
+                T_now_yaw = _fk_yaw.fk(q0_tmp)
+                w3_now_rad = float(q0_tmp[5])
+                tool_yaw_now_rad = math.atan2(float(T_now_yaw[1, 0]), float(T_now_yaw[0, 0]))
+        elif current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad)):
+            w3_now_rad = float(current_wrist3_rad)
+            if start_tcp is not None and len(start_tcp) >= 7:
+                R_st = quat_xyzw_to_rotmat(*[float(v) for v in start_tcp[3:7]])
+                tool_yaw_now_rad = math.atan2(float(R_st[1, 0]), float(R_st[0, 0]))
+
+        cand_quats: list[tuple[float, float, float | None, tuple[float, float, float, float], np.ndarray]] = []
         tz = np.array([0.0, 0.0, -1.0], dtype=np.float64)
-        for sign in (+1.0, -1.0):
-            tx = np.array([sign * math.cos(theta_wall), sign * math.sin(theta_wall), 0.0], dtype=np.float64)
+        for sign, th_c in ((+1.0, theta_wall), (-1.0, theta_wall + math.pi)):
+            tx = np.array([math.cos(th_c), math.sin(th_c), 0.0], dtype=np.float64)
             ty = np.cross(tz, tx)
             R_c = np.column_stack([tx, ty, tz])
             q_c = tuple(float(v) for v in _R_to_quat_xyzw(R_c))
-            cand_quats.append((sign, q_c, R_c))
+            if w3_now_rad is not None and tool_yaw_now_rad is not None:
+                pred_w3_deg: float | None = math.degrees(w3_now_rad - _wrap_pi(th_c - tool_yaw_now_rad))
+                pred_dist = abs(pred_w3_deg - home_w3_deg)
+            else:
+                pred_w3_deg = None
+                pred_dist = 0.0 if sign > 0 else 1.0
+            cand_quats.append((pred_dist, sign, pred_w3_deg, q_c, R_c))
+        cand_quats.sort(key=lambda item: item[0])
 
-        home_w3_deg = _load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)
         fk_verified = False
         chosen_quat: tuple[float, float, float, float] | None = None
         chosen_w3_deg: float | None = None
@@ -3804,7 +3891,7 @@ class FallbackPolicyRunner:
 
             best_branch_key: tuple[float, float] | None = None
             errors: list[str] = []
-            for sign, q_c, _ in cand_quats:
+            for _pred_dist, sign, _pred_w3, q_c, _ in cand_quats:
                 try:
                     p1 = plan_segmented_ik_path(
                         q0,
@@ -3899,8 +3986,8 @@ class FallbackPolicyRunner:
                     f"refused rim ledge flip ({wall}): no IK+FK-valid wall-aligned orientation ({'; '.join(errors)})"
                 )
         else:
-            # Pure Cartesian / dry-run plan without joint state: +u_wall matches home-nearest branch
-            _, chosen_quat, R_chosen = cand_quats[0]
+            # Pure Cartesian / dry-run plan without joint state: pick candidate ordered nearest HOME_WRIST3
+            _, _, chosen_w3_deg, chosen_quat, R_chosen = cand_quats[0]
             tcp_T_cam = getattr(self.calib, "tcp_T_camera", None)
             p_cam_local = (
                 np.asarray(tcp_T_cam[:3, 3], dtype=np.float64)
@@ -3979,6 +4066,7 @@ class FallbackPolicyRunner:
             min_arm_floor_clearance_m=min_arm_clr,
             max_cartesian_drift_m=max_drift,
             waypoints=waypoints,
+            used_measured_grasp_offset=used_measured_offset,
         )
 
     def rim_ledge_flip_held_block(
@@ -3994,6 +4082,8 @@ class FallbackPolicyRunner:
         rim_clearance_m: float | None = None,
         settle_s: float | None = None,
         held_width_m: float | None = None,
+        grasp_tcp_z_m: float | None = None,
+        grasp_floor_z_m: float | None = None,
         occupied_xy: Sequence[Sequence[float]] | None = None,
         exclude_xy: Sequence[float] | None = None,
         should_stop: Callable[[], bool] | None = None,
@@ -4083,6 +4173,8 @@ class FallbackPolicyRunner:
                 else None
             )
             eff_exclude = exclude_xy if exclude_xy is not None else self._last_grasp_hit_xy
+            eff_grasp_tcp_z = grasp_tcp_z_m if grasp_tcp_z_m is not None else self._last_grasp_tcp_z_m
+            eff_grasp_floor_z = grasp_floor_z_m if grasp_floor_z_m is not None else self._last_grasp_floor_z_m
             plan = self.plan_rim_ledge_flip(
                 rim_wall=rim_wall,
                 color=color,
@@ -4094,6 +4186,9 @@ class FallbackPolicyRunner:
                 occupied_xy=occupied_xy,
                 exclude_xy=eff_exclude,
                 q_start=q_start_arg,
+                start_tcp=st.get("tcp_pose"),
+                grasp_tcp_z_m=eff_grasp_tcp_z,
+                grasp_floor_z_m=eff_grasp_floor_z,
                 require_fk=(not self.dry_run_motions),
             )
             self._last_rim_flip_plan = plan
@@ -4185,6 +4280,8 @@ class FallbackPolicyRunner:
             reopened = after_width is not None and float(after_width) >= reopen_thresh - 1e-6
             if reopened:
                 self._last_rim_flip_xy = plan.landing_xy
+                self._last_grasp_tcp_z_m = None
+                self._last_grasp_floor_z_m = None
             w3_str = f", w3={plan.wrist3_deg:+.1f}deg" if plan.wrist3_deg is not None else ""
             pre_s = f"{pre_width * 1000:.1f}mm" if pre_width is not None else "n/a"
             po_s = f"{pre_open_width * 1000:.1f}mm" if pre_open_width is not None else "n/a"
@@ -5403,6 +5500,8 @@ class FallbackPolicyRunner:
         """
         t0 = time.monotonic()
         self._last_grasp_checkpoints = None
+        self._last_grasp_tcp_z_m = None
+        self._last_grasp_floor_z_m = None
 
         def _stopped() -> bool:
             return (
@@ -5684,11 +5783,51 @@ class FallbackPolicyRunner:
                 )
                 w_close: float | None = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
                 ok_a, note_a = True, "dry-run ok"
+                measured_grasp_tcp_z: float | None = float(grasp_z)
             else:
                 self.cell.gripper_move(close_cmd_m, self.gripper_force_n)
                 gs_a = self.cell.gripper_state()
                 w_close = gs_a.get("width") if isinstance(gs_a, dict) else None
                 ok_a, note_a = self.check_grasp_width(w_close, color=target_color)
+                st_close = self.cell.state()
+                tcp_close = st_close.get("tcp_pose") if isinstance(st_close, dict) else None
+                measured_grasp_tcp_z = (
+                    float(tcp_close[2])
+                    if isinstance(tcp_close, (list, tuple, np.ndarray))
+                    and len(tcp_close) >= 3
+                    and math.isfinite(float(tcp_close[2]))
+                    else None
+                )
+
+            # #132.2: Refuse fail-closed if actual grasp TCP z deviates > 10 mm from planned grasp_z!
+            if (
+                not self.dry_run_motions
+                and measured_grasp_tcp_z is not None
+                and abs(measured_grasp_tcp_z - float(grasp_z)) > 0.010
+            ):
+                self._open_gripper_for_release(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=(
+                        f"refused grasp: measured grasp_tcp_z={measured_grasp_tcp_z:.4f} m differs from "
+                        f"planned grasp_z={float(grasp_z):.4f} m by "
+                        f"{(measured_grasp_tcp_z - float(grasp_z)) * 1000:+.1f} mm (> 10 mm)"
+                    ),
+                    error_kind="grasp_z_mismatch",
+                    min_gripper_width_m=w_close,
+                    last_gripper_width_m=w_close,
+                    steps=4,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            grasp_floor_z = (
+                max(self.staging_pad_z_m(), self.floor_under_m(float(hit[0]), float(hit[1])))
+                if from_staging
+                else self.floor.z_at(float(hit[0]), float(hit[1]))
+            )
+            self._last_grasp_tcp_z_m = measured_grasp_tcp_z
+            self._last_grasp_floor_z_m = float(grasp_floor_z)
 
             ckpt_a = f"close={_fmt_w(w_close, ok_a)}"
             # Step A verification: BEFORE lifting out of bin or transiting!
@@ -5929,6 +6068,8 @@ class FallbackPolicyRunner:
                     stop_event,
                     color=target_color,
                     held_width_m=held_width,
+                    grasp_tcp_z_m=self._last_grasp_tcp_z_m,
+                    grasp_floor_z_m=self._last_grasp_floor_z_m,
                     exclude_xy=self._last_grasp_hit_xy,
                     should_stop=should_stop,
                 )
@@ -6216,6 +6357,8 @@ class FallbackPolicyRunner:
             self._staging_target_xyz = None
             self._target_candidate = None
             self._target_short_yaw_rad = None
+            self._last_grasp_tcp_z_m = None
+            self._last_grasp_floor_z_m = None
 
     def soft_stop(self) -> str:
         """Stop active motion without latching E-STOP; aborts any in-flight go_home/_move_pose RPC."""

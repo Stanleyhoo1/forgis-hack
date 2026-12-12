@@ -1892,6 +1892,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 class _KitFallbackCell:
                     def __init__(self) -> None:
                         self.q = q_refused.copy()
+                        self.tcp: list[float] | None = None
                         self.at_kit = False
                         self.width = gc.open_width_m
                         self.gripper_cmds: list[float] = []
@@ -1901,7 +1902,11 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                         return {
                             "mode": "ready",
                             "position": self.q.tolist(),
-                            "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                            "tcp_pose": (
+                                list(self.tcp)
+                                if self.tcp is not None
+                                else TestFallbackPickReadyUnified._pose_from_q(self.q)
+                            ),
                             "moving": False,
                         }
 
@@ -1909,10 +1914,12 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                         if self.at_kit:
                             # Refuse release descent & post-release lift so IK fallback must handle both!
                             raise CellError(ur_refusal)
+                        self.tcp = list(pose)
                         return "ok"
 
                     def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
                         self.q = np.asarray(joints, dtype=float).copy()
+                        self.tcp = None
                         if self.at_kit:
                             self.kit_move_j_calls.append(list(joints))
                         return "move_j ok"
@@ -1941,6 +1948,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 def _fake_go_home(_cell, *, pose="home", **_kw):
                     self.assertEqual(pose, "kit_above")
                     cell.q = q_kit.copy()
+                    cell.tcp = None
                     cell.at_kit = True
                     return {"final_deg": np.degrees(q_kit).tolist()}
 
@@ -4234,6 +4242,7 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                 class _FlipIKCell:
                     def __init__(self) -> None:
                         self.q = q_refused.copy()
+                        self.tcp: list[float] | None = None
                         self.at_staging = False
                         self.width = gc.open_width_m
                         self.flip_move_l_poses: list[list[float]] = []
@@ -4243,7 +4252,11 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                         return {
                             "mode": "ready",
                             "position": self.q.tolist(),
-                            "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                            "tcp_pose": (
+                                list(self.tcp)
+                                if self.tcp is not None
+                                else TestFallbackPickReadyUnified._pose_from_q(self.q)
+                            ),
                             "moving": False,
                         }
 
@@ -4251,10 +4264,12 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                         if self.at_staging:
                             self.flip_move_l_poses.append(list(pose))
                             raise CellError(ur_refusal)
+                        self.tcp = list(pose)
                         return "ok"
 
                     def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
                         self.q = np.asarray(joints, dtype=float).copy()
+                        self.tcp = None
                         if self.at_staging:
                             self.flip_move_j_calls.append(list(joints))
                         return "move_j ok"
@@ -4293,6 +4308,7 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                 def _fake_go_home_staging(_cell, *, pose="home", **_kw):
                     self.assertEqual(pose, "staging_above")
                     cell_fik.q = q_staging_real.copy()
+                    cell_fik.tcp = None
                     cell_fik.at_staging = True
                     return {"final_deg": np.degrees(q_staging_real).tolist()}
 
@@ -5621,11 +5637,16 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
         p_right = fb.plan_rim_ledge_flip(rim_wall="near", x_m=fc.source_bin.x_max - 0.01, q_start=q_source, require_fk=True)
         self.assertAlmostEqual(p_right.x_m, fc.source_bin.x_max - 0.06, places=6)
 
-        # 2. East & West walls (#126): target 8 mm inward at y=0.590, jaws open along Y so block long axis is along X,
-        #    landing zone +-70 mm inward, verified IK+FK from BOTH source_above and staging_above!
-        for wall, exp_x, exp_land_x in (
-            ("east", fc.source_bin.x_max - 0.008, fc.source_bin.x_max - 0.070),
-            ("west", fc.source_bin.x_min + 0.008, fc.source_bin.x_min + 0.070),
+        # 2. East & West walls (#126, #132.3): dynamic wall_lines inner edge at y=0.590, 8 mm inward ->
+        #    east (0.3586, 0.590) w3 ~ -134 deg, west (0.1261, 0.590) w3 ~ -117 deg, jaws open along Y so block long
+        #    axis is along X, landing zone 70 mm inward, verified IK+FK from BOTH source_above and staging_above!
+        east_inner_x = fc.source_bin.east_wall_inner_edge_x(0.590)
+        west_inner_x = fc.source_bin.west_wall_inner_edge_x(0.590)
+        self.assertAlmostEqual(east_inner_x - 0.008, 0.3586, delta=0.0005)
+        self.assertAlmostEqual(west_inner_x + 0.008, 0.1261, delta=0.0005)
+        for wall, exp_x, exp_land_x, exp_w3 in (
+            ("east", east_inner_x - 0.008, east_inner_x - 0.070, -133.81),
+            ("west", west_inner_x + 0.008, west_inner_x + 0.070, -117.01),
         ):
             for start_name, q_start in (("source_above", q_source), ("staging_above", q_stage)):
                 with self.subTest(wall=wall, start=start_name):
@@ -5645,6 +5666,7 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
                     self.assertGreater(abs(float(R_s[0, 1])), 0.99)
                     self.assertIsNotNone(p_side.wrist3_deg)
                     assert p_side.wrist3_deg is not None
+                    self.assertAlmostEqual(p_side.wrist3_deg, exp_w3, delta=1.5)
                     self.assertLessEqual(abs(p_side.wrist3_deg - home_w3_deg), 180.0)
                     self.assertLess(p_side.max_cartesian_drift_m, 0.002)
 
@@ -5716,7 +5738,8 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
             )
             return int(round(float(img_pts[0, 0, 0]))), int(round(float(img_pts[0, 0, 1])))
 
-        land_pt = (fc.source_bin.x_max - 0.070, 0.590, fc.z_at(fc.source_bin.x_max - 0.070, 0.590) + fb.h_c_m)
+        east_land_x = fc.source_bin.east_wall_inner_edge_x(0.590) - 0.070
+        land_pt = (east_land_x, 0.590, fc.z_at(east_land_x, 0.590) + fb.h_c_m)
         far_pt = (0.240, 0.640, fc.z_at(0.240, 0.640) + fb.h_c_m)
         wall_pt = (fc.source_bin.x_min + 0.010, 0.590, fc.z_at(fc.source_bin.x_min + 0.010, 0.590) + fb.h_c_m)
         img = np.full((768, 1024, 3), (185, 185, 185), dtype=np.uint8)
@@ -6019,12 +6042,14 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
         # 2. Default flip_mode="rim" in FallbackPolicyRunner.run_stage2(FLIP) does NOT require staging_above pose!
         class _NoStagingCell:
             def __init__(self) -> None:
+                self.tcp = list(tcp_src)
                 self.width = 0.0692
 
             def state(self) -> dict:
-                return {"mode": "ready", "moving": False, "position": q_source.tolist(), "tcp_pose": list(tcp_src)}
+                return {"mode": "ready", "moving": False, "position": q_source.tolist(), "tcp_pose": list(self.tcp)}
 
-            def move_l(self, *_a, **_kw) -> str:
+            def move_l(self, pose, *_a, **_kw) -> str:
+                self.tcp = list(pose)
                 return "ok"
 
             def gripper_move(self, width, force) -> dict:
@@ -6079,6 +6104,237 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
         with mock.patch.object(fb_mod, "connect", return_value=_PlanOnlyCell()):
             rc_plan = fb_mod.main(["--mode", "plan", "--flip-mode", "rim", "--rim-wall", "east"])
         self.assertEqual(rc_plan, 0)
+
+    def test_132_wrist3_home_nearest_all_3_walls_x_6_block_yaws_no_windup(self) -> None:
+        """#132.1 & #132.3: Real-config IK+FK matrix over all 3 walls (near/east/west) x 6 block yaws (0..150 deg)
+        plus signed stress yaws (-90, -150 deg) verifies wrist_3 selects nearest HOME_WRIST3 and NEVER winds up."""
+        from forgis import fk
+        from forgis.ik_move import plan_segmented_ik_path
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_source = np.radians(poses["source_above"]["joints_deg"])
+        home_w3_deg = float(poses["home"]["joints_deg"][5])
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=False)
+
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        floor_c = fc.z_at(cx, cy)
+        gz = fb.safe_grasp_z_m(cx, cy, color="blue")
+        tz_pick = max(fb._effective_transit_z_m(), fc.source_bin.wall_top_z_m + 0.12 + FINGERTIP_BELOW_TCP_M)
+
+        exp_xy = {
+            "near": (0.2400, 0.4237),
+            "east": (0.3586, 0.5900),
+            "west": (0.1261, 0.5900),
+        }
+        exp_w3_primary = {"near": -48.92, "east": -133.81, "west": -117.01}
+
+        for yaw_deg in (0, 30, 60, 90, 120, 150):
+            syaw = math.radians(yaw_deg)
+            tx_b = np.array([math.cos(syaw), math.sin(syaw), 0.0], dtype=float)
+            tz_b = np.array([0.0, 0.0, -1.0], dtype=float)
+            ty_b = np.cross(tz_b, tx_b)
+            q_raw = rotmat_to_quat_xyzw(np.column_stack([tx_b, ty_b, tz_b]))
+            p_pick = plan_segmented_ik_path(q_source, [cx, cy, tz_pick, *q_raw], floor=fb._fk_floor_arg())
+            q_after = p_pick.joint_waypoints[-1]
+
+            for wall in ("near", "east", "west"):
+                with self.subTest(wall=wall, yaw_deg=yaw_deg):
+                    plan = fb.plan_rim_ledge_flip(
+                        rim_wall=wall,
+                        color="blue",
+                        q_start=q_after,
+                        grasp_tcp_z_m=gz,
+                        grasp_floor_z_m=floor_c,
+                        require_fk=True,
+                    )
+                    self.assertTrue(plan.fk_verified)
+                    self.assertTrue(plan.used_measured_grasp_offset)
+                    self.assertAlmostEqual(plan.x_m, exp_xy[wall][0], delta=0.0005)
+                    self.assertAlmostEqual(plan.y_m, exp_xy[wall][1], delta=0.0005)
+                    self.assertIsNotNone(plan.wrist3_deg)
+                    assert plan.wrist3_deg is not None
+                    # Must pick home-nearest branch (near ~ -49, east ~ -134, west ~ -117), NEVER wind up to -217/-366!
+                    self.assertAlmostEqual(plan.wrist3_deg, exp_w3_primary[wall], delta=1.5)
+                    self.assertLessEqual(abs(plan.wrist3_deg - home_w3_deg), 180.0)
+                    self.assertLess(plan.max_cartesian_drift_m, 0.002)
+
+        # Signed stress yaws (-90, -150 deg) also never wind up beyond +-180 deg from HOME_WRIST3
+        for yaw_deg in (-90, -150):
+            syaw = math.radians(yaw_deg)
+            tx_b = np.array([math.cos(syaw), math.sin(syaw), 0.0], dtype=float)
+            tz_b = np.array([0.0, 0.0, -1.0], dtype=float)
+            ty_b = np.cross(tz_b, tx_b)
+            q_raw = rotmat_to_quat_xyzw(np.column_stack([tx_b, ty_b, tz_b]))
+            p_pick = plan_segmented_ik_path(q_source, [cx, cy, tz_pick, *q_raw], floor=fb._fk_floor_arg())
+            q_after = p_pick.joint_waypoints[-1]
+            for wall in ("near", "east", "west"):
+                with self.subTest(wall=wall, signed_yaw_deg=yaw_deg):
+                    plan = fb.plan_rim_ledge_flip(rim_wall=wall, color="blue", q_start=q_after, require_fk=True)
+                    self.assertTrue(plan.fk_verified)
+                    assert plan.wrist3_deg is not None
+                    self.assertLessEqual(abs(plan.wrist3_deg - home_w3_deg), 180.0)
+
+        # Pure Cartesian branch selection (no q_start) on the 90 deg near-wall tie picks home-nearest wrist_3 (~-40 deg),
+        # NEVER the -218 deg wind-up branch!
+        R_90 = np.column_stack([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+        tcp_90 = [cx, cy, tz_pick, *rotmat_to_quat_xyzw(R_90)]
+        plan_tie = fb.plan_rim_ledge_flip(
+            rim_wall="near",
+            color="blue",
+            start_tcp=tcp_90,
+            current_wrist3_rad=math.radians(-128.0),
+            home_wrist3_deg=home_w3_deg,
+            require_fk=False,
+        )
+        self.assertIsNotNone(plan_tie.wrist3_deg)
+        assert plan_tie.wrist3_deg is not None
+        self.assertAlmostEqual(plan_tie.wrist3_deg, -36.62, delta=2.0)
+        self.assertLess(abs(plan_tie.wrist3_deg - home_w3_deg), 20.0)
+
+    def test_132_measured_grasp_tcp_z_offset_and_10mm_sanity_refusal(self) -> None:
+        """#132.2: Rim release TCP Z uses measured (grasp_tcp_z - floor_z) offset (~27.5 mm), refuses > 10 mm
+        deviations fail-closed in BOTH grasp_and_lift_from_bin() and plan_rim_ledge_flip(), and falls back cleanly
+        to 0.032 - delta(w_block) for standalone bench calls."""
+        from forgis import fk
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_source = np.radians(poses["source_above"]["joints_deg"])
+        T_src = fk.fk(q_source)
+        tcp_src = list(T_src[:3, 3]) + rotmat_to_quat_xyzw(T_src[:3, :3])
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=False)
+
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        floor_c = fc.z_at(cx, cy)
+        gz_blue = fb.safe_grasp_z_m(cx, cy, color="blue")
+
+        # 1. Exact measured grasp offset (~27.5 mm) -> release_tcp_z = wall_top_z + 0.005 + (grasp_tcp_z - floor_z)
+        p_meas = fb.plan_rim_ledge_flip(
+            rim_wall="near",
+            color="blue",
+            q_start=q_source,
+            grasp_tcp_z_m=gz_blue,
+            grasp_floor_z_m=floor_c,
+            require_fk=True,
+        )
+        exp_meas_z = fc.source_bin.wall_top_z_m + 0.005 + (gz_blue - floor_c)
+        self.assertTrue(p_meas.used_measured_grasp_offset)
+        self.assertAlmostEqual(gz_blue - floor_c, 0.0275, delta=0.0005)
+        self.assertAlmostEqual(p_meas.release_tcp_z_m, exp_meas_z, places=6)
+        self.assertGreaterEqual(p_meas.held_tips_above_rim_m, 0.005 - 1e-6)
+        self.assertGreaterEqual(p_meas.open_tips_above_rim_m, 0.005 - 1e-6)
+
+        # Small +4 mm measured shift is accepted and propagates directly into release_tcp_z_m
+        p_shift = fb.plan_rim_ledge_flip(
+            rim_wall="near",
+            color="blue",
+            q_start=q_source,
+            grasp_tcp_z_m=gz_blue + 0.004,
+            grasp_floor_z_m=floor_c,
+            require_fk=True,
+        )
+        self.assertTrue(p_shift.used_measured_grasp_offset)
+        self.assertAlmostEqual(p_shift.release_tcp_z_m, exp_meas_z + 0.004, places=6)
+
+        # Standalone bench call (grasp_tcp_z_m=None) falls back to 0.032 - delta(w_block)
+        p_stand = fb.plan_rim_ledge_flip(rim_wall="near", color="blue", q_start=q_source, require_fk=True)
+        self.assertFalse(p_stand.used_measured_grasp_offset)
+        self.assertAlmostEqual(
+            p_stand.release_tcp_z_m,
+            fc.source_bin.wall_top_z_m + 0.005 + FINGERTIP_BELOW_TCP_M - gc.delta_m(46.5),
+            places=6,
+        )
+
+        # > 10 mm deviation in plan_rim_ledge_flip refuses fail-closed (both high and low)
+        for bad_dz in (+0.012, -0.012):
+            with self.subTest(bad_dz=bad_dz):
+                with self.assertRaisesRegex(ValueError, "> 10 mm"):
+                    fb.plan_rim_ledge_flip(
+                        rim_wall="near",
+                        color="blue",
+                        q_start=q_source,
+                        grasp_tcp_z_m=gz_blue + bad_dz,
+                        grasp_floor_z_m=floor_c,
+                        require_fk=True,
+                    )
+
+        # 2. Live grasp_and_lift_from_bin -> rim_ledge_flip_held_block handoff with +3 mm real offset vs +15 mm refusal
+        class _GraspZCell:
+            def __init__(self, z_bias_m: float) -> None:
+                self.z_bias_m = float(z_bias_m)
+                self.tcp = list(tcp_src)
+                self.width = gc.open_width_m
+                self.moves: list[list[float]] = []
+                self.reopened_after_close = False
+                self._closed_once = False
+
+            def state(self) -> dict:
+                reported_tcp = list(self.tcp)
+                if self._closed_once and reported_tcp[2] < 0.05:
+                    reported_tcp[2] += self.z_bias_m
+                return {"mode": "ready", "moving": False, "position": q_source.tolist(), "tcp_pose": reported_tcp}
+
+            def move_l(self, pose, *_a, **_kw) -> str:
+                self.tcp = list(pose)
+                self.moves.append(list(pose))
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                if width < gc.command_m_for_actual_mm(50.0):
+                    self._closed_once = True
+                    self.width = 0.0692
+                else:
+                    if self._closed_once:
+                        self.reopened_after_close = True
+                    self.width = 0.0839
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        # 2a. Valid +3 mm measured grasp offset flows automatically into rim_ledge_flip_held_block & clears after release
+        c_ok = _GraspZCell(z_bias_m=+0.003)
+        fb_ok = FallbackPolicyRunner(cell=c_ok, estop_cell=c_ok, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        res_g = fb_ok.grasp_and_lift_from_bin(
+            threading.Event(), target_xyz=(cx, cy, floor_c + fb_ok.h_c_m), expected_color="blue"
+        )
+        self.assertTrue(res_g.ok, res_g.reason)
+        self.assertIsNotNone(fb_ok._last_grasp_tcp_z_m)
+        assert fb_ok._last_grasp_tcp_z_m is not None
+        self.assertAlmostEqual(fb_ok._last_grasp_tcp_z_m, gz_blue + 0.003, places=6)
+
+        res_f = fb_ok.rim_ledge_flip_held_block(threading.Event(), rim_wall="near", color="blue", settle_s=0.0)
+        self.assertTrue(res_f.ok, res_f.reason)
+        assert fb_ok._last_rim_flip_plan is not None
+        self.assertTrue(fb_ok._last_rim_flip_plan.used_measured_grasp_offset)
+        self.assertAlmostEqual(fb_ok._last_rim_flip_plan.release_tcp_z_m, exp_meas_z + 0.003, places=6)
+        # Cleared after release so stale grasp Z cannot bleed into a later standalone call
+        self.assertIsNone(fb_ok._last_grasp_tcp_z_m)
+        self.assertIsNone(fb_ok._last_grasp_floor_z_m)
+
+        # 2b. Bad +15 mm (> 10 mm) grasp_tcp_z deviation refuses fail-closed, reopens, and lifts straight up!
+        c_bad = _GraspZCell(z_bias_m=+0.015)
+        fb_bad = FallbackPolicyRunner(cell=c_bad, estop_cell=c_bad, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        res_bad = fb_bad.grasp_and_lift_from_bin(
+            threading.Event(), target_xyz=(cx, cy, floor_c + fb_bad.h_c_m), expected_color="blue"
+        )
+        self.assertFalse(res_bad.ok)
+        self.assertEqual(res_bad.error_kind, "grasp_z_mismatch")
+        self.assertIn("> 10 mm", res_bad.reason)
+        self.assertTrue(c_bad.reopened_after_close)
+        self.assertGreaterEqual(c_bad.tcp[2], fb_bad._effective_transit_z_m() - 1e-4)
+        self.assertIsNone(fb_bad._last_grasp_tcp_z_m)
 
 
 if __name__ == "__main__":
