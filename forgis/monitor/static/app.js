@@ -258,25 +258,56 @@ function cyl(a, b, r, mat) {
 }
 const armGroup = new THREE.Group(), ghostGroup = new THREE.Group();
 const gripGroup = new THREE.Group();   // in tool0 frame
-scene.add(armGroup, ghostGroup, gripGroup);
-{ // 2F-140: coupling at z 0.011, body d.085 h.115, fingers to z .232, close along x
+const TCP_Z = 0.240;   // tool.yaml, fk.py TCP_FROM_TOOL0_M: flange face to the closed fingertips' ends
+const tcpMark = new THREE.Mesh(new THREE.SphereGeometry(0.008, 12, 8), new THREE.MeshBasicMaterial({ color: 0xff4040 }));
+tcpMark.userData.mark = 'tcp';
+scene.add(armGroup, ghostGroup, gripGroup, tcpMark);
+gripGroup.visible = tcpMark.visible = false;   // until the first frames arrive: not at the base origin
+{ // 2F-140: coupling at z 0.011, body d.085 h.115, closed fingertips at TCP_Z, close along x
   const body = new THREE.Mesh(new THREE.CylinderGeometry(0.0425, 0.0425, 0.115, 20), matBody);
   body.rotation.x = Math.PI / 2; body.position.z = 0.011 + 0.115 / 2; gripGroup.add(body);
   gripGroup.userData.fingers = [];
   for (const side of [-1, 1]) {
     const f = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.045, 0.117), matFing);
-    f.position.set(0, 0, (0.011 + 0.115 + 0.232) / 2);
+    f.position.set(0, 0, TCP_Z - 0.117 / 2);
     gripGroup.add(f); gripGroup.userData.fingers.push({ mesh: f, side });
   }
 }
-function rebuild(group, frames, mat) {
+// The frames are ur_description's link frames, each on its joint's axis: shoulder-lift and elbow in the plane through
+// the base axis, wrist 1 d4 = 0.174 m out of it along the elbow axis. The UR12e's links are not on the lines between
+// them: the upper arm sits 0.1762 m out along the shoulder-lift axis, the forearm 0.0393 m out along the elbow axis,
+// and the wrist-1 housing runs from the forearm 0.135 m along its own axis to the wrist_1 origin (ur_description
+// config/ur12e/visual_parameters.yaml, as sim/assets/make_urdf.py; its meshes put the tube centres within 4 mm of
+// these). Straight lines between the origins put the upper arm on the base axis and skew the forearm (16.5 deg).
+const UPPER_ARM_Z = 0.1762, FOREARM_Z = 0.0393, WRIST1_Z = -0.135;
+const alongZ = (p, f, dz) => p.clone().add(new THREE.Vector3(0, 0, dz).applyQuaternion(f.q));   // p + dz * f's z axis
+// frames [base, shoulder, upper_arm, forearm, wrist_1, wrist_2, wrist_3, tool0, tcp] -> [from, to, radius, kind]
+function armBodies(fr) {
+  const [base, sh, ua, fa, w1, w2, w3] = fr;
+  const ua0 = alongZ(ua.p, ua, UPPER_ARM_Z), ua1 = alongZ(fa.p, ua, UPPER_ARM_Z);
+  const fa0 = alongZ(fa.p, fa, FOREARM_Z), fa1 = alongZ(w1.p, w1, WRIST1_Z);
+  return [
+    [base.p, sh.p, 0.075, 'base'],   // base and shoulder-pan housing
+    [ua.p, ua0, 0.07, 'joint'],      // shoulder-lift housing, along its axis
+    [ua0, ua1, 0.055, 'link'],       // upper arm
+    [ua1, fa.p, 0.06, 'joint'],      // elbow housing, along its axis
+    [fa0, fa1, 0.045, 'link'],       // forearm
+    [fa1, w1.p, 0.045, 'joint'],     // wrist-1 housing, along its axis
+    [w1.p, w2.p, 0.045, 'joint'],    // wrist 2
+    [w2.p, w3.p, 0.045, 'joint'],    // wrist 3, to the flange (tool0)
+  ];
+}
+function rebuild(group, frames, ghost) {
   for (const c of group.children) c.geometry.dispose();   // else GPU buffers leak at 10 Hz
   group.clear();
-  for (let i = 0; i + 1 < frames.length - 2 && i + 1 < frames.length; i++) {
-    const a = frames[i].p, b = frames[i + 1].p;
-    if (a.distanceTo(b) > 1e-4) group.add(cyl(a, b, 0.04, mat));
-    const j = new THREE.Mesh(new THREE.SphereGeometry(0.05, 16, 12), matJoint);
-    j.position.copy(b); group.add(j);
+  for (const [a, b, r, kind] of armBodies(frames)) {
+    const mat = ghost ? matGhost : kind === 'link' ? matArm : matJoint;
+    if (a.distanceTo(b) > 1e-4) group.add(cyl(a, b, r, mat));
+    if (kind === 'link') continue;
+    for (const p of kind === 'base' ? [b] : [a, b]) {   // round the housings' ends
+      const j = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), mat);
+      j.position.copy(p); group.add(j);
+    }
   }
 }
 function update3D(d) {
@@ -290,16 +321,18 @@ function animate() {
   if (lastFrames && dirty3d) {
     dirty3d = false;
     const frames = lastFrames.map(decompose);
-    rebuild(armGroup, frames, matArm);
+    rebuild(armGroup, frames, false);
     const t0 = frames[7];
     gripGroup.position.copy(t0.p); gripGroup.quaternion.copy(t0.q);
+    tcpMark.position.copy(frames[8].p);
+    gripGroup.visible = tcpMark.visible = true;
     const gap = Math.max(0, Math.min(0.14, (lastWidth - 0.0148) / (0.1384 - 0.0148) * 0.14));
     for (const { mesh, side } of gripGroup.userData.fingers) mesh.position.x = side * (gap / 2 + 0.02);
     if (lastTarget) {
       const tf = lastTarget.map(decompose);
       const same = tf[8].p.distanceTo(frames[8].p) < 1e-3;
       ghostGroup.visible = !same;
-      if (!same) rebuild(ghostGroup, tf, matGhost);
+      if (!same) rebuild(ghostGroup, tf, true);
     } else ghostGroup.visible = false;
   }
   controls.update(); renderer.render(scene, camera);

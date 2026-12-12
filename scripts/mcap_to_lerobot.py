@@ -3,6 +3,9 @@
     python scripts/mcap_to_lerobot.py ~/episodes/* --out data/lerobot/kitting
     python scripts/mcap_to_lerobot.py ~/episodes --out data/lerobot/kitting --no-split --flip cam1
 
+Cameras with a view in config/cameras.json (cam1) are cropped to it and scaled back to their size, after --flip, with
+the same pixels LiveCellPolicyRunner crops at inference (forgis/camera_view.py). --no-crop keeps the full frame.
+
 Needs: pip install mcap mcap-ros2-support numpy pandas pyarrow, and ffmpeg on the PATH. No ROS and no cell.
 
 Each episode is read with example_scripts/read_episode.py: messages matched by header.stamp, one step per frame on a
@@ -39,7 +42,10 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "example_scripts"))
+sys.path.insert(0, str(ROOT))
 from read_episode import read  # noqa: E402
+
+from forgis.camera_view import View, crop_box, ffmpeg_filter, load_views  # noqa: E402
 
 STAGE1_TASK = "approach and inspect the terminal block"
 CHUNK = 1000
@@ -287,13 +293,14 @@ def mend_distinct(frames: list[bytes]) -> tuple[list[bytes | None], int, int]:
     return out, out.count(None), torn
 
 
-def encode(frames: list[bytes], path: Path, fps: float, flip: bool) -> None:
-    """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip."""
+def encode(frames: list[bytes], path: Path, fps: float, flip: bool, crop: str | None = None) -> None:
+    """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip, then cropped by an ffmpeg crop filter."""
     path.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", f"{fps:g}", "-c:v", "mjpeg",
            "-i", "-"]
-    if flip:
-        cmd += ["-vf", "hflip,vflip"]
+    filters = (["hflip,vflip"] if flip else []) + ([crop] if crop else [])
+    if filters:
+        cmd += ["-vf", ",".join(filters)]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", "-g", "15", str(path)]
     subprocess.run(cmd, input=b"".join(frames), check=True)
 
@@ -308,8 +315,12 @@ def image_shape(jpeg: bytes) -> list[int]:
 class Writer:
     """Collects episodes into one LeRobot v2.0 dataset folder."""
 
-    def __init__(self, out: Path, fps: float | None, flip: set[str]):
-        self.out, self.fps, self.flip = out, fps, flip
+    def __init__(self, out: Path, fps: float | None, flip: set[str], views: dict[str, View] | None = None):
+        self.out, self.fps, self.flip, self.views = out, fps, flip, views or {}
+        for cam, view in self.views.items():
+            if view.needs_flip and cam not in flip:
+                raise ValueError(f"{cam}'s crop (config/cameras.json) is defined on the upright frame: "
+                                 f"pass --flip {cam}, or --no-crop")
         self.tasks: dict[str, int] = {}
         self.episodes: list[dict] = []
         self.frames = 0
@@ -332,9 +343,11 @@ class Writer:
             jpegs, bad, torn = patch_corrupt(jpegs)
             if bad or torn:
                 print(f"{source} {cam}: {bad} corrupt frame(s) replaced, {torn} torn of {len(jpegs)} mended from neighbours")
-            self.cameras.setdefault(cam, image_shape(jpegs[0]))
+            shape = self.cameras.setdefault(cam, image_shape(jpegs[0]))  # the crop is scaled back to this size
             key = f"observation.images.{cam}"
-            encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip)
+            crop = ffmpeg_filter(self.views[cam], shape[1], shape[0]) if cam in self.views else None
+            encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip,
+                   crop)
         table = pd.DataFrame({
             "observation.state": list(state.astype(np.float32)),
             "action": list(action.astype(np.float32)),
@@ -355,6 +368,11 @@ class Writer:
     def finish(self) -> None:
         meta = self.out / "meta"
         meta.mkdir(parents=True, exist_ok=True)
+        # Which crop this dataset was made with: the live policy must use the same (config/cameras.json).
+        (meta / "camera_views.json").write_text(json.dumps({
+            cam: {"crop": list(view.crop), "flipped": cam in self.flip,
+                  "box_px": list(crop_box(view, self.cameras[cam][1], self.cameras[cam][0]))}
+            for cam, view in self.views.items() if cam in self.cameras}, indent=2))
         names = JOINTS + ["gripper"]
         features = {
             f"observation.images.{cam}": {
@@ -404,7 +422,7 @@ class Writer:
 def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str = STAGE1_TASK,
             stage2_task: str | None = None, flip: set[str] = frozenset(), fps: float | None = None,
             keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None,
-            protect: list[Path] = ()) -> dict:
+            protect: list[Path] = (), views: dict[str, View] | None = None) -> dict:
     """Write the dataset; returns counts of what was written and skipped. `protect`: more folders --out mustn't hold."""
     if out.exists():
         out_abs = out.resolve()
@@ -413,7 +431,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         if inside:
             raise ValueError(f"--out {out} holds the episodes or skill logs being converted ({inside[0]}); pick another folder")
         shutil.rmtree(out)
-    writer = Writer(out, None, set(flip))
+    writer = Writer(out, None, set(flip), views)
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
               "gripper_commands": 0, "servo_actions": 0, "skipped": []}
     for folder in folders:
@@ -497,6 +515,8 @@ def main(argv=None) -> int:
     parser.add_argument("--skill-logs", help="folder of <episode id>.skills.jsonl (else <episode>/skills.jsonl)")
     parser.add_argument("--only", help="file listing the episode folder names to convert (one per line)")
     parser.add_argument("--exclude", help="file listing episode folder names to leave out (one per line)")
+    parser.add_argument("--cameras-config", help="camera views to crop to (default config/cameras.json)")
+    parser.add_argument("--no-crop", action="store_true", help="keep every camera's full frame")
     args = parser.parse_args(argv)
     folders = found = episode_folders(args.episodes)
     names = lambda path: {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}  # noqa: E731
@@ -510,9 +530,12 @@ def main(argv=None) -> int:
         print("no episode folders (with episode.json) found")
         return 1
     try:
+        views = {} if args.no_crop else load_views(args.cameras_config)
+        for view in views.values():
+            print(f"{view.camera}: cropped to {list(view.crop)} of the upright frame (config/cameras.json)")
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
                          set(args.flip), args.fps, args.keep_failed, args.skip_s,
-                         Path(args.skill_logs) if args.skill_logs else None, found)
+                         Path(args.skill_logs) if args.skill_logs else None, found, views)
     except ValueError as e:
         print(e)
         return 1
