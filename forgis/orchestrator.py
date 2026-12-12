@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
+import subprocess
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -688,13 +691,43 @@ class DataEngineRecorder:
 
     Each line in <skill_log_dir>/<episode_id>.skills.jsonl:
         {"skill": "approach_inspect"|"pick"|"place"|"flip", "stage": 1|2, "start": <s cell stamp>, "end": <s>, "prompt": "..."}
+
+    When `gcs_skills_dest` (or SKILLS_SRC env var, e.g. gs://hackathon-nvidia/UR12e_2_skills) is set, each completed
+    skill log is uploaded in the background via `gcloud storage cp` (falling back to `gsutil cp`).
     """
 
-    def __init__(self, cell: Any, skill_log_dir: Path | str = "data/skill_logs") -> None:
+    def __init__(
+        self,
+        cell: Any,
+        skill_log_dir: Path | str = "data/skill_logs",
+        gcs_skills_dest: str | None = None,
+    ) -> None:
         self.cell = cell
         self.skill_log_dir = Path(skill_log_dir)
+        self.gcs_skills_dest = (
+            gcs_skills_dest if gcs_skills_dest is not None else os.environ.get("SKILLS_SRC", "")
+        ).rstrip("/")
         self._episode_id: str | None = None
         self._skills: list[dict[str, Any]] = []
+
+    def _upload_async(self, local_path: Path) -> None:
+        if not self.gcs_skills_dest:
+            return
+        dest = f"{self.gcs_skills_dest}/{local_path.name}"
+        if shutil.which("gcloud"):
+            cmd = ["gcloud", "storage", "cp", str(local_path), dest]
+        elif shutil.which("gsutil"):
+            cmd = ["gsutil", "cp", str(local_path), dest]
+        else:
+            return
+
+        def _run() -> None:
+            try:
+                subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, name="skill-log-upload", daemon=True).start()
 
     def _stamp(self) -> float:
         if self.cell is not None:
@@ -752,6 +785,7 @@ class DataEngineRecorder:
         self.skill_log_dir.mkdir(parents=True, exist_ok=True)
         out = self.skill_log_dir / f"{self._episode_id}.skills.jsonl"
         out.write_text("".join(json.dumps(row) + "\n" for row in self._skills), encoding="utf-8")
+        self._upload_async(out)
         self._episode_id = None
         self._skills = []
         return out

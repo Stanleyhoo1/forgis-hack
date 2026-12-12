@@ -55,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
     ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
     ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
+    ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
     ap.add_argument("--pipeline-status", default="", help="path to scripts/pipeline.sh pipeline_status.json")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
     args = ap.parse_args(argv)
@@ -89,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
         explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
         inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)
         if args.record:
-            recorder = DataEngineRecorder(ctrl_cell, skill_log_dir=args.skill_log_dir)
+            recorder = DataEngineRecorder(
+                ctrl_cell,
+                skill_log_dir=args.skill_log_dir,
+                gcs_skills_dest=args.skills_gcs or None,
+            )
         label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode})"
     else:
         learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
@@ -101,7 +106,11 @@ def main(argv: list[str] | None = None) -> int:
             else MockInspector(delay_s=args.step_delay)
         )
         if args.record:
-            recorder = DataEngineRecorder(None, skill_log_dir=args.skill_log_dir)
+            recorder = DataEngineRecorder(
+                None,
+                skill_log_dir=args.skill_log_dir,
+                gcs_skills_dest=args.skills_gcs or None,
+            )
         label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode})"
 
     orch = KittingOrchestrator(
