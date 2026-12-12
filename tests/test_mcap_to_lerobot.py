@@ -162,13 +162,13 @@ def test_mend_skips_donor_torn_next_to_band():
     base = scene()
     rng = np.random.default_rng(3)
     still = [np.clip(base + rng.normal(0, 3, base.shape), 0, 255).astype(np.uint8) for _ in range(6)]
-    a, b = still[2].copy(), still[3].copy()
+    a, b = still[2].copy(), still[1].copy()
     a[400:412] = 128
-    b[412:424] = 30  # the next frame tears on the rows just below
+    b[388:400] = 30  # the previous frame tears on the rows just above
     frames = [encoded(f) for f in still]
-    frames[2], frames[3] = encoded(a), encoded(b)
+    frames[2], frames[1] = encoded(a), encoded(b)
     masks = m.torn_rows(frames)
-    assert masks[2].any() and masks[3].any()
+    assert masks[2].any() and masks[1].any() and not (masks[1] & masks[2]).any()
     fixed, _, _ = m.patch_corrupt(frames)
     mended = np.asarray(Image.open(io.BytesIO(fixed[2])).convert("L"), dtype=np.float32)
-    assert np.abs(mended[396:428] - still[2][396:428]).mean() < 6
+    assert np.abs(mended[384:416] - still[2][384:416]).mean() < 6
