@@ -65,7 +65,8 @@ class PresenterViewTest(unittest.TestCase):
 
     def test_page_only_uses_endpoints_the_server_has(self) -> None:
         paths = set(re.findall(r"['\"`](/api/[a-z0-9_/.]+)", PRESENT_HTML))
-        self.assertEqual(paths, {"/api/state", "/api/camera/cam1.jpg", "/api/camera/cam2.jpg", "/api/block_crop/"})
+        self.assertEqual(paths, {"/api/state", "/api/camera/cam1.jpg", "/api/camera/cam2.jpg",
+                                 "/api/camera/cam1_policy.jpg", "/api/block_crop/"})
 
     def test_served_next_to_the_console_and_renders_a_full_run(self) -> None:
         orch = KittingOrchestrator(runner=DryRunPolicyRunner(step_delay_s=0.01), inspector=MockInspector(delay_s=0.0))
@@ -98,6 +99,39 @@ class PresenterViewTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class PolicyViewTileTest(unittest.TestCase):
+    def test_ui_shows_exactly_what_the_policy_is_fed(self) -> None:
+        import cv2
+        import numpy as np
+
+        from forgis.camera_view import apply_view, load_views
+        from forgis.orchestrator import _as_recorded
+
+        scene = np.zeros((768, 1024, 3), np.uint8)  # an upright 1024x768 frame with distinct quadrants
+        scene[:384, :512], scene[:384, 512:], scene[384:, :512], scene[384:, 512:] = (200, 40, 40), (40, 200, 40), \
+            (40, 40, 200), (220, 220, 40)
+        upright = cv2.imencode(".jpg", scene, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
+        live = LiveCellPolicyRunner(cell=object(), cam_cells={}, fk_checker=lambda *a: (True, ""))
+        live.capture_frame = lambda camera, flip_180=False, force_fresh=False: upright  # the UI's shared frame
+        orch = KittingOrchestrator(runner=live, inspector=MockInspector(delay_s=0.0))
+        server, _ = start_server(orch, host="127.0.0.1", port=0)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/api/camera/cam1_policy.jpg"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(r.headers["Content-Type"], "image/jpeg")
+                shown = cv2.imdecode(np.frombuffer(r.read(), np.uint8), cv2.IMREAD_COLOR)
+        finally:
+            server.shutdown()
+            server.server_close()
+        decoded = cv2.imdecode(np.frombuffer(upright, np.uint8), cv2.IMREAD_COLOR)
+        fed = live._policy_image("cam1", _as_recorded(decoded, 640, 480))  # what _observe_for_policy gives GR00T
+        self.assertEqual(shown.shape, fed.shape)
+        self.assertLess(np.abs(shown.astype(int) - fed.astype(int)).mean(), 3.0)  # only the UI's JPEG encode
+        uncropped = _as_recorded(decoded, 640, 480)
+        self.assertGreater(np.abs(shown.astype(int) - uncropped.astype(int)).mean(), 20.0)
+        self.assertTrue(np.array_equal(fed, apply_view(uncropped, load_views()["cam1"])))
 
 
 if __name__ == "__main__":

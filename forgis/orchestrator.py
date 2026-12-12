@@ -1729,7 +1729,32 @@ class KittingOrchestrator:
         if camera == "last_inspect":
             with self._lock:
                 return self._last_inspect_jpeg
+        if camera.endswith("_policy"):
+            return self.policy_view_frame(camera[: -len("_policy")])
         return self.runner.capture_frame(camera, flip_180=(camera == "cam1"))
+
+    def policy_view_frame(self, camera: str) -> bytes | None:
+        """The camera as the policy sees it, for the UI: the UI's own (shared, upright) frame through the live runner's
+        _as_recorded + camera-view crop (config/cameras.json). Adds no image() call on the cell."""
+        import cv2
+
+        raw = self.runner.capture_frame(camera, flip_180=(camera == "cam1"))
+        bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR) if raw else None
+        if bgr is None:
+            return None
+        width, height = getattr(self.runner, "policy_image_size", (640, 480))
+        image = _as_recorded(bgr, width, height)
+        policy_image = getattr(self.runner, "_policy_image", None)
+        if callable(policy_image):  # LiveCellPolicyRunner: exactly what GR00T is fed
+            image = policy_image(camera, image)
+        else:  # dry run: the same crop from the same config
+            from forgis.camera_view import apply_view, load_views
+
+            view = load_views().get(camera)
+            if view is not None:
+                image = apply_view(image, view)
+        ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return jpeg.tobytes() if ok else None
 
     def block_crop(self, seq: int) -> bytes | None:
         with self._lock:
