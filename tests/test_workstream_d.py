@@ -13,7 +13,9 @@ import threading
 import time
 import unittest
 import urllib.request
+import warnings
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -53,12 +55,16 @@ from forgis.kit_state import (
     stage2_prompt,
 )
 from forgis.orchestrator import (
+    CORRUPT_FLOOR_FALLBACK_Z_M,
+    DEFAULT_HOME_JOINTS_DEG,
     DataEngineRecorder,
     DryRunPolicyRunner,
     KittingOrchestrator,
     LiveCellPolicyRunner,
+    RobotTelemetry,
     Stage,
     check_servo_speed_fence,
+    transit_tcp_z_from_floor_json,
     ur12e_nominal_tcp_xyz,
 )
 from forgis.ui import start_server
@@ -977,6 +983,470 @@ class InspectImageLogTest(unittest.TestCase):
             verdict = InspectionVerdict("blue", True, 0.9, face="open")
             self.assertIsNone(orch._save_inspect_image(self._LiveLikeRunner(), b"x", verdict, None, 1, 1))
             self.assertEqual(orch._save_inspect_image(self._LiveLikeRunner(), None, verdict, None, 1, 1), None)
+
+
+class TestReleaseDescentAndFloorSafety(unittest.TestCase):
+    """Tests for controlled release descent + post-release lift, corrupt floor.json guards,
+    stale source_bin timestamp refusal, dry-run logging, and default home telemetry."""
+
+    @staticmethod
+    def _calibrated_floor(
+        *,
+        table_z: float = -0.0198,
+        bin_z: float = -0.0165,
+        wall_top_z: float = 0.110,
+        bin_measured: str | None = "2026-12-12 13:51:59 GMT",
+        sb_measured: str | None = "2026-12-12 14:05:00 GMT",
+        sb_bin_floor_measured: str | None = "2026-12-12 13:51:59 GMT",
+    ) -> FloorConfig:
+        return FloorConfig(
+            plane_abc=(0.0, 0.0, bin_z),
+            table_z_m=table_z,
+            source_bin=BinFootprint(
+                x_min=0.05,
+                x_max=0.35,
+                y_min=0.45,
+                y_max=0.75,
+                wall_top_z_m=wall_top_z,
+                has_wall_top_z=True,
+                fingertip_from_tool0_m=FINGERTIP_FROM_TOOL0_M,
+                measured=sb_measured,
+                bin_floor_measured=sb_bin_floor_measured,
+            ),
+            source="config/floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=bin_z,
+            table_points=((-0.15, 0.55, table_z), (0.60, 0.55, table_z)),
+            bin_points=((0.20, 0.60, bin_z),),
+            table_measured="2026-12-12 13:45:38 GMT",
+            bin_floor_measured=bin_measured,
+        )
+
+    def test_safe_release_z_heights_and_floor_clamp(self) -> None:
+        fc = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165)
+        runner = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=True,
+        )
+        kit_z = runner.safe_release_z_m(-0.0807, 0.5736, RouteDecision.KIT)
+        rej_z = runner.safe_release_z_m(0.5433, 0.5781, RouteDecision.REJECT)
+        # Closed pink fingertips sit 50 mm above table for KIT and 80 mm above table for REJECT.
+        self.assertAlmostEqual(kit_z - FINGERTIP_BELOW_TCP_M, fc.table_z_m + 0.050, places=6)
+        self.assertAlmostEqual(rej_z - FINGERTIP_BELOW_TCP_M, fc.table_z_m + 0.080, places=6)
+        self.assertGreater(rej_z, kit_z)
+        # Negative override cannot drive fingertips under the floor + min_floor_clearance_m.
+        clamped = runner.safe_release_z_m(-0.0807, 0.5736, RouteDecision.KIT, release_tips_above_table_m=-0.050)
+        self.assertGreaterEqual(clamped - FINGERTIP_BELOW_TCP_M, fc.table_z_m + runner.min_floor_clearance_m - 1e-9)
+
+    def test_controlled_release_descent_and_lift_live_kit_reject_and_flip(self) -> None:
+        from forgis import cell as cellmod
+
+        fc = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165, wall_top_z=0.110)
+        dest_poses = {
+            "kit_above": [-0.0807, 0.5736, 0.2972, 1.0, 0.0, 0.0, 0.0],
+            "reject_above": [0.5433, 0.5781, 0.2972, 1.0, 0.0, 0.0, 0.0],
+            "staging_above": [0.0500, 0.4000, 0.2972, 1.0, 0.0, 0.0, 0.0],
+        }
+
+        class _Stage2Cell:
+            def __init__(self, start_tcp: list[float], on_open=None) -> None:
+                self.tcp = list(start_tcp)
+                self.width = 0.1384
+                self.events: list[tuple[str, Any]] = []
+                self._on_open = on_open
+
+            def state(self):
+                return {"tcp_pose": list(self.tcp), "mode": "ready", "moving": False}
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0):
+                self.tcp = list(pose)
+                self.events.append(("move_l", list(pose)))
+                return "ok"
+
+            def gripper_move(self, width, force):
+                # Simulate holding a 6 mm block (~20 mm reading) when closing to empty_close_m
+                self.width = 0.0205 if width <= 0.016 else width
+                self.events.append(("gripper_move", width))
+                return {"width": self.width}
+
+            def gripper_open(self):
+                self.width = 0.1384
+                self.events.append(("gripper_open", None))
+                if self._on_open is not None:
+                    self._on_open()
+                return {"width": self.width}
+
+            def gripper_state(self):
+                return {"width": self.width}
+
+            def stop(self):
+                self.events.append(("stop", None))
+                return "stopped"
+
+            def gripper_stop(self):
+                self.events.append(("gripper_stop", None))
+                return "stopped"
+
+        def _make_fake_go_home(cell_obj: _Stage2Cell):
+            def _fake_go_home(_cell, *, pose="home", **_kw):
+                cell_obj.tcp = list(dest_poses[pose])
+                cell_obj.events.append(("move_pose", pose))
+                return {"final_deg": [0.0] * 6}
+            return _fake_go_home
+
+        # 1. KIT and REJECT both descend straight down, open, verify reopen, and lift straight back up.
+        for decision, pose_name, expected_tips_above in (
+            (RouteDecision.KIT, "kit_above", 0.050),
+            (RouteDecision.REJECT, "reject_above", 0.080),
+        ):
+            with self.subTest(decision=decision.value):
+                cell = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
+                runner = FallbackPolicyRunner(
+                    cell=cell,
+                    estop_cell=cell,
+                    floor=fc,
+                    gripper_calib=GripperCalibration(source="config/gripper.json"),
+                    dry_run_motions=False,
+                )
+                runner._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + runner.h_c_m])
+                with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_make_fake_go_home(cell)):
+                    res = runner.run_stage2("pick and place", decision, threading.Event())
+                self.assertTrue(res.ok, res.reason)
+                pose_idx = next(i for i, e in enumerate(cell.events) if e == ("move_pose", pose_name))
+                after_pose = cell.events[pose_idx + 1 :]
+                # Exact order after _move_pose: descent move_l -> gripper_open -> post-release lift move_l
+                self.assertEqual([e[0] for e in after_pose], ["move_l", "gripper_open", "move_l"])
+                descent_pose = after_pose[0][1]
+                lift_pose = after_pose[2][1]
+                dest = dest_poses[pose_name]
+                self.assertAlmostEqual(descent_pose[0], dest[0], places=6)
+                self.assertAlmostEqual(descent_pose[1], dest[1], places=6)
+                self.assertAlmostEqual(
+                    descent_pose[2] - FINGERTIP_BELOW_TCP_M,
+                    fc.table_z_m + expected_tips_above,
+                    places=6,
+                )
+                self.assertAlmostEqual(lift_pose[0], dest[0], places=6)
+                self.assertAlmostEqual(lift_pose[1], dest[1], places=6)
+                self.assertAlmostEqual(lift_pose[2], max(dest[2], runner._effective_transit_z_m()), places=6)
+
+        # 2. When transit_z > dest_tcp[2], post-release lift rises all the way to transit_z!
+        fc_high_rim = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165, wall_top_z=0.180)
+        cell_hi = _Stage2Cell([0.20, 0.60, 0.35, 1.0, 0.0, 0.0, 0.0])
+        runner_hi = FallbackPolicyRunner(
+            cell=cell_hi,
+            estop_cell=cell_hi,
+            floor=fc_high_rim,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=False,
+        )
+        expected_transit = runner_hi._effective_transit_z_m()
+        self.assertGreater(expected_transit, dest_poses["kit_above"][2])
+        runner_hi._target_xyz = np.array([0.20, 0.60, fc_high_rim.bin_floor_z_m + runner_hi.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_make_fake_go_home(cell_hi)):
+            res_hi = runner_hi.run_stage2("pick and place", RouteDecision.KIT, threading.Event())
+        self.assertTrue(res_hi.ok, res_hi.reason)
+        self.assertAlmostEqual(cell_hi.events[-1][1][2], expected_transit, places=6)
+
+        # 3. RouteDecision.FLIP does NOT perform the KIT/REJECT release descent.
+        cell_flip = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
+        runner_flip = FallbackPolicyRunner(
+            cell=cell_flip,
+            estop_cell=cell_flip,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=False,
+        )
+        runner_flip._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + runner_flip.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_make_fake_go_home(cell_flip)):
+            res_flip = runner_flip.run_stage2("flip block", RouteDecision.FLIP, threading.Event())
+        self.assertTrue(res_flip.ok, res_flip.reason)
+        pose_idx = next(i for i, e in enumerate(cell_flip.events) if e == ("move_pose", "staging_above"))
+        self.assertEqual([e[0] for e in cell_flip.events[pose_idx + 1 :]], ["gripper_open"])
+
+        # 4. Workspace guard on release descent refuses BEFORE opening gripper if dest_tcp is outside workspace.
+        cell_oob = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
+        runner_oob = FallbackPolicyRunner(
+            cell=cell_oob,
+            estop_cell=cell_oob,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            workspace=WorkspaceBox(x_min=-0.20, x_max=0.40, y_min=0.30, y_max=0.90, z_min=-0.05, z_max=0.70),
+            dry_run_motions=False,
+        )
+        runner_oob._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + runner_oob.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_make_fake_go_home(cell_oob)):
+            res_oob = runner_oob.run_stage2("reject", RouteDecision.REJECT, threading.Event())
+        self.assertFalse(res_oob.ok)
+        self.assertIn("outside safe workspace", res_oob.reason)
+        self.assertFalse(any(e[0] == "gripper_open" for e in cell_oob.events))
+
+        # 5. Stop event firing right after gripper_open skips post-release lift cleanly.
+        stop_ev = threading.Event()
+        cell_stop = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0], on_open=stop_ev.set)
+        runner_stop = FallbackPolicyRunner(
+            cell=cell_stop,
+            estop_cell=cell_stop,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=False,
+        )
+        runner_stop._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + runner_stop.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_make_fake_go_home(cell_stop)):
+            res_stop = runner_stop.run_stage2("place", RouteDecision.KIT, stop_ev)
+        self.assertFalse(res_stop.ok)
+        self.assertEqual(res_stop.error_kind, "stopped")
+        self.assertEqual(cell_stop.events[-1][0], "gripper_open")
+
+    def test_dry_run_logs_release_descent_and_post_release_lift(self) -> None:
+        fc = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165, wall_top_z=0.110)
+
+        class _NoMoveCell:
+            def __init__(self, tcp: list[float]) -> None:
+                self._tcp = tcp
+                self.moved = False
+
+            def state(self):
+                return {"tcp_pose": list(self._tcp), "mode": "ready", "moving": False}
+
+            def move_l(self, *_a, **_kw):
+                self.moved = True
+
+            def move_j(self, *_a, **_kw):
+                self.moved = True
+
+            def gripper_move(self, *_a, **_kw):
+                self.moved = True
+
+            def gripper_open(self):
+                self.moved = True
+
+        for decision, pose_name, tips_above in (
+            (RouteDecision.KIT, "kit_above", 0.050),
+            (RouteDecision.REJECT, "reject_above", 0.080),
+        ):
+            with self.subTest(decision=decision.value):
+                cell = _NoMoveCell([-0.0807, 0.5736, 0.2972, 1.0, 0.0, 0.0, 0.0])
+                runner = FallbackPolicyRunner(
+                    cell=cell,
+                    floor=fc,
+                    gripper_calib=GripperCalibration(source="config/gripper.json"),
+                    dry_run_motions=True,
+                )
+                runner._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + runner.h_c_m])
+                res = runner.run_stage2("place", decision, threading.Event())
+                self.assertTrue(res.ok, res.reason)
+                self.assertFalse(cell.moved)
+                log = runner._planned_motions
+                pose_line = next(i for i, m in enumerate(log) if f"pose={pose_name}" in m)
+                tail = log[pose_line + 1 :]
+                self.assertEqual(len(tail), 3, tail)
+                self.assertTrue(tail[0].startswith("dry-run: move_l"))
+                self.assertIn("release descent", tail[0])
+                expected_z = round(fc.table_z_m + tips_above + FINGERTIP_BELOW_TCP_M, 4)
+                self.assertIn(f"{expected_z}", tail[0])
+                self.assertEqual(tail[1], "dry-run: gripper_open()")
+                self.assertTrue(tail[2].startswith("dry-run: move_l"))
+                self.assertIn("post-release lift", tail[2])
+                expected_lift = round(max(0.2972, runner._effective_transit_z_m()), 4)
+                self.assertIn(f"{expected_lift}", tail[2])
+
+    def test_corrupt_floor_json_refusal_and_safe_clearance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for name, payload in (
+                ("truncated", "{broken"),
+                ("non_dict", "[1, 2, 3]"),
+                ("nan_height", '{"table_z_m": NaN, "plane_abc": [0, 0, 0]}'),
+                ("bad_type", '{"table_z_m": "not-a-number"}'),
+            ):
+                with self.subTest(case=name):
+                    p = Path(td) / f"floor_{name}.json"
+                    p.write_text(payload, encoding="utf-8")
+
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        fc = FloorConfig.load(p)
+                    self.assertTrue(fc.source.startswith("corrupt:"), fc.source)
+                    self.assertFalse(fc.has_table_z)
+                    self.assertFalse(fc.has_bin_floor)
+                    self.assertTrue(any("corrupt" in str(w.message).lower() for w in caught))
+
+                    # FallbackPolicyRunner refuses live calibration (even with allow_uncalibrated_floor=True!)
+                    fb = FallbackPolicyRunner(
+                        cell=None,
+                        floor=fc,
+                        gripper_calib=GripperCalibration(source="config/gripper.json"),
+                        dry_run_motions=False,
+                        allow_uncalibrated_floor=True,
+                    )
+                    err = fb._require_live_calibration()
+                    self.assertIsNotNone(err)
+                    self.assertIn("corrupt", err.lower())
+                    self.assertGreaterEqual(fb._effective_transit_z_m(), CORRUPT_FLOOR_FALLBACK_Z_M)
+                    s1 = fb.run_stage1("approach", threading.Event())
+                    self.assertFalse(s1.ok)
+                    self.assertEqual(s1.error_kind, "uncalibrated")
+
+                    # orchestrator.transit_tcp_z_from_floor_json warns and supports strict / high clearance
+                    with warnings.catch_warnings(record=True) as w_tz:
+                        warnings.simplefilter("always")
+                        z_hi = transit_tcp_z_from_floor_json(
+                            0.25, p, corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M
+                        )
+                    self.assertAlmostEqual(z_hi, CORRUPT_FLOOR_FALLBACK_Z_M, places=6)
+                    self.assertTrue(any("corrupt" in str(w.message).lower() for w in w_tz))
+
+                    with warnings.catch_warnings(record=True):
+                        warnings.simplefilter("always")
+                        with self.assertRaises(ValueError):
+                            transit_tcp_z_from_floor_json(0.25, p, raise_on_corrupt=True)
+
+            # LiveCellPolicyRunner.lift_straight_up() and go_home() NEVER silently use 0.25 on corrupt floor.json!
+            corrupt_p = Path(td) / "corrupt_live.json"
+            corrupt_p.write_text("{broken", encoding="utf-8")
+
+            class _LiftCell:
+                def __init__(self) -> None:
+                    self.lifted_zs: list[float] = []
+                    self.move_j_called = False
+
+                def capabilities(self):
+                    return {
+                        "joint_names": [f"j{i}" for i in range(6)],
+                        "joint_min": [-7.0] * 6,
+                        "joint_max": [7.0] * 6,
+                    }
+
+                def state(self):
+                    return {
+                        "position": np.radians(DEFAULT_HOME_JOINTS_DEG).tolist(),
+                        "tcp_pose": [0.20, 0.50, 0.12, 1.0, 0.0, 0.0, 0.0],
+                        "mode": "ready",
+                    }
+
+                def move_l(self, pose, **_kw):
+                    self.lifted_zs.append(float(pose[2]))
+                    return "ok"
+
+                def move_j(self, *_a, **_kw):
+                    self.move_j_called = True
+                    return "ok"
+
+            lc = _LiftCell()
+            live = LiveCellPolicyRunner(cell=lc, policy_fn=None, floor_path=corrupt_p)
+            with warnings.catch_warnings(record=True) as w_live:
+                warnings.simplefilter("always")
+                live.lift_straight_up(0.25)
+                live.go_home()
+            self.assertEqual(len(lc.lifted_zs), 2)
+            self.assertAlmostEqual(lc.lifted_zs[0], CORRUPT_FLOOR_FALLBACK_Z_M, places=6)
+            self.assertAlmostEqual(lc.lifted_zs[1], CORRUPT_FLOOR_FALLBACK_Z_M, places=6)
+            self.assertTrue(lc.move_j_called)
+            self.assertGreaterEqual(len(w_live), 2)
+
+    def test_stale_source_bin_timestamp_refusal(self) -> None:
+        gc_real = GripperCalibration(source="config/gripper.json")
+
+        def _gate_from_dict(payload: dict) -> str | None:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "floor.json"
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                fc = FloorConfig.load(p)
+                fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc_real, dry_run_motions=False)
+                return fb._require_live_calibration()
+
+        base = {
+            "table_z_m": -0.0198,
+            "table": {"measured": "2026-12-12 13:45:38 GMT"},
+            "plane_abc": [0.0, 0.0, -0.0165],
+            "bin_floor_z_m": -0.0165,
+            "bin_floor": {"measured": "2026-12-12 13:51:59 GMT"},
+            "source_bin": {
+                "x_min": 0.05,
+                "x_max": 0.35,
+                "y_min": 0.45,
+                "y_max": 0.75,
+                "wall_top_z_m": 0.110,
+                "fingertip_from_tool0_m": FINGERTIP_FROM_TOOL0_M,
+                "measured": "2026-12-12 14:10:00 GMT",
+                "bin_floor_measured": "2026-12-12 13:51:59 GMT",
+            },
+        }
+        # 1. Fresh source_bin measured after bin_floor (same tz and cross-tz CET > GMT) -> passes
+        self.assertIsNone(_gate_from_dict(base))
+
+        fresh_cet = json.loads(json.dumps(base))
+        fresh_cet["source_bin"]["measured"] = "2026-12-12 15:00:00 CET"  # 14:00:00 UTC > 13:51:59 GMT
+        fresh_cet["source_bin"].pop("bin_floor_measured")
+        self.assertIsNone(_gate_from_dict(fresh_cet))
+
+        # 2. Stale: source_bin.measured is older than bin_floor.measured (same timezone) -> refused
+        stale_same_tz = json.loads(json.dumps(base))
+        stale_same_tz["bin_floor"]["measured"] = "2026-12-12 15:00:00 GMT"
+        stale_same_tz["source_bin"]["measured"] = "2026-12-12 14:10:00 GMT"
+        stale_same_tz["source_bin"].pop("bin_floor_measured")
+        err1 = _gate_from_dict(stale_same_tz)
+        self.assertIsNotNone(err1)
+        self.assertIn("stale", err1.lower())
+
+        # 3. Stale across timezones: 14:30:00 CET == 13:30:00 UTC < 13:51:59 GMT -> refused!
+        stale_cross_tz = json.loads(json.dumps(base))
+        stale_cross_tz["source_bin"]["measured"] = "2026-12-12 14:30:00 CET"
+        stale_cross_tz["source_bin"].pop("bin_floor_measured")
+        err2 = _gate_from_dict(stale_cross_tz)
+        self.assertIsNotNone(err2)
+        self.assertIn("stale", err2.lower())
+
+        # 4. Stale via bin_floor_measured snapshot mismatch (touch_off.py rim schema) -> refused!
+        stale_snap = json.loads(json.dumps(base))
+        stale_snap["bin_floor"]["measured"] = "2026-12-12 14:05:00 GMT"
+        stale_snap["source_bin"]["measured"] = "2026-12-12 14:10:00 GMT"
+        stale_snap["source_bin"]["bin_floor_measured"] = "2026-12-12 13:51:59 GMT"
+        err3 = _gate_from_dict(stale_snap)
+        self.assertIsNotNone(err3)
+        self.assertIn("stale", err3.lower())
+
+        # 5. Alternate "bin.measured" key (instead of "bin_floor.measured") -> also caught!
+        stale_bin_key = json.loads(json.dumps(base))
+        stale_bin_key.pop("bin_floor")
+        stale_bin_key["bin"] = {"measured": "2026-12-12 16:00:00 GMT"}
+        stale_bin_key["source_bin"].pop("bin_floor_measured")
+        err4 = _gate_from_dict(stale_bin_key)
+        self.assertIsNotNone(err4)
+        self.assertIn("stale", err4.lower())
+
+        # 6. ISO-8601 timestamps -> also caught!
+        stale_iso = json.loads(json.dumps(base))
+        stale_iso["bin_floor"]["measured"] = "2026-12-12T16:00:00Z"
+        stale_iso["source_bin"]["measured"] = "2026-12-12T15:30:00Z"
+        stale_iso["source_bin"].pop("bin_floor_measured")
+        err5 = _gate_from_dict(stale_iso)
+        self.assertIsNotNone(err5)
+        self.assertIn("stale", err5.lower())
+
+    def test_dry_run_default_home_pose_matches_poses_json(self) -> None:
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        expected_home = [float(v) for v in poses["home"]["joints_deg"]]
+        self.assertEqual(expected_home, [-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
+
+        telem = RobotTelemetry()
+        self.assertEqual(telem.joints_deg, expected_home)
+
+        dry = DryRunPolicyRunner(step_delay_s=0.0)
+        self.assertEqual(dry.telemetry().joints_deg, expected_home)
+        dry.run_stage1("approach", threading.Event())
+        dry.go_home()
+        self.assertEqual(dry.telemetry().joints_deg, expected_home)
 
 
 if __name__ == "__main__":

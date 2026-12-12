@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import threading
 import time
+import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
@@ -46,6 +47,10 @@ DEFAULT_EPISODE_OPEN_M = 0.140
 DEFAULT_EPISODE_CLOSED_M = 0.0
 DEFAULT_DEMO_DURATION_S = 600.0  # 10-minute live demo clock
 VALID_STAGE_MODES = ("learned", "scripted")
+# Offline simulated telemetry default home pose (matches config/poses.json "home").
+DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
+DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
+CORRUPT_FLOOR_FALLBACK_Z_M = 0.35
 
 
 class Stage(str, Enum):
@@ -77,8 +82,8 @@ class StageResult:
 class RobotTelemetry:
     connected: bool = False
     mode: str = "dry-run"
-    joints_deg: list[float] = field(default_factory=lambda: [-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
-    tcp_pose: list[float] = field(default_factory=lambda: [-0.19, 0.68, 0.46, 0.0, 0.0, 0.0, 1.0])
+    joints_deg: list[float] = field(default_factory=lambda: list(DEFAULT_HOME_JOINTS_DEG))
+    tcp_pose: list[float] = field(default_factory=lambda: list(DEFAULT_HOME_TCP_POSE))
     gripper_width_mm: float | None = 138.4
     updated_at: float = field(default_factory=time.time)
 
@@ -198,8 +203,8 @@ class DryRunPolicyRunner:
 
     def go_home(self) -> str:
         with self._lock:
-            self._telemetry.joints_deg = [-90.0, -90.0, 90.0, -90.0, -90.0, 0.0]
-            self._telemetry.tcp_pose = [-0.19, 0.68, 0.46, 0.0, 0.0, 0.0, 1.0]
+            self._telemetry.joints_deg = list(DEFAULT_HOME_JOINTS_DEG)
+            self._telemetry.tcp_pose = list(DEFAULT_HOME_TCP_POSE)
             self._telemetry.gripper_width_mm = 138.4
             self._telemetry.mode = "dry-run (home)"
             self._subtitle = "at home pose"
@@ -378,11 +383,50 @@ def _builtin_fk_checker(
     return _check
 
 
-def transit_tcp_z_from_floor_json(min_z_m: float = 0.25, path: Path | None = None) -> float:
+def transit_tcp_z_from_floor_json(
+    min_z_m: float = 0.25,
+    path: Path | None = None,
+    *,
+    corrupt_fallback_z_m: float | None = None,
+    raise_on_corrupt: bool = False,
+) -> float:
     """TCP z for lifting / moving sideways from config/floor.json (heights of the surfaces): the pink fingertips (32 mm
     under the TCP) 0.25 m over the table and 0.12 m over the source bin's rim (forgis.tool.transit_tcp_z_m), never
-    under min_z_m. An unreadable file gives min_z_m."""
-    return _tool.transit_tcp_z_from_floor_json(float(min_z_m), path)
+    under min_z_m.
+
+    If the file exists on disk but is corrupt/unparseable JSON (or has non-numeric/non-finite heights), emits a
+    RuntimeWarning instead of failing silently: raises ValueError when raise_on_corrupt=True, returns
+    max(min_z_m, corrupt_fallback_z_m) when corrupt_fallback_z_m is set (used by LiveCellPolicyRunner so live lifts
+    never silently fall back to a low 0.25 m), or returns float(min_z_m) otherwise."""
+    p = Path(path) if path is not None else _tool.FLOOR_JSON
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
+            if data.get("table_z_m") is not None:
+                tz = float(data["table_z_m"])
+                if not math.isfinite(tz):
+                    raise ValueError("table_z_m is not finite")
+            sb = data.get("source_bin")
+            if sb is not None and not isinstance(sb, dict):
+                raise ValueError(f"source_bin must be a JSON object, got {type(sb).__name__}")
+            if isinstance(sb, dict) and sb.get("wall_top_z_m") is not None:
+                wt = float(sb["wall_top_z_m"])
+                if not math.isfinite(wt):
+                    raise ValueError("source_bin.wall_top_z_m is not finite")
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.warn(
+                f"corrupt/unreadable floor config {p}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if raise_on_corrupt:
+                raise ValueError(f"corrupt floor config {p}: {exc}") from exc
+            if corrupt_fallback_z_m is not None:
+                return max(float(min_z_m), float(corrupt_fallback_z_m))
+            return float(min_z_m)
+    return _tool.transit_tcp_z_from_floor_json(float(min_z_m), p)
 
 
 def _load_forgis_fk_checker() -> Callable[..., tuple[bool, str]] | None:
@@ -512,6 +556,7 @@ class LiveCellPolicyRunner:
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
         camera_views: dict[str, Any] | None = None,
+        floor_path: Path | str | None = None,
     ) -> None:
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -543,6 +588,7 @@ class LiveCellPolicyRunner:
 
             camera_views = load_views()
         self.camera_views: dict[str, Any] = dict(camera_views)
+        self.floor_path: Path | None = Path(floor_path) if floor_path is not None else None
         self._caps: dict[str, Any] | None = None
         self._last_telemetry = RobotTelemetry(connected=True, mode="connecting")
         self._cell_lock = threading.Lock()
@@ -645,7 +691,11 @@ class LiveCellPolicyRunner:
 
         self._check_not_stopped(stop_event)
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
-        target_z = transit_tcp_z_from_floor_json(0.25)
+        target_z = transit_tcp_z_from_floor_json(
+            0.25,
+            path=self.floor_path,
+            corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
+        )
         # Never hold _cell_lock across blocking move_j; both _StopGuardedCell AND go_home(..., should_stop=...)
         # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or between lift and move_j!
         stop_pred = lambda: (
@@ -727,7 +777,11 @@ class LiveCellPolicyRunner:
         rim) (never moves sideways) after servo stops."""
         if self._estop_latched.is_set() or self._soft_stopped.is_set() or self.cell is None:
             return "skipped lift: stopped / E-STOP latched"
-        target_z = transit_tcp_z_from_floor_json(min_z_m)
+        target_z = transit_tcp_z_from_floor_json(
+            min_z_m,
+            path=self.floor_path,
+            corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
+        )
         try:
             st = self.cell.state()
             if self._estop_latched.is_set() or self._soft_stopped.is_set():

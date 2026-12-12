@@ -27,7 +27,9 @@ import json
 import math
 import threading
 import time
+import warnings
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -37,7 +39,13 @@ import numpy as np
 from forgis import tool as _tool
 from forgis.inspector import detect_torn_rows, repair_torn_rows
 from forgis.kit_state import InspectionVerdict, RouteDecision
-from forgis.orchestrator import RobotTelemetry, StageResult, _flip_jpeg_180, _StopGuardedCell
+from forgis.orchestrator import (
+    CORRUPT_FLOOR_FALLBACK_Z_M,
+    RobotTelemetry,
+    StageResult,
+    _flip_jpeg_180,
+    _StopGuardedCell,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
@@ -52,6 +60,78 @@ DEFAULT_LINEAR_ACCEL = 0.8   # m/s^2
 DEFAULT_JOINT_ACCEL = 1.2    # rad/s^2
 DEFAULT_SETTLE_S = 0.4
 
+_TZ_OFFSETS_H: dict[str, int] = {
+    "UTC": 0, "GMT": 0, "WET": 0, "Z": 0,
+    "BST": 1, "WEST": 1, "CET": 1,
+    "CEST": 2, "EET": 2,
+    "EEST": 3,
+    "EST": -5, "EDT": -4,
+    "CST": -6, "CDT": -5,
+    "MST": -7, "MDT": -6,
+    "PST": -8, "PDT": -7,
+}
+
+
+def _finite_float(val: Any, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} is not finite: {val!r}")
+    return f
+
+
+def _parse_measured_timestamp(raw: str | None) -> tuple[datetime, str | None] | None:
+    """Parse a floor.json 'measured' timestamp (e.g. '2026-12-12 13:51:59 GMT', '2026-12-12 18:10:02 CET',
+    or ISO-8601) into (utc_or_naive_datetime, unknown_tz_tag). Returns None for non-timestamp strings."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    iso_s = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc), None
+        return dt, None
+    except ValueError:
+        pass
+    parts = s.rsplit(" ", 1)
+    if len(parts) == 2:
+        dt_part, tz_part = parts[0].strip(), parts[1].strip()
+        try:
+            naive = datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+        tz_upper = tz_part.upper()
+        if tz_upper in _TZ_OFFSETS_H:
+            tz = timezone(timedelta(hours=_TZ_OFFSETS_H[tz_upper]))
+            return naive.replace(tzinfo=tz).astimezone(timezone.utc), None
+        try:
+            dt_z = datetime.strptime(f"{dt_part} {tz_part.replace(':', '')}", "%Y-%m-%d %H:%M:%S %z")
+            return dt_z.astimezone(timezone.utc), None
+        except ValueError:
+            return naive, tz_upper
+    return None
+
+
+def _compare_measured_timestamps(a: str | None, b: str | None) -> int | None:
+    """Compare two 'measured' timestamps: -1 if a < b, 0 if equal, +1 if a > b, None if incomparable."""
+    pa = _parse_measured_timestamp(a)
+    pb = _parse_measured_timestamp(b)
+    if pa is None or pb is None:
+        return None
+    dta, tza = pa
+    dtb, tzb = pb
+    if (dta.tzinfo is None) != (dtb.tzinfo is None):
+        return None
+    if dta.tzinfo is None and tza != tzb:
+        return None
+    if dta < dtb:
+        return -1
+    if dta > dtb:
+        return 1
+    return 0
+
 
 @dataclass(frozen=True)
 class BinFootprint:
@@ -65,6 +145,8 @@ class BinFootprint:
     has_wall_top_z: bool = False
     fingertip_from_tool0_m: float | None = None  # the fingertip length touch_off.py rim converted its touches with
                                                  # (None: older file, TCP heights); live mode needs forgis.tool's
+    measured: str | None = None                  # timestamp string written by scripts/touch_off.py rim
+    bin_floor_measured: str | None = None        # bin_floor.measured snapshot recorded when rim ran
 
     def contains(self, x: float, y: float) -> bool:
         return self.x_min <= float(x) <= self.x_max and self.y_min <= float(y) <= self.y_max
@@ -99,6 +181,8 @@ class FloorConfig:
     table_points: tuple[tuple[float, float, float], ...] = ()
     bin_points: tuple[tuple[float, float, float], ...] = ()
     workspace_bounds: tuple[float, float, float, float, float, float] | None = None
+    table_measured: str | None = None
+    bin_floor_measured: str | None = None
 
     @property
     def bin_floor_z_m(self) -> float:
@@ -115,27 +199,53 @@ class FloorConfig:
         p = Path(path)
         if not p.is_file():
             return cls()
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
+            return cls._from_dict(data, p)
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.warn(
+                f"corrupt/unreadable floor config {p}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return cls(source=f"corrupt:{p}: {exc}")
+
+    @classmethod
+    def _from_dict(cls, data: dict[str, Any], p: Path) -> "FloorConfig":
         has_table_z = data.get("table_z_m") is not None
-        table_z = float(data["table_z_m"]) if has_table_z else DEFAULT_TABLE_Z_M
+        table_z = _finite_float(data["table_z_m"], "table_z_m") if has_table_z else DEFAULT_TABLE_Z_M
 
         def _extract_pts(key: str) -> tuple[tuple[float, float, float], ...]:
             rec = data.get(key)
             if isinstance(rec, dict) and isinstance(rec.get("points"), list):
                 return tuple(
-                    (float(pt[0]), float(pt[1]), float(pt[2]))
+                    (
+                        _finite_float(pt[0], f"{key}.points[0]"),
+                        _finite_float(pt[1], f"{key}.points[1]"),
+                        _finite_float(pt[2], f"{key}.points[2]"),
+                    )
                     for pt in rec["points"]
                     if isinstance(pt, (list, tuple)) and len(pt) >= 3
                 )
             return ()
 
+        def _extract_measured(key: str) -> str | None:
+            rec = data.get(key)
+            if isinstance(rec, dict) and isinstance(rec.get("measured"), str) and rec["measured"].strip():
+                return rec["measured"].strip()
+            return None
+
         table_pts = _extract_pts("table")
         bin_pts = _extract_pts("bin_floor")
+        table_measured = _extract_measured("table")
+        bin_floor_measured = _extract_measured("bin_floor") or _extract_measured("bin")
 
         has_bin_floor_z = False
         mean_bin_z: float | None = None
         if data.get("bin_floor_z_m") is not None:
-            mean_bin_z = float(data["bin_floor_z_m"])
+            mean_bin_z = _finite_float(data["bin_floor_z_m"], "bin_floor_z_m")
             has_bin_floor_z = True
         elif bin_pts:
             mean_bin_z = float(np.mean([pt[2] for pt in bin_pts]))
@@ -145,31 +255,44 @@ class FloorConfig:
         ws = data.get("workspace")
         if isinstance(ws, dict) and all(k in ws for k in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")):
             ws_bounds = (
-                float(ws["x_min"]),
-                float(ws["x_max"]),
-                float(ws["y_min"]),
-                float(ws["y_max"]),
-                float(ws["z_min"]),
-                float(ws["z_max"]),
+                _finite_float(ws["x_min"], "workspace.x_min"),
+                _finite_float(ws["x_max"], "workspace.x_max"),
+                _finite_float(ws["y_min"], "workspace.y_min"),
+                _finite_float(ws["y_max"], "workspace.y_max"),
+                _finite_float(ws["z_min"], "workspace.z_min"),
+                _finite_float(ws["z_max"], "workspace.z_max"),
             )
 
         src_bin: BinFootprint | None = None
         sb = data.get("source_bin")
+        if sb is not None and not isinstance(sb, dict):
+            raise ValueError(f"source_bin must be a JSON object, got {type(sb).__name__}")
         if isinstance(sb, dict) and all(k in sb for k in ("x_min", "x_max", "y_min", "y_max")):
             has_wall = sb.get("wall_top_z_m") is not None
+            raw_sb_measured = sb.get("measured")
+            raw_sb_bf_measured = sb.get("bin_floor_measured")
             src_bin = BinFootprint(
-                x_min=float(sb["x_min"]),
-                x_max=float(sb["x_max"]),
-                y_min=float(sb["y_min"]),
-                y_max=float(sb["y_max"]),
-                wall_top_z_m=float(sb["wall_top_z_m"]) if has_wall else (table_z + 0.125),
+                x_min=_finite_float(sb["x_min"], "source_bin.x_min"),
+                x_max=_finite_float(sb["x_max"], "source_bin.x_max"),
+                y_min=_finite_float(sb["y_min"], "source_bin.y_min"),
+                y_max=_finite_float(sb["y_max"], "source_bin.y_max"),
+                wall_top_z_m=_finite_float(sb["wall_top_z_m"], "source_bin.wall_top_z_m") if has_wall else (table_z + 0.125),
                 has_wall_top_z=has_wall,
-                fingertip_from_tool0_m=(float(sb["fingertip_from_tool0_m"])
-                                        if isinstance(sb.get("fingertip_from_tool0_m"), (int, float)) else None),
+                fingertip_from_tool0_m=(
+                    _finite_float(sb["fingertip_from_tool0_m"], "source_bin.fingertip_from_tool0_m")
+                    if isinstance(sb.get("fingertip_from_tool0_m"), (int, float))
+                    else None
+                ),
+                measured=raw_sb_measured.strip() if isinstance(raw_sb_measured, str) and raw_sb_measured.strip() else None,
+                bin_floor_measured=(
+                    raw_sb_bf_measured.strip()
+                    if isinstance(raw_sb_bf_measured, str) and raw_sb_bf_measured.strip()
+                    else None
+                ),
             )
 
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
-            a, b, c = (float(v) for v in data["plane_abc"])
+            a, b, c = (_finite_float(v, "plane_abc") for v in data["plane_abc"])
             return cls(
                 plane_abc=(a, b, c),
                 table_z_m=table_z,
@@ -183,12 +306,18 @@ class FloorConfig:
                 table_points=table_pts,
                 bin_points=bin_pts,
                 workspace_bounds=ws_bounds,
+                table_measured=table_measured,
+                bin_floor_measured=bin_floor_measured,
             )
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
             if all(k in pl for k in ("a", "b", "c")):
                 return cls(
-                    plane_abc=(float(pl["a"]), float(pl["b"]), float(pl["c"])),
+                    plane_abc=(
+                        _finite_float(pl["a"], "plane.a"),
+                        _finite_float(pl["b"], "plane.b"),
+                        _finite_float(pl["c"], "plane.c"),
+                    ),
                     table_z_m=table_z,
                     source_bin=src_bin,
                     source=str(p),
@@ -200,9 +329,11 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
                 )
             if "z_m" in pl:
-                z_val = float(pl["z_m"])
+                z_val = _finite_float(pl["z_m"], "plane.z_m")
                 return cls(
                     plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
@@ -216,10 +347,12 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
                 )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
-                z_val = float(data[key])
+                z_val = _finite_float(data[key], key)
                 return cls(
                     plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
@@ -233,6 +366,8 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
                 )
         # table_only floor.json (e.g. touch_off.py table ran, but touch_off.py bin has not run yet)
         return cls(
@@ -248,6 +383,8 @@ class FloorConfig:
             table_points=table_pts,
             bin_points=bin_pts,
             workspace_bounds=ws_bounds,
+            table_measured=table_measured,
+            bin_floor_measured=bin_floor_measured,
         )
 
 
@@ -695,6 +832,8 @@ class FallbackPolicyRunner:
         max_hover_redetect_jump_m: float = 0.030,
         dry_run_motions: bool = False,
         allow_uncalibrated_floor: bool = False,
+        release_tips_above_table_m: float = 0.050,
+        reject_release_tips_above_table_m: float = 0.080,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -741,6 +880,8 @@ class FallbackPolicyRunner:
         self.max_hover_redetect_jump_m = float(max_hover_redetect_jump_m)
         self.dry_run_motions = bool(dry_run_motions)
         self.allow_uncalibrated_floor = bool(allow_uncalibrated_floor)
+        self.release_tips_above_table_m = float(release_tips_above_table_m)
+        self.reject_release_tips_above_table_m = float(reject_release_tips_above_table_m)
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
@@ -799,13 +940,19 @@ class FallbackPolicyRunner:
 
     def _effective_transit_z_m(self) -> float:
         """TCP z for sideways moves: the fingertips (32 mm under the TCP) 0.25 m over the table and 0.12 m over the
-        source bin's rim (forgis.tool.transit_tcp_z_m), never under safe_transit_z_m / 0.25 (TCP heights)."""
+        source bin's rim (forgis.tool.transit_tcp_z_m), never under safe_transit_z_m / 0.25 (or 0.35 m when floor.json
+        is corrupt)."""
         sb = self.floor.source_bin
+        min_floor_z = CORRUPT_FLOOR_FALLBACK_Z_M if self.floor.source.startswith("corrupt:") else 0.25
         return _tool.transit_tcp_z_m(self.floor.table_z_m, sb.wall_top_z_m if sb is not None else None,
-                                     at_least_m=max(self.safe_transit_z_m, 0.25))
+                                     at_least_m=max(self.safe_transit_z_m, min_floor_z))
 
     def _require_live_calibration(self) -> str | None:
-        if self.dry_run_motions or self.allow_uncalibrated_floor:
+        if self.dry_run_motions:
+            return None
+        if self.floor.source.startswith("corrupt:"):
+            return f"refused live fallback: config/floor.json is corrupt ({self.floor.source})"
+        if self.allow_uncalibrated_floor:
             return None
         if self.floor.source == "default":
             return "refused live fallback: config/floor.json not loaded (run scripts/board_plane.py table & bin)"
@@ -826,6 +973,25 @@ class FallbackPolicyRunner:
                     + ("with TCP heights (no fingertip_from_tool0_m)" if made is None else
                        f"with fingertips {made} m from the flange, forgis/tool.py says {_tool.FINGERTIP_FROM_TOOL0_M}")
                     + ": run scripts/touch_off.py rim again")
+        sb = self.floor.source_bin
+        if (
+            sb.bin_floor_measured is not None
+            and self.floor.bin_floor_measured is not None
+            and sb.bin_floor_measured != self.floor.bin_floor_measured
+        ):
+            return (
+                f"refused live fallback: floor.json source_bin is stale (made with bin floor "
+                f"{sb.bin_floor_measured!r}, latest bin floor is {self.floor.bin_floor_measured!r}): "
+                "run scripts/touch_off.py rim again"
+            )
+        if sb.measured is not None and self.floor.bin_floor_measured is not None:
+            cmp_ts = _compare_measured_timestamps(sb.measured, self.floor.bin_floor_measured)
+            if cmp_ts is not None and cmp_ts < 0:
+                return (
+                    f"refused live fallback: floor.json source_bin is stale (measured {sb.measured!r} "
+                    f"is older than bin floor {self.floor.bin_floor_measured!r}): "
+                    "run scripts/touch_off.py rim again"
+                )
         if self.gripper_calib.source == "default":
             return "refused live fallback: config/gripper.json not loaded (run scripts/touch_off.py gripper)"
         return None
@@ -896,6 +1062,30 @@ class FallbackPolicyRunner:
         # Safety floor so closed fingertips never collide with the bin floor
         min_safe_closed = floor_z + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
         return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
+
+    def safe_release_z_m(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        decision: RouteDecision = RouteDecision.KIT,
+        release_tips_above_table_m: float | None = None,
+    ) -> float:
+        """Safe straight-down release TCP z over the kit tray or reject bin.
+
+        Places the closed pink fingertips (FINGERTIP_BELOW_TCP_M = 32 mm under the TCP) at
+        `release_tips_above_table_m` above `floor.table_z_m` (default 0.050 m for KIT — ~4.7 cm above the
+        tray floor so a held block drops ~3 cm and clears already-placed flat blocks — and 0.080 m for REJECT),
+        while keeping closed fingertips >= floor_under_m(x, y) + min_floor_clearance_m and TCP >= workspace.z_min.
+        """
+        if release_tips_above_table_m is not None:
+            tips_above = float(release_tips_above_table_m)
+        elif decision == RouteDecision.KIT:
+            tips_above = self.release_tips_above_table_m
+        else:
+            tips_above = self.reject_release_tips_above_table_m
+        tcp_from_table = _tool.tcp_z_for_tips(float(self.floor.table_z_m) + tips_above)
+        min_safe_closed = _tool.tcp_z_for_tips(self.floor_under_m(x, y) + self.min_floor_clearance_m)
+        return max(self.workspace.z_min, tcp_from_table, min_safe_closed)
 
     def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
         self._check_not_stopped(stop_event)
@@ -1082,6 +1272,7 @@ class FallbackPolicyRunner:
         stop_event: threading.Event,
         speed: float | None = None,
         check_walls: bool = True,
+        label: str = "",
     ) -> None:
         self._check_not_stopped(stop_event)
         if not self.workspace.contains(xyz):
@@ -1099,7 +1290,8 @@ class FallbackPolicyRunner:
         spd = self.move_l_speed if speed is None else float(speed)
         pose = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])]
         if self.dry_run_motions:
-            self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}")
+            suffix = f" ({label})" if label else ""
+            self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}{suffix}")
             return
         # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
         self._check_not_stopped(stop_event)
@@ -1377,6 +1569,39 @@ class FallbackPolicyRunner:
                 return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
                                    min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
 
+            dest_tcp: list[float] | None = None
+            dest_quat: list[float] | None = None
+            lift_back_z: float | None = None
+            descended_for_release = False
+            if decision in (RouteDecision.KIT, RouteDecision.REJECT):
+                self._check_not_stopped(stop_event)
+                st_dest = self.cell.state()
+                if not self.dry_run_motions and st_dest.get("mode") != "ready":
+                    err_kind = "protective_stop" if "protective" in str(st_dest.get("mode", "")).lower() else "not_ready"
+                    return StageResult(
+                        ok=False,
+                        reason=f"arm not ready before release ({st_dest.get('mode')})",
+                        error_kind=err_kind,
+                        min_gripper_width_m=held_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                dest_tcp = list(st_dest["tcp_pose"])
+                dest_quat = dest_tcp[3:7]
+                release_z = self.safe_release_z_m(dest_tcp[0], dest_tcp[1], decision)
+                lift_back_z = max(float(dest_tcp[2]), transit_z)
+                if release_z < float(dest_tcp[2]):
+                    self._safe_move_l(
+                        [float(dest_tcp[0]), float(dest_tcp[1]), release_z],
+                        dest_quat,
+                        stop_event,
+                        check_walls=False,
+                        label="release descent",
+                    )
+                    descended_for_release = True
+                if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                    return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
+                                       min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
+
             self._check_not_stopped(stop_event)
             if self.dry_run_motions:
                 self._planned_motions.append("dry-run: gripper_open()")
@@ -1387,12 +1612,36 @@ class FallbackPolicyRunner:
                 after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
 
             reopened = after_width is not None and after_width >= 0.08
+
+            if (
+                dest_tcp is not None
+                and dest_quat is not None
+                and lift_back_z is not None
+                and (descended_for_release or float(dest_tcp[2]) < lift_back_z)
+            ):
+                if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before post-release lift",
+                        error_kind="stopped",
+                        min_gripper_width_m=held_width,
+                        last_gripper_width_m=after_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                self._safe_move_l(
+                    [float(dest_tcp[0]), float(dest_tcp[1]), lift_back_z],
+                    dest_quat,
+                    stop_event,
+                    check_walls=False,
+                    label="post-release lift",
+                )
+
             return StageResult(
                 ok=reopened,
                 reason=f"placed in {dest_pose}" if reopened else f"gripper did not reopen ({after_width})",
                 min_gripper_width_m=held_width,
                 last_gripper_width_m=after_width,
-                steps=6,
+                steps=8 if descended_for_release else 6,
                 elapsed_s=time.monotonic() - t0,
             )
         except Exception as exc:
