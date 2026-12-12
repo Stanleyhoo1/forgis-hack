@@ -308,3 +308,25 @@ def test_split_skips_episode_with_malformed_skill_log(tmp_path, monkeypatch):
     report = m.convert([tmp_path / "bad", tmp_path / "good"], tmp_path / "ds")
     assert len(report["skipped"]) == 1 and report["skipped"][0].startswith("bad: skill log")
     assert report["written"] >= 1
+
+
+def test_task_overrides(tmp_path, monkeypatch):
+    blue = "approach and inspect the blue terminal block"
+    s = synthetic(task=json.dumps({"stage1": "approach and inspect the black terminal block", "colour": "black"}))
+    for name in ("ep_a", "ep_b"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "episode.json").write_text("{}")
+    (tmp_path / "tasks.json").write_text(json.dumps({"_about": "note", "ep_a": {"stage1": blue, "colour": "blue"}}))
+    tasks = m.load_tasks(tmp_path / "tasks.json")
+    assert list(tasks) == ["ep_a"]
+    monkeypatch.setattr(m, "read", lambda folder, fps=None: s)
+    out = tmp_path / "ds"
+    report = m.convert([tmp_path / "ep_a", tmp_path / "ep_b"], out, split=False, tasks=tasks)
+    assert report["task_overrides"] == 1 and report["written"] == 2
+    rows = [json.loads(line)["task"] for line in (out / "meta" / "tasks.jsonl").read_text().splitlines()]
+    assert sorted(rows) == ["approach and inspect the black terminal block", blue]
+
+
+def test_repo_task_overrides_load():
+    tasks = m.load_tasks()
+    assert all(m.task_prompts(task)[0] for task in tasks.values())
