@@ -44,6 +44,14 @@ CURRENT=1; if ! skip 1; then
   step 1 rsync
   EXCLUDE_ARGS=(); [ -n "${GCS_EXCLUDE:-}" ] && EXCLUDE_ARGS=(--exclude "$GCS_EXCLUDE")
   gcloud storage rsync -r "${EXCLUDE_ARGS[@]}" "${GCS_SRC:?set GCS_SRC to the gs:// path of the episodes}" "$EPISODES"
+  # rsync leaves excluded episodes from an earlier sync in place; they're only a local copy of the bucket
+  [ -n "${GCS_EXCLUDE:-}" ] && "$PY" - "$EPISODES" "$GCS_EXCLUDE" <<'PYEOF'
+import re, shutil, sys
+from pathlib import Path
+for path in Path(sys.argv[1]).iterdir():
+    if re.search(sys.argv[2], path.name + "/"):
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+PYEOF
   [ -n "${SKILLS_SRC:-}" ] && gcloud storage rsync -r "$SKILLS_SRC" "$SKILLS"
 fi
 note episodes="$(find "$EPISODES" -name episode.json | wc -l)"
