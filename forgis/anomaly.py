@@ -73,12 +73,27 @@ def load_capture_dataset(folder: Path | str) -> list[BlockSample]:
     return samples
 
 
-def extract_block_features(bgr: np.ndarray, crop_frac: float = 0.65) -> np.ndarray:
-    """Compute a compact, exposure-resilient feature vector for a centered block ROI."""
+def extract_block_features(
+    bgr: np.ndarray,
+    crop_frac: float = 0.65,
+    bbox: tuple[int, int, int, int] | None = None,
+) -> np.ndarray:
+    """Compute a compact, exposure-resilient feature vector for a block ROI.
+
+    If `bbox` = (x, y, w, h) from a detector is provided, crops directly around that box (with 10% padding);
+    otherwise falls back to a centered `crop_frac` crop (assuming the wrist camera centred the block).
+    Feature layout: [0:48] LAB histograms, [48:144] 16 spatial cells x 6 gradient features, [144:208] 8x8 luminance.
+    """
     if bgr is None or bgr.size == 0:
         raise ValueError("Empty image")
     h, w = bgr.shape[:2]
-    if 0.1 <= crop_frac < 1.0:
+    if bbox is not None:
+        bx, by, bw, bh = bbox
+        pad_x, pad_y = int(0.1 * bw), int(0.1 * bh)
+        x0, y0 = max(0, bx - pad_x), max(0, by - pad_y)
+        x1, y1 = min(w, bx + bw + pad_x), min(h, by + bh + pad_y)
+        roi = bgr[y0:y1, x0:x1] if (x1 > x0 + 8 and y1 > y0 + 8) else bgr
+    elif 0.1 <= crop_frac < 1.0:
         cw, ch = max(16, int(w * crop_frac)), max(16, int(h * crop_frac))
         x0, y0 = (w - cw) // 2, (h - ch) // 2
         roi = bgr[y0 : y0 + ch, x0 : x0 + cw]
@@ -146,16 +161,29 @@ class BlockAnomalyScorer:
         self.fit_features(color, feats)
 
     def score_features(self, color: str, feat: np.ndarray) -> float:
-        """Return RMS standardized distance from good-block reference (higher = more anomalous)."""
+        """Return combined global RMS + local top-2 spatial cell z-score (higher = more anomalous).
+
+        Combining local cell peak with global RMS prevents small localized defects (e.g., 1 missing M3 screw
+        affecting 1-2 of the 16 4x4 grid cells) from being diluted across all 208 features.
+        """
         if color not in self.models:
             return float("inf")
         ref = self.models[color]
         z = (np.asarray(feat, dtype=np.float32) - ref["mean"]) / ref["std"]
-        return float(np.sqrt(np.mean(z * z)))
+        global_rms = float(np.sqrt(np.mean(z * z)))
+        # Indices [48:144] are 16 spatial cells x 6 gradient features each
+        if z.size >= 144:
+            cells = z[48:144].reshape(16, 6)
+            cell_rms = np.sqrt(np.mean(cells * cells, axis=1))
+            top2_local = float(np.mean(np.sort(cell_rms)[-2:]))
+            return 0.5 * global_rms + 0.5 * top2_local
+        return global_rms
 
-    def score_image(self, color: str, bgr: np.ndarray) -> tuple[float, bool]:
+    def score_image(
+        self, color: str, bgr: np.ndarray, bbox: tuple[int, int, int, int] | None = None
+    ) -> tuple[float, bool]:
         """Return (anomaly_score, is_intact) where is_intact=True iff score <= z_threshold."""
-        feat = extract_block_features(bgr, crop_frac=self.crop_frac)
+        feat = extract_block_features(bgr, crop_frac=self.crop_frac, bbox=bbox)
         score = self.score_features(color, feat)
         return round(score, 4), bool(score <= self.z_threshold)
 

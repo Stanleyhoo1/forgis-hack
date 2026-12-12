@@ -154,11 +154,14 @@ def generate_for_model(model_key: str, out_dir: Path, cad_dir: Path = CAD_DIR) -
         stl_path = model_out / f"{name}.stl"
         write_binary_stl(stl_path, mesh, header_text=f"{model_key} {name} units=mm")
         verts = mesh["verts"].reshape(-1, 3)
+        watertight = name not in ("snapped_rail_foot_left", "cracked_housing")
         records.append({
             "model": model_key,
             "variant": name,
             "intact": intact,
             "defect_reason": defect_reason,
+            "watertight": watertight,
+            "isaac_collider_hint": "convexDecomposition" if not watertight else "convexHull",
             "file": str(stl_path.relative_to(out_dir)),
             "triangles": int(len(mesh)),
             "bounds_mm": {
