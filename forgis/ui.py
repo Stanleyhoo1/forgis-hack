@@ -125,8 +125,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div id="s2Badge" class="pill scripted" onclick="toggleStage(2)" title="Click to toggle Stage 2 learned/scripted">S2: SCRIPTED</div>
   <div id="modePill" class="pill">CELL: --</div>
   <div class="spacer"></div>
-  <div class="timer" title="10-minute demo clock">DEMO <span id="demoClock">10:00</span></div>
-  <button class="btn" onclick="post('/api/demo_timer', {reset: true})">Reset Clock</button>
   <button id="estopBtn" onclick="triggerEstop()" title="Shortcut: Space or Esc">E-STOP</button>
 </header>
 
@@ -282,7 +280,6 @@ async function refreshState() {
     s2b.className = 'pill ' + st.stage2_mode;
 
     document.getElementById('modePill').textContent = 'CELL: ' + st.telemetry.mode;
-    document.getElementById('demoClock').textContent = fmtClock(st.demo_remaining_s);
     document.getElementById('statusMsg').textContent = st.status_message || '';
     document.getElementById('confirmRecBtn').style.display = st.awaiting_recovery_confirm ? 'inline-block' : 'none';
     document.getElementById('promptBox').textContent = st.active_prompt || '—';
