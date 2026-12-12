@@ -67,15 +67,36 @@ def gripper_closed(steps: dict) -> tuple[np.ndarray, np.ndarray]:
     return np.zeros(n), np.zeros(n)
 
 
-def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, still_rad_s: float = 0.02,
-                     min_s: float = 0.5, moved_rad: float = 0.05) -> tuple[int, int] | None:
+def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, next_joints: np.ndarray | None = None,
+                     still_rad_s: float = 0.02, min_s: float = 0.5,
+                     moved_rad: float = 0.05) -> tuple[int, int] | None:
     """(first, end) steps of the inspection pause (end exclusive: where stage 2 starts), or None.
 
-    The first run of at least min_s where every joint moves slower than still_rad_s, after the arm has moved
-    moved_rad in total and before the gripper first closes past half.
+    next_joints[k] is step k's action target (default: joints[k + 1], last step held). A step is still when its action
+    moves every joint slower than still_rad_s. The pause is the first run of at least min_s still steps, after the arm
+    has moved moved_rad in total and before the gripper first closes past half.
     """
     if len(joints) < 3:
         return None
+    if next_joints is None:
+        next_joints = np.vstack([joints[1:], joints[-1:]])
+    step = np.max(np.abs(next_joints - joints), axis=1)  # (N,) fastest joint move of each step's action
+    speed = step * fps
+    travelled = np.concatenate([[0.0], np.cumsum(step[:-1])])
+    closes = np.flatnonzero(gripper > 0.5)
+    stop = closes[0] if len(closes) else len(joints)
+    need = max(2, int(round(min_s * fps)))
+    run_start = None
+    for k in range(len(speed)):
+        still = speed[k] < still_rad_s and travelled[k] >= moved_rad and k < stop
+        if still and run_start is None:
+            run_start = k
+        if (not still or k == len(speed) - 1) and run_start is not None:
+            end = k + 1 if still else k
+            if end - run_start >= need:
+                return run_start, end
+            run_start = None
+    return None
     speed = np.max(np.abs(np.diff(joints, axis=0)), axis=1) * fps  # (N-1,) fastest joint between steps
     travelled = np.concatenate([[0.0], np.cumsum(np.max(np.abs(np.diff(joints, axis=0)), axis=1))])
     closes = np.flatnonzero(gripper > 0.5)
@@ -260,7 +281,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         state = np.column_stack([steps["joints"], g])
         action = np.column_stack([steps["action"][:, : steps["joints"].shape[1]], g_next])
         task = stage2_task or info.get("task") or "pick the terminal block and place it"
-        pause = inspection_pause(steps["joints"], g, steps["fps"]) if split else None
+        pause = inspection_pause(steps["joints"], g, steps["fps"], steps["action"][:, : steps["joints"].shape[1]]) if split else None
         if pause is None:
             cuts = [(0, len(state), task)]
             report["whole"] += 1
