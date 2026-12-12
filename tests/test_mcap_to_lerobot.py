@@ -330,3 +330,17 @@ def test_task_overrides(tmp_path, monkeypatch):
 def test_repo_task_overrides_load():
     tasks = m.load_tasks()
     assert all(m.task_prompts(task)[0] for task in tasks.values())
+
+
+def test_task_overrides_rejects_bad_values_and_out_holding_them(tmp_path):
+    import pytest
+    for data in ({"ep": None}, {"ep": 3}, {"ep": ""}, {"ep": {}}, []):
+        (tmp_path / "tasks.json").write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            m.load_tasks(tmp_path / "tasks.json")
+    (tmp_path / "ep").mkdir()
+    (tmp_path / "ep" / "episode.json").write_text("{}")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "tasks.json").write_text(json.dumps({"ep": "approach and inspect the blue terminal block"}))
+    assert m.main([str(tmp_path / "ep"), "--out", str(tmp_path / "out"), "--tasks", str(tmp_path / "out/tasks.json")]) == 1
+    assert (tmp_path / "out" / "tasks.json").exists()

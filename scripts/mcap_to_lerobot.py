@@ -88,7 +88,13 @@ def load_tasks(path: Path | str | None = None) -> dict[str, str]:
         data = json.loads(path.read_text())
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from e
-    return {k: v if isinstance(v, str) else json.dumps(v) for k, v in data.items() if not k.startswith("_")}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: give a JSON object {{episode id: task}}")
+    tasks = {k: v for k, v in data.items() if not k.startswith("_")}
+    bad = [k for k, v in tasks.items() if not (isinstance(v, str) and v.strip() or isinstance(v, dict) and v)]
+    if bad:
+        raise ValueError(f"{path}: {bad[0]}'s task must be a prompt or a task object like episode.json's")
+    return {k: v if isinstance(v, str) else json.dumps(v) for k, v in tasks.items()}
 
 
 def skill_log(folder: Path, info: dict, logs: Path | None) -> list[dict]:
