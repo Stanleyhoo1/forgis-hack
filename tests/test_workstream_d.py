@@ -2169,6 +2169,86 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         )
         self.assertIn("--hover-only", proc.stdout)
 
+    def test_detect_blocks_beige_close_before_open_and_hsv_bounds(self) -> None:
+        # 1. Neutral grey bin floor produces zero false-positive detections
+        grey_floor = np.full((768, 1024, 3), (155, 155, 155), dtype=np.uint8)
+        self.assertEqual(detect_blocks(grey_floor), [])
+
+        def _hsv_to_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.array([[[h, s, v]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+            return (int(px[0]), int(px[1]), int(px[2]))
+
+        # 2. Thin-walled open-face beige block (parallel 3 px beige partition walls separated by 2 px gaps,
+        #    shadowed S~16, V~95 — matches the real open-face WTN 4 geometry).
+        #    OPEN-before-CLOSE with a 5x5 ellipse erodes 3 px walls to 0; CLOSE-before-OPEN bridges them cleanly.
+        shadow_beige_bgr = _hsv_to_bgr(20, 16, 95)
+        open_img = grey_floor.copy()
+        for ry in range(240, 300, 5):
+            cv2.rectangle(open_img, (480, ry), (540, ry + 2), shadow_beige_bgr, -1)
+
+        # Confirm the old OPEN-first morphology truly destroys this thin-walled mask
+        hsv_crop = cv2.cvtColor(open_img[int(0.08 * 768):int(0.55 * 768), int(0.16 * 1024):int(0.84 * 1024)], cv2.COLOR_BGR2HSV)
+        raw_mask = (
+            (hsv_crop[..., 0] >= 8) & (hsv_crop[..., 0] <= 40)
+            & (hsv_crop[..., 1] >= 14) & (hsv_crop[..., 1] <= 140)
+            & (hsv_crop[..., 2] >= 90) & (hsv_crop[..., 2] <= 250)
+        ).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        open_first = cv2.morphologyEx(cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, kernel), cv2.MORPH_CLOSE, kernel)
+        self.assertEqual(int(open_first.sum()), 0)
+
+        dets_open = detect_blocks(open_img)
+        self.assertEqual(len(dets_open), 1)
+        self.assertEqual(dets_open[0].color, "beige")
+        self.assertAlmostEqual(dets_open[0].u, 510.0, delta=6.0)
+        self.assertAlmostEqual(dets_open[0].v, 270.0, delta=6.0)
+
+        # 3. Brightly lit closed-face beige block (V=250, S=18, H=20) is detected cleanly
+        lit_beige_bgr = _hsv_to_bgr(20, 18, 250)
+        closed_img = grey_floor.copy()
+        cv2.rectangle(closed_img, (485, 245), (535, 295), lit_beige_bgr, -1)  # 50x50 = 2500 px
+        dets_closed = detect_blocks(closed_img)
+        self.assertEqual(len(dets_closed), 1)
+        self.assertEqual(dets_closed[0].color, "beige")
+        self.assertGreaterEqual(dets_closed[0].area_px, 2000.0)
+
+    def test_detect_blocks_max_area_px_rejects_wall_shadows_and_scales(self) -> None:
+        # 1. At 1024x768: 24,000 px dark wall shadow + 20,000 px blue reject box are rejected,
+        #    while a normal ~3,600 px black terminal block passes!
+        img = np.full((768, 1024, 3), (155, 155, 155), dtype=np.uint8)
+        cv2.rectangle(img, (220, 100), (320, 340), (12, 12, 14), -1)   # 100x240 = 24,000 px wall shadow
+        cv2.rectangle(img, (620, 80), (820, 180), (210, 60, 20), -1)   # 200x100 = 20,000 px reject box
+        cv2.rectangle(img, (480, 250), (540, 310), (14, 14, 16), -1)   # 60x60 = 3,600 px real black block
+
+        dets = detect_blocks(img)
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(dets[0].color, "black")
+        self.assertAlmostEqual(dets[0].u, 510.0, delta=3.0)
+        self.assertAlmostEqual(dets[0].v, 280.0, delta=3.0)
+        self.assertGreater(dets[0].area_px, 3000.0)
+        self.assertLess(dets[0].area_px, 4000.0)
+
+        # 2. Explicit max_area_px override works in both directions
+        self.assertEqual(detect_blocks(img, max_area_px=3000.0), [])
+        dets_wide = detect_blocks(img, max_area_px=26000.0)
+        self.assertEqual(len(dets_wide), 3)
+
+        # 3. Default cap scales cleanly with frame area for 640x480 and 320x240 synthetic frames
+        for (fw, fh, blk_s, shad_w, shad_h) in [
+            (640, 480, 50, 120, 70),   # cap=4687.5: 2500 passes, 8400 rejected
+            (320, 240, 24, 60, 35),    # cap=1171.9: 576 passes, 2100 rejected
+        ]:
+            fimg = np.full((fh, fw, 3), (155, 155, 155), dtype=np.uint8)
+            bx = int(0.45 * fw)
+            by = int(0.28 * fh)
+            cv2.rectangle(fimg, (bx, by), (bx + blk_s, by + blk_s), (15, 15, 18), -1)
+            sx = int(0.20 * fw)
+            sy = int(0.15 * fh)
+            cv2.rectangle(fimg, (sx, sy), (sx + shad_w, sy + shad_h), (12, 12, 14), -1)
+            fdets = detect_blocks(fimg)
+            self.assertEqual(len(fdets), 1, f"failed area scaling at {fw}x{fh}: {fdets}")
+            self.assertEqual(fdets[0].color, "black")
+
 
 if __name__ == "__main__":
     unittest.main()

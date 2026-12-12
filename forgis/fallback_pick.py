@@ -854,6 +854,9 @@ class BlockDetection:
     face_hint: str = "unknown"  # "open" | "closed" | "unknown"
 
 
+DEFAULT_MAX_BLOCK_AREA_PX_1024X768: float = 12000.0
+
+
 def detect_blocks(
     bgr: np.ndarray,
     roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.55),
@@ -862,11 +865,15 @@ def detect_blocks(
     calib: FisheyeCalibration | None = None,
     empty_bin_bgr: np.ndarray | None = None,
     bg_diff_thresh: float = 22.0,
+    max_area_px: float | None = None,
 ) -> list[BlockDetection]:
     """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1).
 
     Default ROI excludes the bottom 45% of cam2 (y <= 0.55) where the dark Robotiq 2F-140 fingers sit.
     When `empty_bin_bgr` is provided, static background/finger pixels differing by < bg_diff_thresh are masked out.
+    By default, blobs larger than `12000 px` at `1024x768` (scaled by `(w * h) / (1024 * 768)`) are rejected so
+    bin-wall shadows (17k-32k px) and the blue reject bin (15k-22k px) cannot masquerade as terminal blocks; pass
+    an explicit `max_area_px` to override that cap in image pixels.
     """
     if bgr is None or bgr.size == 0:
         return []
@@ -879,7 +886,7 @@ def detect_blocks(
     crop = bgr[y0:y1, x0:x1]
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    glare = (cv_ > 248) & (cs < 25)
+    glare = (cv_ > 250) & (cs < 25)
 
     fg_mask = np.ones((y1 - y0, x1 - x0), dtype=bool)
     if empty_bin_bgr is not None and empty_bin_bgr.shape[:2] == bgr.shape[:2]:
@@ -890,19 +897,24 @@ def detect_blocks(
     masks = {
         "blue": ((ch >= 92) & (ch <= 138) & (cs >= 55) & (cv_ >= 35) & ~glare & fg_mask),
         "black": ((cv_ <= 68) & (cs <= 120) & ~glare & fg_mask),
-        "beige": ((ch >= 10) & (ch <= 38) & (cs >= 22) & (cs <= 135) & (cv_ >= 115) & (cv_ <= 246) & ~glare & fg_mask),
+        "beige": ((ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 90) & (cv_ <= 250) & ~glare & fg_mask),
     }
 
     total_px = float(w * h)
     min_area = max(30.0, min_area_frac * total_px)
-    max_area = max_area_frac * total_px
+    if max_area_px is None:
+        cap_px = DEFAULT_MAX_BLOCK_AREA_PX_1024X768 * (total_px / (1024.0 * 768.0))
+    else:
+        cap_px = float(max_area_px)
+    max_area = min(max_area_frac * total_px, cap_px)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     detections: list[BlockDetection] = []
 
     for color, m in masks.items():
         bin_mask = m.astype(np.uint8) * 255
-        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel)
+        # CLOSE before OPEN so thin open-face terminal-block walls bridge before speckle removal.
         bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel)
+        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel)
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
