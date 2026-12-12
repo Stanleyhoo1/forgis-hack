@@ -20,6 +20,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from forgis.fallback_pick import (
+    DEFAULT_TABLE_Z_M,
+    FisheyeCalibration,
+    WorkspaceBox,
+    detect_blocks,
+)
 from forgis.inspector import CosmosReason2Inspector, MockInspector, classify_color_hsv, parse_vlm_json
 from forgis.kit_state import (
     STAGE1_PROMPT,
@@ -242,6 +248,40 @@ class TestOrchestratorAndUI(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestFallbackPick(unittest.TestCase):
+    def test_cam2_fisheye_calibration_loads_and_projects_consistently(self) -> None:
+        calib = FisheyeCalibration.load()
+        self.assertEqual(calib.image_size, (2048, 1536))
+        # Tool pointing straight down (180 deg around X -> qx=1, qy=0, qz=0, qw=0) at z=0.45 m
+        tcp_pose = [-0.19, 0.68, 0.45, 1.0, 0.0, 0.0, 0.0]
+        hit_full = calib.pixel_to_plane_base(1024, 768, 2048, 1536, tcp_pose, plane_z_m=DEFAULT_TABLE_Z_M)
+        hit_half = calib.pixel_to_plane_base(511.75, 383.75, 1024, 768, tcp_pose, plane_z_m=DEFAULT_TABLE_Z_M)
+        self.assertIsNotNone(hit_full)
+        self.assertIsNotNone(hit_half)
+        self.assertAlmostEqual(hit_full[2], DEFAULT_TABLE_Z_M, places=6)
+        # Full-res and half-res projections of the same physical point match to < 0.5 mm
+        self.assertLess(float(np.linalg.norm(hit_full - hit_half)), 5e-4)
+        self.assertTrue(calib.within_valid_radius(1024, 768, 2048, 1536))
+        self.assertFalse(calib.within_valid_radius(10, 10, 2048, 1536))
+
+    def test_detect_blocks_finds_blue_and_black_in_synthetic_bin(self) -> None:
+        # Neutral grey bin background with one blue and one black block inside ROI
+        img = np.full((480, 640, 3), (150, 150, 150), dtype=np.uint8)
+        cv2.rectangle(img, (290, 210), (355, 255), (210, 95, 25), -1)  # blue block near center
+        cv2.rectangle(img, (160, 150), (225, 195), (25, 25, 28), -1)   # black block
+        dets = detect_blocks(img, calib=FisheyeCalibration.load())
+        colors = [d.color for d in dets]
+        self.assertIn("blue", colors)
+        self.assertIn("black", colors)
+        # Closest to ROI center should be blue
+        self.assertEqual(dets[0].color, "blue")
+
+    def test_workspace_box_protects_table(self) -> None:
+        box = WorkspaceBox()
+        self.assertTrue(box.contains([-0.20, 0.65, 0.15]))
+        self.assertFalse(box.contains([-0.20, 0.65, 0.005]))  # below z_min (15 mm)
 
 
 if __name__ == "__main__":

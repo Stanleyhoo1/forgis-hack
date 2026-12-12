@@ -26,7 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="run offline with simulated arm & cameras (default)")
-    mode.add_argument("--live", action="store_true", help="connect to UR12e_2 via forgis.cell.connect() (.env)")
+    mode.add_argument("--live", action="store_true", help="connect to UR12e_2 VLA runner via forgis.cell (.env)")
+    mode.add_argument("--fallback", action="store_true", help="connect to UR12e_2 scripted top-down fallback picker")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="HTTP port (default 8080)")
     ap.add_argument("--instruction", default="2 blue, 2 black, 1 beige", help="initial kitting instruction")
@@ -36,17 +37,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
     args = ap.parse_args(argv)
 
-    if args.live:
+    if args.live or args.fallback:
         from forgis.cell import connect
+        from forgis.fallback_pick import FallbackPolicyRunner
 
         cell = connect(timeout_s=5.0)
-        runner = LiveCellPolicyRunner(cell=cell)
+        runner = FallbackPolicyRunner(cell=cell) if args.fallback else LiveCellPolicyRunner(cell=cell)
         inspector = (
             CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model)
             if args.cosmos_url
             else CosmosReason2Inspector(model=args.cosmos_model)
         )
-        label = "LIVE UR12e_2"
+        label = "LIVE UR12e_2 (FALLBACK)" if args.fallback else "LIVE UR12e_2 (VLA)"
     else:
         runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
         inspector = (
