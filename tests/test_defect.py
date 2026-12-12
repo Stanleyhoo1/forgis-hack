@@ -55,6 +55,12 @@ class SegmentationTest(unittest.TestCase):
         self.assertEqual((v["color"], v["face"]), ("blue", "open"))
         self.assertIn("fail-closed", v["defect_reason"])
 
+    def test_closed_side_up_without_a_model_is_a_flip_not_a_reject(self) -> None:
+        v = defect.inspect(render("blue", "closed", seed=1), defect.InspectorModel())
+        self.assertEqual(v["face"], "closed")  # the gate never kits a closed face: it flips it
+        self.assertTrue(v["intact"])
+        self.assertIn("flip to see the open side", v["explanation"])
+
 
 class FitTest(unittest.TestCase):
     """Fit on good blue blocks only (both faces, no face labels: 2-means), then score unseen goods and defects."""

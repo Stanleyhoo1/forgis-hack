@@ -20,7 +20,10 @@ How a verdict is made:
    - global features (`forgis.anomaly`: colour histograms, edge energy).
    anomaly_score = max(appearance, features) and outline score, each 1.0 at tau. >= 1.0 -> defect.
 
-No fitted model for the block's colour and face -> fail closed (`intact=False`, confidence 0): the gate rejects.
+No fitted model for an OPEN face -> fail closed (`intact=False`, confidence 0): the gate rejects. A CLOSED face is only
+ever a reason to flip (decision 2026-12-12 20:33: classify with the open side seen; the closed-side scratch isn't
+visible to cam2 at the hover anyway), so with no closed-face model it is reported as "no visible defect" and the
+gate, which never kits a closed face, flips it; with a closed-face model a clear defect on it still rejects.
 
 The model lives in `data/inspector/model.json` (env `FORGIS_DEFECT_MODEL` overrides) and is reloaded when the file
 changes, so fitting while the UI runs takes effect at once (Docker mounts ./data). Fit and check it with:
@@ -321,6 +324,13 @@ def inspect(bgr: np.ndarray, model: InspectorModel | None = None) -> dict[str, A
                            "explanation": f"{block.color} ({block.color_conf:.2f}), {face} side up ({face_conf:.2f}); "
                                           f"metal {ff[0]:.3f}, edges {ff[1]:.3f}"}
     if not model.has(key):
+        if face == "closed":
+            # Stanley, 2026-12-12 20:33: classify only with the OPEN side seen; a block lying closed side up is
+            # flipped first. With no closed-face model there's nothing to reject it on, so report "no visible
+            # defect" and let the gate flip it (it never kits a closed face: require_open_face).
+            out.update(intact=True, confidence=round(block.color_conf, 3), outline_ok=True, defect_reason="",
+                       explanation=out["explanation"] + "; closed side up: flip to see the open side")
+            return out
         out.update(intact=False, confidence=0.0, outline_ok=True,
                    defect_reason=f"no fitted inspector model for {block.color}/{face} yet (fail-closed)")
         return out
