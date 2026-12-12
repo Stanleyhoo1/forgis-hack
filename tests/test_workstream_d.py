@@ -148,17 +148,20 @@ class TestKitStateGateAndGrasp(unittest.TestCase):
             RouteDecision.REJECT,
         )
 
-        # Failed flip (still closed): retries up to max_flip_attempts=2, then REJECT (never KIT!)
+        # Failed flip (still closed): retries up to default max_flip_attempts=3, then REJECT (never KIT!)
+        self.assertEqual(km.max_flip_attempts, 3)
         v_closed_beige = InspectionVerdict("beige", True, 0.95, face="closed", outline_ok=True)
         self.assertEqual(km.decide(v_closed_beige, flip_attempts=0).decision, RouteDecision.FLIP)
         self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=1).decision, RouteDecision.FLIP)
-        self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=2).decision, RouteDecision.REJECT)
+        self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=2).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=3).decision, RouteDecision.REJECT)
 
         # 3. Unknown face: NEVER KIT without open face! SECOND_LOOK on attempt 1 -> FLIP on attempt 2 -> REJECT after max_flip_attempts
         v_unk = InspectionVerdict("blue", True, 0.95, face="unknown", outline_ok=True)
         self.assertEqual(km.decide(v_unk, attempt=1, flip_attempts=0).decision, RouteDecision.SECOND_LOOK)
         self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=0).decision, RouteDecision.FLIP)
-        self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=2).decision, RouteDecision.REJECT)
+        self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=2).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=3).decision, RouteDecision.REJECT)
         # Unknown face defective -> immediate REJECT
         self.assertEqual(
             km.decide(InspectionVerdict("blue", False, 0.95, "crack", face="unknown")).decision,
@@ -2597,6 +2600,78 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertEqual(orch6.snapshot()["kit"]["placed"]["beige"], 1)
         self.assertEqual(orch6.snapshot()["kit"]["history"][0]["faces_seen"], ["closed", "open"])
 
+        # Scenario 5b (default max_flip_attempts=3): 3 failed flips re-inspect after EVERY try (4 inspections total),
+        # then fail-closed REJECT (from_staging=True, NEVER KIT without seeing "open"!)
+        dry5b = DryRunPolicyRunner(step_delay_s=0.0)
+        insp5b = MockInspector(
+            script=[
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+            ],
+            delay_s=0.0,
+        )
+        orch5b = KittingOrchestrator(
+            runner=dry5b,
+            inspector=insp5b,
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        self.assertEqual(orch5b.kit.max_flip_attempts, 3)
+        orch5b.start()
+        orch5b.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry5b.stage2_calls],
+            [
+                (RouteDecision.FLIP, False),
+                (RouteDecision.FLIP, True),
+                (RouteDecision.FLIP, True),
+                (RouteDecision.REJECT, True),
+            ],
+        )
+        self.assertEqual(insp5b._idx, 4)
+        snap5b = orch5b.snapshot()
+        self.assertEqual(snap5b["kit"]["placed"]["blue"], 0)
+        self.assertEqual(snap5b["kit"]["rejected"], 1)
+        self.assertEqual(snap5b["kit"]["flipped"], 3)
+        self.assertEqual(snap5b["kit"]["history"][0]["flip_attempts"], 3)
+
+        # Scenario 6b (default max_flip_attempts=3): succeeds on retry #3 ("closed" x3 -> "open" -> KIT)
+        dry6b = DryRunPolicyRunner(step_delay_s=0.0)
+        insp6b = MockInspector(
+            script=[
+                InspectionVerdict("beige", True, 0.96, face="closed"),
+                InspectionVerdict("beige", True, 0.96, face="closed"),
+                InspectionVerdict("beige", True, 0.96, face="closed"),
+                InspectionVerdict("beige", True, 0.96, face="open"),
+            ],
+            delay_s=0.0,
+        )
+        orch6b = KittingOrchestrator(
+            runner=dry6b,
+            inspector=insp6b,
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch6b.start()
+        orch6b.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry6b.stage2_calls],
+            [
+                (RouteDecision.FLIP, False),
+                (RouteDecision.FLIP, True),
+                (RouteDecision.FLIP, True),
+                (RouteDecision.KIT, True),
+            ],
+        )
+        self.assertEqual(insp6b._idx, 4)
+        self.assertEqual(orch6b.snapshot()["kit"]["placed"]["beige"], 1)
+        self.assertEqual(orch6b.snapshot()["kit"]["flipped"], 3)
+        self.assertEqual(orch6b.snapshot()["kit"]["history"][0]["flip_attempts"], 3)
+
         # Scenario 7: Face detector returns "unknown" -> NEVER KIT without open! Takes SECOND_LOOK, flips, and if
         # still unknown after max_flip_attempts -> REJECT (fail-closed)
         dry7 = DryRunPolicyRunner(step_delay_s=0.0)
@@ -2670,8 +2745,10 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         )
         staging_tcp = [0.05, 0.40, 0.2972, 1.0, 0.0, 0.0, 0.0]
 
-        # Tilt angle strictly validated in [85, 125] deg (90 deg topple-step on ~10 cm pad AND 115-120 deg tilt-release)
-        self.assertEqual(runner.flip_tilt_deg, 115.0)
+        # Tilt angle strictly validated in [85, 125] deg (default 90 deg flat orange pad; 115-120 deg opt-in raised pad)
+        self.assertEqual(runner.flip_tilt_deg, 90.0)
+        self.assertEqual(runner.staging_pad_height_m, 0.0)
+        self.assertFalse(runner.pad_overhang_clear)
         for bad_tilt in (75.0, 84.9, 125.1, 130.0, float("nan")):
             with self.assertRaises(ValueError):
                 runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=bad_tilt)
@@ -3941,6 +4018,155 @@ class TestRaisedStagingPlatformFlipPlan(unittest.TestCase):
         # --no-pad-overhang-clear explicitly overrides floor.json to False
         args_no_ov = ap.parse_args(["--dry-run", "--no-pad-overhang-clear"])
         self.assertIs(mod._fallback_platform_kwargs(args_no_ov)["pad_overhang_clear"], False)
+
+    def test_flat_orange_pad_default_90deg_real_configs_hover_and_resurvey(self) -> None:
+        """Stanley's 22:40 CET default: flat orange pad (H=0.0, pad_overhang_clear=False, flip_tilt_deg=90.0)
+        passes real config/floor.json (no staging_platform block) & real staging_above (z=0.3136 m), executes
+        4-segment 90 deg IK/FK flip (~9.2 cm tips above pad), hovers at ~26 cm cam-to-block, re-surveys & re-picks."""
+        from forgis import cell as cellmod, fk, ik_move
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        self.assertIsNone(fc.staging_platform)
+        home_w3_deg = float(poses["home"]["joints_deg"][5])
+        q_stage = np.radians(poses["staging_above"]["joints_deg"])
+        T_stage = fk.fk(q_stage)
+        q_vert = rotmat_to_quat_xyzw(T_stage[:3, :3])
+        tcp_stage = list(T_stage[:3, 3]) + q_vert
+
+        # 1. Defaults match flat orange pad (H=0.0, pad_overhang_clear=False, flip_tilt_deg=90.0)
+        #    and live calibration passes cleanly without staging_platform in config/floor.json!
+        r_flat = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        self.assertEqual(r_flat.staging_pad_height_m, 0.0)
+        self.assertFalse(r_flat.pad_overhang_clear)
+        self.assertFalse(r_flat.staging_pad_overhang_clear)
+        self.assertEqual(r_flat.flip_tilt_deg, 90.0)
+        self.assertIsNone(r_flat._require_live_calibration())
+        self.assertIsNone(r_flat._require_staging_platform_calibration())
+
+        # 2. Real staging_above (z=0.3136 m) PASSES 4-segment 90 deg IK/FK flip (require_fk=True)
+        wps = r_flat.plan_tilt_release_flip(tcp_stage, q_start=q_stage, require_fk=True)
+        self.assertEqual([w.name for w in wps], ["tilt_above_pad", "release_tilted", "retreat_tilted", "restore_vertical"])
+        info = r_flat._last_flip_plan_info
+        self.assertAlmostEqual(wps[1].tips_above_pad_m, 0.0916, delta=0.008)
+        self.assertGreaterEqual(info["min_table_clearance_m"], 0.030)
+        self.assertGreaterEqual(info["min_reject_clearance_m"], 0.20)
+        self.assertLessEqual(info["wrist_3_from_home_deg"], 150.0)
+
+        # 3. Post-flip flat-pad staging_hover_xyz puts cam2 ~30.5 cm above table (~26-28 cm cam-to-block,
+        #    no bin-rim wall lift!) and is cleanly IK/FK reachable with |w3 - home| <= 35 deg
+        hxyz = r_flat.staging_hover_xyz(tcp_stage)
+        self.assertAlmostEqual(hxyz[2], fc.table_z_m + r_flat.h_c_m + r_flat.inspect_height_m, places=4)
+        pl_h = ik_move.plan_segmented_ik_path(
+            q_stage,
+            [*hxyz, *q_vert],
+            floor=fc.to_fk_floor_dict(),
+            min_fingertip_floor_m=0.005,
+            workspace_x_m=(-0.75, 0.90),
+        )
+        qf_h = np.asarray(pl_h.joint_waypoints[-1], dtype=float)
+        pts_h = fk.link_points(qf_h)
+        self.assertAlmostEqual(float(pts_h["camera"][2]) - fc.table_z_m, 0.305, delta=0.010)
+        self.assertLessEqual(abs(math.degrees(float(qf_h[5])) - home_w3_deg), 35.0)
+
+        # 4. Flat-pad prepare_post_flip_inspection + re-survey + pick_from_staging_and_place(KIT):
+        #    finds a block tumbled 10 cm on the flat orange pad, ignores a distractor inside source_bin,
+        #    re-centres cam2 over it, grasps at flat-pad safe_staging_grasp_z_m, and places in kit_above!
+        tumbled_xy = (0.485, 0.310)  # ~8.3 cm tumbled toward base on flat orange pad
+        assert fc.source_bin is not None
+        bin_distractor_xy = (
+            0.5 * (fc.source_bin.x_min + fc.source_bin.x_max),
+            0.5 * (fc.source_bin.y_min + fc.source_bin.y_max),
+        )
+        calib = r_flat.calib
+        img_w, img_h = 1024, 768
+
+        def _render_flat_cam2(tcp_pose: list[float]) -> bytes:
+            canvas = np.full((img_h, img_w, 3), 245, dtype=np.uint8)
+            R_tcp = quat_xyzw_to_rotmat(*tcp_pose[3:7])
+            base_T_tcp = np.eye(4)
+            base_T_tcp[:3, :3] = R_tcp
+            base_T_tcp[:3, 3] = tcp_pose[:3]
+            cam_T_base = np.linalg.inv(base_T_tcp @ calib.tcp_T_camera)
+            K_sc = calib.scaled_K(img_w, img_h)
+            for bxy in (tumbled_xy, bin_distractor_xy):
+                p_cam = cam_T_base @ np.array([bxy[0], bxy[1], fc.table_z_m + r_flat.h_c_m, 1.0])
+                if p_cam[2] > 0.05:
+                    pts_proj, _ = cv2.fisheye.projectPoints(
+                        np.array([[[p_cam[0], p_cam[1], p_cam[2]]]], dtype=np.float64),
+                        np.zeros(3),
+                        np.zeros(3),
+                        K_sc,
+                        calib.D,
+                    )
+                    u, v = int(round(float(pts_proj[0, 0, 0]))), int(round(float(pts_proj[0, 0, 1])))
+                    if 30 <= u < img_w - 30 and 30 <= v < img_h - 30:
+                        cv2.rectangle(canvas, (u - 22, v - 16), (u + 22, v + 16), (220, 70, 20), -1)
+            ok_enc, enc = cv2.imencode(".jpg", canvas)
+            assert ok_enc
+            return enc.tobytes()
+
+        class _FlatPadCell:
+            def __init__(self) -> None:
+                self.tcp = list(tcp_stage)
+                self.width = gc.open_width_m
+                self.move_l_targets: list[list[float]] = []
+
+            def state(self) -> dict:
+                return {"mode": "ready", "tcp_pose": list(self.tcp), "moving": False}
+
+            def image(self, cam: str) -> bytes:
+                return _render_flat_cam2(self.tcp)
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                self.tcp = [float(v) for v in pose]
+                self.move_l_targets.append(list(self.tcp))
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                self.width = 0.0692 if width <= gc.empty_close_m + 1e-4 else float(width)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.width = gc.open_width_m
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        cell_f = _FlatPadCell()
+        fb_f = FallbackPolicyRunner(cell=cell_f, estop_cell=cell_f, floor=fc, gripper_calib=gc, settle_s=0.0)
+        prep_f = fb_f.prepare_post_flip_inspection(threading.Event(), expected_color="blue")
+        self.assertTrue(prep_f["moved"])
+        self.assertIsNotNone(prep_f["target_xyz"])
+        self.assertAlmostEqual(prep_f["target_xyz"][0], tumbled_xy[0], delta=0.015)
+        self.assertAlmostEqual(prep_f["target_xyz"][1], tumbled_xy[1], delta=0.015)
+        self.assertAlmostEqual(prep_f["target_xyz"][2], fc.table_z_m + fb_f.h_c_m, places=5)
+
+        q_kit = np.radians(poses["kit_above"]["joints_deg"])
+        T_kit = fk.fk(q_kit)
+        kit_tcp = list(T_kit[:3, 3]) + rotmat_to_quat_xyzw(T_kit[:3, :3])
+
+        def _fake_go_home_kit(_cell, *, pose="home", **_kw):
+            cell_f.tcp = list(kit_tcp)
+            return {"final_deg": poses["kit_above"]["joints_deg"]}
+
+        with mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_kit):
+            res_f = fb_f.pick_from_staging_and_place(RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertTrue(res_f.ok, res_f.reason)
+        grasp_moves = [
+            p for p in cell_f.move_l_targets
+            if math.hypot(p[0] - tumbled_xy[0], p[1] - tumbled_xy[1]) < 0.02
+        ]
+        self.assertGreaterEqual(len(grasp_moves), 2)
+        min_gz = min(p[2] for p in grasp_moves)
+        self.assertAlmostEqual(min_gz, fb_f.safe_staging_grasp_z_m(*tumbled_xy, color="blue"), places=4)
 
 
 if __name__ == "__main__":

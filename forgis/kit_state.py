@@ -371,7 +371,7 @@ class KitStateManager:
           * Defect already visible (`anomaly >= tau`, `outline_ok=False`, or `not intact` for a real defect) -> REJECT
             without flipping.
           * Clean / no visible defect (including defensive closed-side-only `open side not seen` verdicts), confident
-            & needed -> FLIP for ALL needed colours (never SKIP regardless of scarcity!), up to `max_flip_attempts=2`,
+            & needed -> FLIP for ALL needed colours (never SKIP regardless of scarcity!), up to `max_flip_attempts=3`,
             then REJECT (never KIT unless `face == "open"` was seen clean!).
       - Unknown face (`face == "unknown"`):
           * Defective -> REJECT.
@@ -389,7 +389,7 @@ class KitStateManager:
         require_open_face: bool = True,
         require_both_faces: bool = False,
         max_flips: int | None = None,
-        max_flip_attempts: int = 2,
+        max_flip_attempts: int = 3,
         expected_total: int | None = DEFAULT_KIT_SIZE,
         scarce_colors: tuple[str, ...] = ("beige",),
     ) -> None:
@@ -692,7 +692,7 @@ class KitStateManager:
 
         # 5b. Default open-side-verified gate (Stanley 19:31 UTC):
         #     - face == "open" clean -> KIT directly (0 flips!)
-        #     - face == "closed" clean -> FLIP for ALL needed colours (up to max_flip_attempts=2), then REJECT
+        #     - face == "closed" clean -> FLIP for ALL needed colours (up to max_flip_attempts=3), then REJECT
         #     - face == "unknown" clean -> NEVER KIT without open face: SECOND_LOOK on attempt 1, then FLIP/REJECT
         if self.require_open_face and face != "open":
             if face == "unknown" and attempt == 1 and not judge_dropped:

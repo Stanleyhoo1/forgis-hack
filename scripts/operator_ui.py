@@ -57,19 +57,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--staging-pad-height-m",
         type=float,
         default=None,
-        help="raised staging flip platform height above table in m (e.g. 0.22-0.24; overrides floor.json)",
+        help="staging flip pad height above table in m (default 0.0 flat orange pad; opt-in 0.22-0.24 for raised platform; overrides floor.json)",
     )
     ap.add_argument(
         "--pad-overhang-clear",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="enable/disable overhang edge release past the raised staging platform far edge",
+        help="enable/disable overhang edge release past a raised staging platform far edge (default False for flat pad)",
     )
     ap.add_argument(
         "--flip-tilt-deg",
         type=float,
         default=None,
-        help="staging-pad flip tilt angle in deg [85..125] (default 115.0 or floor.json staging_platform)",
+        help="staging-pad flip tilt angle in deg [85..125] (default 90.0 flat pad, or floor.json staging_platform)",
     )
     ap.add_argument(
         "--staging-pad-xy",

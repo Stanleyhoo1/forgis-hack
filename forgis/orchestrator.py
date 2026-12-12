@@ -1212,7 +1212,7 @@ class KittingOrchestrator:
         min_confidence: float = 0.85,
         require_open_face: bool = True,
         require_both_faces: bool = False,
-        max_flip_attempts: int = 2,
+        max_flip_attempts: int = 3,
         max_cycles: int = 30,
         max_grasp_retries: int = 2,
         demo_duration_s: float = DEFAULT_DEMO_DURATION_S,

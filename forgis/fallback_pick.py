@@ -68,7 +68,7 @@ DEFAULT_SETTLE_S = 0.4
 # PLAN.md §5.3 staging-pad tilt-release flip defaults & hard bounds
 FLIP_TILT_MIN_DEG = 85.0
 FLIP_TILT_MAX_DEG = 125.0
-DEFAULT_FLIP_TILT_DEG = 115.0
+DEFAULT_FLIP_TILT_DEG = 90.0   # flat orange staging pad default (85-125 deg supported; 115 deg opt-in for raised pad)
 DEFAULT_FLIP_RELEASE_HEIGHT_M = 0.015  # 1.5 cm above staging pad (within 1-2 cm spec)
 DEFAULT_REAL_STAGING_ABOVE_XY_M = (0.5389, 0.3398)  # PR #30 config/poses.json staging_above TCP XY
 DEFAULT_REAL_STAGING_PAD_XY_M = (0.561, 0.343)      # Measured staging pad centre (m, base frame)
@@ -1506,7 +1506,7 @@ class FallbackPolicyRunner:
         self.reject_release_tips_above_table_m = float(reject_release_tips_above_table_m)
 
         sp_cfg = self.floor.staging_platform
-        # Resolve flip_tilt_deg: explicit kwarg > floor.json staging_platform > default 115.0 deg
+        # Resolve flip_tilt_deg: explicit kwarg > floor.json staging_platform > default 90.0 deg (flat orange pad)
         raw_tilt = (
             flip_tilt_deg
             if flip_tilt_deg is not None
@@ -2131,7 +2131,7 @@ class FallbackPolicyRunner:
         tilt_sign: int | None = None,
         require_fk: bool = False,
     ) -> list[TiltFlipWaypoint]:
-        """Plan validated 85-125 deg (default 115 deg) tilt-release flip waypoints over the staging pad (PLAN.md §5.3).
+        """Plan validated 85-125 deg (default 90 deg) tilt-release flip waypoints over the staging pad (PLAN.md §5.3).
 
         Tilts the wrist around horizontal gripper `tool_x` (jaws stay horizontal so opening releases sideways rather
         than driving a finger into the pad), lowers over the staging pad, opens to tip the block onto its opposite
@@ -3117,11 +3117,12 @@ class FallbackPolicyRunner:
         opening_mm: float | None = None,
         *,
         color: str | None = None,
+        check_bin_walls: bool = True,
     ) -> list[float]:
         """Stage 1 / post-flip hover TCP over a block's surface point `hit`, tool orientation as in tcp_pose:
         cam2 (54 mm off the TCP) centred over it, inspect_height_m above it (~30.5 cm cam2-to-surface, ~26 cm
-        cam2-to-block). Over a raised staging platform, uses pad_top_z (never raw bin floor!) and skips bin-rim
-        wall logic; inside source_bin, rises above the rim near a wall."""
+        cam2-to-block). Over a staging pad (flat or raised), skips source_bin rim-wall lift so cam2 stays at the
+        exact ~26 cm camera-to-block distance; inside source_bin, rises above the rim near a wall."""
         base_R_tcp = quat_xyzw_to_rotmat(*[float(v) for v in tcp_pose[3:7]])
         cam_xy_in_tcp = np.array([self.calib.tcp_T_camera[0, 3], self.calib.tcp_T_camera[1, 3], 0.0])
         tcp_shift = base_R_tcp @ cam_xy_in_tcp
@@ -3135,7 +3136,7 @@ class FallbackPolicyRunner:
         xyz = [float(hx - tcp_shift[0]), float(hy - tcp_shift[1]), hover_z]
         if not self.workspace.contains(xyz):
             xyz = [hx, hy, hover_z]
-        if over_plat:
+        if over_plat or not check_bin_walls:
             return xyz
         sb = self.floor.source_bin
         if sb is not None and not self.check_bin_wall_clearance(
@@ -3153,7 +3154,7 @@ class FallbackPolicyRunner:
         """Post-flip inspection hover over the staging pad at the same cam2-to-block distance as Stage 1 (~26 cm).
 
         Places cam2 directly above `target_xy` (defaults to `staging_pad_release_xy(tcp_pose)`) at
-        `TCP z = pad_top_z + h_c_m + inspect_height_m` (giving cam2 height ~30.5 cm over `pad_top_z`,
+        `TCP z = pad_top_z + h_c_m + inspect_height_m` (giving cam2 height ~30.5 cm over the flat or raised pad,
         ~26-28 cm over a flat block — matching the distance where inspector `tau` was fitted!).
         """
         tx, ty = (
@@ -3162,7 +3163,7 @@ class FallbackPolicyRunner:
             else self.staging_pad_release_xy(tcp_pose)
         )
         pad_z = self.staging_pad_z_m()
-        return self.hover_xyz([tx, ty, pad_z + self.h_c_m], tcp_pose)
+        return self.hover_xyz([tx, ty, pad_z + self.h_c_m], tcp_pose, check_bin_walls=False)
 
     def _safe_move_l(
         self,
@@ -3585,13 +3586,15 @@ class FallbackPolicyRunner:
         return best
 
     def _acquire_staging_target(
-        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.08
+        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.14
     ) -> np.ndarray | None:
         """Locate the flipped block on the staging pad top plane `z = pad_top_z` (never bin_floor_z).
 
         On a raised staging platform (> 2 cm), strictly restricts cam2 detections to the platform top footprint
         (covering >= 10 cm toward the base where the block tumbles!) and never blindly falls back to the old
-        release pose when cam2 returns a clear frame with no block on the platform.
+        release pose when cam2 returns a clear frame with no block on the platform. On a flat orange staging pad
+        (H = 0), searches within `max_offset_m` (default 0.14 m) of `pad_xy` while ignoring any detections inside
+        `source_bin`.
         """
         if self.cell is None:
             return None
@@ -3601,14 +3604,15 @@ class FallbackPolicyRunner:
         if not tcp or len(tcp) < 7:
             return None
         raised = self._has_raised_platform()
-        eff_max_offset = max_offset_m
+        eff_max_offset = float(max_offset_m)
         if raised and self.staging_platform is not None:
             eff_max_offset = max(
-                float(max_offset_m),
+                eff_max_offset,
                 math.hypot(self.staging_platform.near_extent_m, self.staging_platform.half_width_m) + 0.02,
             )
         has_cam = hasattr(self.cell, "image") or "cam2" in self.cam_cells
         got_valid_frame = False
+        sb = self.floor.source_bin
         if has_cam:
             try:
                 bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
@@ -3622,19 +3626,7 @@ class FallbackPolicyRunner:
                     if filtered:
                         dets_h = filtered
                 pad_rx, pad_ry = self.staging_pad_release_xy(st_h["tcp_pose"])
-                cam_center = self.calib.pixel_to_plane_base(
-                    bgr_h.shape[1] / 2.0, bgr_h.shape[0] / 2.0, bgr_h.shape[1], bgr_h.shape[0],
-                    st_h["tcp_pose"], plane_z_m=pad_z, z_offset_m=self.h_c_m,
-                )
-                ref_xy = (
-                    (pad_rx, pad_ry)
-                    if raised
-                    else (
-                        (float(cam_center[0]), float(cam_center[1]))
-                        if cam_center is not None
-                        else (float(st_h["tcp_pose"][0]), float(st_h["tcp_pose"][1]))
-                    )
-                )
+                ref_xy = (pad_rx, pad_ry)
                 best: np.ndarray | None = None
                 best_dist = float("inf")
                 for det in dets_h:
@@ -3643,6 +3635,8 @@ class FallbackPolicyRunner:
                         st_h["tcp_pose"], plane_z_m=pad_z, z_offset_m=self.h_c_m,
                     )
                     if proj is None or not self.workspace.contains(proj):
+                        continue
+                    if sb is not None and sb.contains(float(proj[0]), float(proj[1])):
                         continue
                     if raised and self.staging_platform is not None:
                         if not self.staging_platform.contains_xy(float(proj[0]), float(proj[1]), margin_m=-0.01):
@@ -3673,12 +3667,12 @@ class FallbackPolicyRunner:
         should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Position cam2 over the flipped block at the exact inspection hover distance (`pad_top_z + inspect_height_m`,
-        ~26 cm camera-to-block), re-survey on the platform top plane `z = pad_top_z` (covering >= 10 cm tumble toward
-        the base), and re-centre over the detected block before `hold_and_inspect()` and staging re-pick."""
+        ~26 cm camera-to-block), re-survey on the staging pad plane `z = pad_top_z` (both flat orange pad and opt-in
+        raised platform), and re-centre over the tumbled block before `hold_and_inspect()` and staging re-pick."""
         # Always clear any prior flip attempt's staging target before starting a fresh post-flip survey!
         self._staging_target_xyz = None
-        if not self._has_raised_platform() or self.cell is None:
-            return {"moved": False, "target_xyz": None, "reason": "no raised staging platform"}
+        if self.cell is None:
+            return {"moved": False, "target_xyz": None, "reason": "no cell connected"}
         self._check_not_stopped(stop_event)
         if should_stop is not None and bool(should_stop()):
             raise RuntimeError("stopped by operator")
@@ -3699,16 +3693,16 @@ class FallbackPolicyRunner:
             should_stop=should_stop,
         )
 
-        # 2. Re-survey the platform top plane z = pad_top_z (restricted strictly to platform footprint!)
+        # 2. Re-survey the staging pad plane z = pad_top_z (restricted to platform footprint when raised)
         hit = self._acquire_staging_target(stop_event, expected_color=expected_color)
         if hit is None:
-            return {"moved": True, "target_xyz": None, "hover_xyz": pad_hover, "reason": "no block detected on platform top"}
+            return {"moved": True, "target_xyz": None, "hover_xyz": pad_hover, "reason": "no block detected on staging pad"}
 
-        # 3. Re-centre cam2 directly over the tumbled block on the platform top plane (if shifted > 8 mm)
+        # 3. Re-centre cam2 directly over the tumbled block on the staging pad plane (if shifted > 8 mm)
         self._staging_target_xyz = hit
         st2 = self.cell.state()
         tcp2 = st2.get("tcp_pose") or tcp
-        refined_hover = self.hover_xyz(hit, tcp2)
+        refined_hover = self.hover_xyz(hit, tcp2, check_bin_walls=False)
         if math.hypot(refined_hover[0] - pad_hover[0], refined_hover[1] - pad_hover[1]) > 0.008:
             self._safe_move_l(
                 refined_hover,
@@ -3722,13 +3716,13 @@ class FallbackPolicyRunner:
                 "moved": True,
                 "target_xyz": [float(v) for v in hit],
                 "hover_xyz": refined_hover,
-                "reason": "re-centred over tumbled block on platform top",
+                "reason": "re-centred over tumbled block on staging pad",
             }
         return {
             "moved": True,
             "target_xyz": [float(v) for v in hit],
             "hover_xyz": pad_hover,
-            "reason": "block detected on platform top",
+            "reason": "block detected on staging pad",
         }
 
     def pick_from_staging_and_place(
