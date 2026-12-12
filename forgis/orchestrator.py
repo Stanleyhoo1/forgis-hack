@@ -328,6 +328,7 @@ class LiveCellPolicyRunner:
         self,
         cell: Any,
         policy_fn: Callable[[dict[str, Any], str], tuple[np.ndarray, float | None]] | None = None,
+        cam_cells: dict[str, Any] | None = None,
         step_s: float = 1.0 / 15.0,
         every_s: float = 0.5,
         stage_timeout_s: float = 18.0,
@@ -340,6 +341,9 @@ class LiveCellPolicyRunner:
     ) -> None:
         self.cell = cell
         self.policy_fn = policy_fn
+        # Optional separate Cell handles per camera so cam1 and cam2 can be fetched in parallel over Wi-Fi.
+        self.cam_cells: dict[str, Any] = dict(cam_cells or {})
+        self._cam_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cam-fetch") if self.cam_cells else None
         self.step_s = float(step_s)
         self.every_s = float(every_s)
         self.stage_timeout_s = float(stage_timeout_s)
@@ -429,11 +433,20 @@ class LiveCellPolicyRunner:
     def _observe_for_policy(self) -> tuple[dict[str, Any], float | None]:
         import cv2
 
-        with self._cell_lock:
-            st = self.cell.state()
-            gs = self.cell.gripper_state()
-            raw1 = self.cell.image("cam1")
-            raw2 = self.cell.image("cam2")
+        at = time.monotonic()
+        if self._cam_pool is not None and "cam1" in self.cam_cells and "cam2" in self.cam_cells:
+            f1 = self._cam_pool.submit(self.cam_cells["cam1"].image, "cam1")
+            f2 = self._cam_pool.submit(self.cam_cells["cam2"].image, "cam2")
+            with self._cell_lock:
+                st = self.cell.state()
+                gs = self.cell.gripper_state()
+            raw1, raw2 = f1.result(), f2.result()
+        else:
+            with self._cell_lock:
+                st = self.cell.state()
+                gs = self.cell.gripper_state()
+                raw1 = self.cell.image("cam1")
+                raw2 = self.cell.image("cam2")
         width_m = gs.get("width") if isinstance(gs, dict) else None
         with self._cache_lock:
             if raw1:
@@ -457,7 +470,7 @@ class LiveCellPolicyRunner:
                     bgr = cv2.rotate(bgr, cv2.ROTATE_180)
                 imgs[cam] = _as_recorded(bgr, w, h)
         obs = {
-            "at": time.monotonic(),
+            "at": at,
             "position": np.asarray(st["position"], dtype=np.float64),
             "gripper": self._action_from_width(width_m),
             "gripper_width_m": width_m,

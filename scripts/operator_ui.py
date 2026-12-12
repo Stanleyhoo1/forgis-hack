@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--groot-host", default="", help="GR00T N1.7 ZMQ server host (uses forgis.groot_client)")
     ap.add_argument("--groot-port", type=int, default=5555, help="GR00T N1.7 ZMQ server port (default 5555)")
     ap.add_argument("--groot-token", default="", help="optional GR00T server --api-token")
+    ap.add_argument("--groot-jpeg", type=int, default=90, help="JPEG quality for GR00T transport (0 = raw, default 90)")
+    ap.add_argument("--no-parallel-cams", action="store_true", help="fetch cam1/cam2 sequentially on one Cell handle")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
     args = ap.parse_args(argv)
 
@@ -53,12 +55,20 @@ def main(argv: list[str] | None = None) -> int:
                 from forgis.groot_client import GrootPolicy
 
                 # LiveCellPolicyRunner maps 0..1 gripper -> metres via open/closed_m, so keep open_m=None here.
-                policy_fn = GrootPolicy(
-                    host=args.groot_host,
-                    port=args.groot_port,
-                    api_token=args.groot_token or None,
-                )
-            runner = LiveCellPolicyRunner(cell=cell, policy_fn=policy_fn)
+                kwargs = {
+                    "host": args.groot_host,
+                    "port": args.groot_port,
+                    "api_token": args.groot_token or None,
+                }
+                if args.groot_jpeg > 0:
+                    kwargs["jpeg_quality"] = args.groot_jpeg
+                policy_fn = GrootPolicy(**kwargs)
+            cam_cells = (
+                None
+                if args.no_parallel_cams
+                else {"cam1": connect(timeout_s=3.0), "cam2": connect(timeout_s=3.0)}
+            )
+            runner = LiveCellPolicyRunner(cell=cell, policy_fn=policy_fn, cam_cells=cam_cells)
         inspector = (
             CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model)
             if args.cosmos_url
