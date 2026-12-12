@@ -396,6 +396,8 @@ class TestAnomalyInspectorAndCompositeIntegration(unittest.TestCase):
     def test_composite_dynamic_forgis_defect_import_remains_compatible(self) -> None:
         import types
 
+        import forgis
+
         rng = np.random.default_rng(12)
         blue_jpg = _encode_jpeg(_make_block_bgr("blue", "", rng))
 
@@ -409,7 +411,10 @@ class TestAnomalyInspectorAndCompositeIntegration(unittest.TestCase):
             "tau": 2.4,
             "outline_ok": True,
         }
-        with mock.patch.dict(sys.modules, {"forgis.defect": fake_defect_mod}):
+        with (
+            mock.patch.dict(sys.modules, {"forgis.defect": fake_defect_mod}),
+            mock.patch.object(forgis, "defect", fake_defect_mod, create=True),
+        ):
             comp = CompositeInspector(defect_fn=None)
             verdict = comp.inspect(blue_jpg)
             self.assertEqual(verdict.source, "forgis.defect")
