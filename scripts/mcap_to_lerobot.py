@@ -462,7 +462,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip), views, size)
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
-              "gripper_commands": 0, "servo_actions": 0, "skipped": []}
+              "gripper_commands": 0, "servo_actions": 0, "stage1_fallback": 0, "skipped": []}
     for folder in folders:
         try:
             steps = read(folder, fps)
@@ -508,6 +508,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             cut = int(np.searchsorted(clock + steps["t"] + 1.0 / steps["fps"], first2["start"]))
             stage1 = [entry for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
             first_task = stage1[0]["prompt"] if stage1 else first_task
+            stage1_prompt = stage1_prompt or (stage1 and first_task)
             cuts = [(begin, cut, first_task), (max(begin, cut), len(state), stage2_task or first2.get("prompt") or task)]
             report["by_skill_log"] += 1
         else:
@@ -520,6 +521,10 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             else:
                 cuts = [(begin, pause[1], first_task), (max(begin, pause[1]), len(state), task)]
                 report["split"] += 1
+        if len(cuts) > 1 and not stage1_prompt:
+            report["stage1_fallback"] += 1
+            print(f"{folder.name}: WARNING no stage-1 prompt in its task JSON or skill log, "
+                  f"using {first_task!r}")
         for a, b, text in cuts:
             if b - a < 2:
                 continue
@@ -577,6 +582,7 @@ def main(argv=None) -> int:
     print(f"{report['episodes_in']} episodes in: {report['by_skill_log']} split by skill log, {report['split']} at "
           f"the inspection pause, {report['whole']} whole; gripper commands used in {report['gripper_commands']}, "
           f"servo targets in {report['servo_actions']}; "
+          f"{report['stage1_fallback']} stage-1 segments on the fallback prompt; "
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:
         print("  skipped", line)
