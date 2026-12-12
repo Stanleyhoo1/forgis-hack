@@ -37,6 +37,13 @@ def run_setup(args: list[str], env_overrides: dict[str, str | None] | None = Non
         "HF_TOKEN",
         "GROOT_API_TOKEN",
         "MIN_FREE_GB",
+        "CHECK_FREE_GB",
+        "FLORA_MODEL_CACHE",
+        "FLORA_WEIGHTS_GB",
+        "GCS_SRC",
+        "VIRTUAL_ENV",
+        "PY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
     ):
         env.pop(key, None)
     if env_overrides:
@@ -91,7 +98,10 @@ class TestSetupBrev(unittest.TestCase):
                 "--only",
                 "--with-reason2",
                 "--skip-reason2",
-                "base,repo,groot,flora,reason2",
+                "--update",
+                "--persist-env",
+                "base,repo,groot,flora,flora-weights,reason2",
+                "FLORA_MODEL_CACHE",
                 "DATA_ROOT",
                 "GR00T_DIR",
                 "FLORA_DIR",
@@ -118,9 +128,21 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("==> Component: flora", out)
             self.assertNotIn("==> Component: reason2", out)
             self.assertIn("[skip] reason2", out)
+            # The ~186 GB Flora download is opt-in, never part of the default install.
+            self.assertNotIn("==> Component: flora-weights", out)
+            self.assertNotIn("flora_prefetch.py", out.split("Brev Setup Summary")[0])
+            # apt must not hang on a fresh box (dpkg lock, needrestart dialog).
+            self.assertIn("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=600 install", out)
 
             # Summary must include actionable pipeline.sh, groot_server.py, and Reason 2 commands.
-            self.assertIn('SKIP=6 bash scripts/pipeline.sh "$DATA_ROOT/work"', out)
+            self.assertIn('SKIP="3 6" bash scripts/pipeline.sh "$DATA_ROOT/work"', out)
+            self.assertIn("bash scripts/setup_brev.sh --only flora-weights", out)
+            self.assertIn(f'export FLORA_MODEL_CACHE="{data_root}/cache/flora"', out)
+            self.assertIn('export GCS_SRC="gs://hackathon-nvidia/UR12e_2"', out)
+            self.assertIn("read -rsp 'HF_TOKEN: '", out)
+            # Never suggest typing a token on a command line (shell history, ps).
+            self.assertNotRegex(out, r'GROOT_API_TOKEN="<')
+            self.assertNotRegex(out, r'HF_TOKEN="<')
             self.assertIn("scripts/groot_server.py", out)
             self.assertIn("config/groot/ur12e_config.py", out)
             self.assertIn("nvidia/Cosmos-Reason2-8B", out)
@@ -154,6 +176,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn(f"FLORA_ANNOTATION_VENV = {flora_dir}/.venv-annotation", out)
             self.assertIn(f"HF_HOME               = {hf_home}", out)
             self.assertIn(f"UV_CACHE_DIR          = {uv_cache}", out)
+            self.assertIn(f"FLORA_MODEL_CACHE     = {data_root}/cache/flora", out)
             self.assertIn(f'export GR00T_DIR="{groot_dir}"', out)
             self.assertIn(f'export FLORA_DIR="{flora_dir}"', out)
             self.assertIn(f'export DATA_ROOT="{data_root}"', out)
@@ -218,8 +241,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertNotIn("==> Component: repo", out_g)
             self.assertIn("git clone --recurse-submodules https://github.com/NVIDIA/Isaac-GR00T.git", out_g)
             self.assertIn("uv sync --python 3.12", out_g)
-            self.assertIn("import cv2", out_g)
-            self.assertIn("from PIL import Image", out_g)
+            self.assertIn(f"uv run --no-sync python {REPO}/scripts/groot_smoke.py", out_g)
 
             # Reason 2 only: isolated vLLM venv with transformers>=4.57.0 and custom GPU memory util.
             res_r2 = run_setup(
@@ -298,7 +320,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertNotIn("pull --ff-only", res.stdout)
             self.assertNotIn("submodule update", res.stdout)
 
-            # A clean git repo on a branch should fast-forward pull (and update submodules for GR00T).
+            # A clean existing checkout stays at its commit on a re-run (submodules still initialised for GR00T)...
             clean_groot = Path(tmp) / "Clean-GR00T"
             clean_groot.mkdir()
             subprocess.run(["git", "init", "-q"], cwd=str(clean_groot), check=True)
@@ -307,8 +329,18 @@ class TestSetupBrev(unittest.TestCase):
                 env_overrides={"DATA_ROOT": tmp, "GR00T_DIR": str(clean_groot)},
             )
             self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
-            self.assertIn("pull --ff-only", res_clean.stdout)
+            self.assertNotIn("pull --ff-only", res_clean.stdout)
+            self.assertIn("already cloned", res_clean.stdout)
+            self.assertIn("--update", res_clean.stdout)
             self.assertIn("submodule update --init --recursive", res_clean.stdout)
+            # ...and fast-forwards only with --update.
+            res_upd = run_setup(
+                ["--dry-run", "--update", "--only", "groot"],
+                env_overrides={"DATA_ROOT": tmp, "GR00T_DIR": str(clean_groot)},
+            )
+            self.assertEqual(res_upd.returncode, 0, res_upd.stderr)
+            self.assertIn("pull --ff-only", res_upd.stdout)
+            self.assertIn("submodule update --init --recursive", res_upd.stdout)
 
             # A git worktree (where .git is a regular file, not a directory) must be recognized as a git repo.
             wt_base = Path(tmp) / "wt_origin"
@@ -323,7 +355,7 @@ class TestSetupBrev(unittest.TestCase):
             subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-branch", str(wt_flora)], cwd=str(wt_base), check=True)
             self.assertTrue((wt_flora / ".git").is_file(), "worktree .git must be a file")
             res_wt = run_setup(
-                ["--dry-run", "--only", "flora"],
+                ["--dry-run", "--update", "--only", "flora"],
                 env_overrides={"DATA_ROOT": tmp, "FLORA_DIR": str(wt_flora)},
             )
             self.assertEqual(res_wt.returncode, 0, res_wt.stderr)
@@ -340,6 +372,8 @@ class TestSetupBrev(unittest.TestCase):
             )
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn("not a git repository", res_bad.stderr)
+            self.assertIn("stopped (exit 1) in component 'flora'", res_bad.stderr)
+            self.assertIn("re-run the same command", res_bad.stderr)
             self.assertTrue((bad_flora / "stray.txt").is_file())
 
     def test_pr1_pipeline_and_pr3_server_contract_tokens(self) -> None:
@@ -375,6 +409,10 @@ class TestSetupBrev(unittest.TestCase):
             "transformers>=4.57.0",
             "--gpu-memory-utilization",
             "--reasoning-parser qwen3",
+            "FLORA_MODEL_CACHE",
+            "gs://hackathon-nvidia/UR12e_2",
+            "scripts/flora_prefetch.py",
+            "scripts/groot_smoke.py",
         ]
         for token in required_contract_tokens:
             self.assertIn(token, text, f"setup_brev.sh missing PR #1/#3/official contract token: {token!r}")
@@ -463,7 +501,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("[OK]   gcloud: Google Cloud SDK 500.0.0", out)
             self.assertIn("[OK]   GR00T_DIR checkout present", out)
             self.assertIn("[OK]   GR00T_DIR uv environment imports gr00t", out)
-            self.assertIn("[OK]   GR00T_DIR uv environment imports groot_server.py deps (tyro, zmq, msgpack, msgpack_numpy, cv2/PIL)", out)
+            self.assertIn("[OK]   GR00T smoke (scripts/groot_smoke.py): GPU visible, ur12e_config.py + groot_server.py import", out)
             self.assertIn("[OK]   FLORA_DIR checkout present", out)
             self.assertIn("[OK]   Flora rewarder venv ready", out)
             self.assertIn("[OK]   Flora annotation venv ready", out)
@@ -472,6 +510,9 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("[OK]   Hugging Face auth detected", out)
             self.assertIn("[OK]   GROOT_API_TOKEN is set", out)
             self.assertIn("[OK]   Active gcloud account configured", out)
+            self.assertIn("Flora weights not (fully) downloaded", res.stderr)
+            self.assertIn("Summary: 0 failure(s)", out)
+            self.assertEqual(res.returncode, 0, out + res.stderr)
             self.assertNotIn("hf_mock_token_not_printed", out + res.stderr)
             self.assertNotIn("mock_api_token_not_printed", out + res.stderr)
 
@@ -497,17 +538,17 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("uv 0.7.12 < 0.8.4", res_check.stderr)
             self.assertIn("uv self update", res_check.stderr)
 
-    def test_check_warns_when_groot_jpeg_decoders_missing(self) -> None:
+    def test_check_fails_when_groot_smoke_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
             fake_bin.mkdir()
-            # uv stub succeeds for gr00t/msgpack_numpy checks, fails for cv2 and PIL checks.
+            # uv stub: `import gr00t` works, scripts/groot_smoke.py fails the way it does without a GPU.
             uv_stub = fake_bin / "uv"
             uv_stub.write_text(
                 '#!/usr/bin/env bash\n'
                 'if [ "$1" = "--version" ]; then echo "uv 0.8.5"; exit 0; fi\n'
-                'if [[ "$*" == *"import cv2"* ]] || [[ "$*" == *"from PIL import Image"* ]]; then exit 1; fi\n'
+                'if [[ "$*" == *"groot_smoke.py"* ]]; then echo "torch 2.9.0 (CUDA 12.8) cannot see a GPU" >&2; exit 1; fi\n'
                 'exit 0\n',
                 encoding="utf-8",
             )
@@ -524,9 +565,101 @@ class TestSetupBrev(unittest.TestCase):
                     "GR00T_DIR": str(groot_dir),
                 },
             )
+            self.assertNotEqual(res.returncode, 0)
             self.assertIn("[OK]   GR00T_DIR uv environment imports gr00t", res.stdout)
-            self.assertIn("cv2/PIL", res.stderr)
+            self.assertIn("GR00T smoke (scripts/groot_smoke.py) failed: torch 2.9.0 (CUDA 12.8) cannot see a GPU", res.stderr)
 
+    def test_check_flags_hf_token_outside_hf_home_and_download_in_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".cache" / "huggingface").mkdir(parents=True)
+            (home / ".cache" / "huggingface" / "token").write_text("hf_not_a_real_token_value_x\n", encoding="utf-8")
+            hf_home = root / "data" / "cache" / "huggingface"
+            partial = hf_home / "hub" / "models--nvidia--Flora-Rewarder" / "blobs"
+            partial.mkdir(parents=True)
+            (partial / "abc123.incomplete").write_bytes(b"x")
+            res = run_setup(["--check"], env_overrides={"HOME": str(home), "DATA_ROOT": str(root / "data")})
+            combined = res.stdout + res.stderr
+            self.assertIn("No Hugging Face token", combined)
+            self.assertIn("is ignored because HF_HOME=", combined)
+            self.assertIn("Flora weights still downloading or interrupted", combined)
+            self.assertNotIn("hf_not_a_real_token_value_x", combined)
+
+    def test_flora_weights_opt_in_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_setup(["--dry-run", "--only", "flora-weights"], env_overrides={"DATA_ROOT": tmp})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = res.stdout
+            self.assertIn("==> Component: flora-weights", out)
+            for comp in ("base", "repo", "groot", "flora ("):
+                self.assertNotIn(f"==> Component: {comp}", out)
+            flora = Path(tmp) / "Flora"
+            self.assertIn(f"{flora}/.venv-rewarder/bin/python {REPO}/scripts/flora_prefetch.py rewarder {flora}", out)
+            self.assertIn(f"{flora}/.venv-annotation/bin/python {REPO}/scripts/flora_prefetch.py annotation {flora}", out)
+            self.assertEqual(list(Path(tmp).iterdir()), [], "--dry-run created files")
+
+    def test_flora_weights_refuses_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flora = root / "Flora"
+            calls = root / "calls.txt"
+            # 1. No Flora venvs yet: clear error, nothing created.
+            res = run_setup(["--only", "flora-weights"], env_overrides={"DATA_ROOT": str(root), "FLORA_DIR": str(flora)})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("run 'bash scripts/setup_brev.sh --only flora' first", res.stderr)
+            self.assertIn("in component 'flora-weights'", res.stderr)
+            self.assertFalse((root / "cache").exists())
+            # 2. Venvs present but the disk is too small for the weights: refuses before downloading anything.
+            for venv in (".venv-rewarder", ".venv-annotation"):
+                py = flora / venv / "bin" / "python"
+                py.parent.mkdir(parents=True)
+                py.write_text(f'#!/usr/bin/env bash\necho "$@" >> {calls}\n', encoding="utf-8")
+                py.chmod(0o755)
+            res = run_setup(
+                ["--only", "flora-weights"],
+                env_overrides={"DATA_ROOT": str(root), "FLORA_DIR": str(flora), "FLORA_WEIGHTS_GB": "100000000"},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Nothing downloaded", res.stderr)
+            self.assertFalse(calls.exists(), "a download started despite the disk check")
+
+    def test_flora_weights_runs_prefetch_and_persist_env_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            flora = root / "Flora"
+            calls = root / "calls.txt"
+            for venv in (".venv-rewarder", ".venv-annotation"):
+                py = flora / venv / "bin" / "python"
+                py.parent.mkdir(parents=True)
+                py.write_text(f'#!/usr/bin/env bash\necho "{venv} $*" >> {calls}\n', encoding="utf-8")
+                py.chmod(0o755)
+            env = {"HOME": str(home), "DATA_ROOT": str(root / "data"), "FLORA_DIR": str(flora), "FLORA_WEIGHTS_GB": "0",
+                   "HF_TOKEN": "hf_secret_value_never_printed"}
+            for _ in range(2):
+                res = run_setup(["--only", "flora-weights", "--persist-env"], env_overrides=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn("hf_secret_value_never_printed", res.stdout + res.stderr)
+            lines = calls.read_text().splitlines()
+            self.assertIn(f".venv-rewarder {REPO}/scripts/flora_prefetch.py rewarder {flora}", lines)
+            self.assertIn(f".venv-annotation {REPO}/scripts/flora_prefetch.py annotation {flora}", lines)
+            env_file = root / "data" / "brev_env.sh"
+            text = env_file.read_text()
+            self.assertIn(f"export FLORA_MODEL_CACHE={root}/data/cache/flora", text)
+            self.assertIn("export GCS_SRC=", text)
+            self.assertIn("gs://hackathon-nvidia/UR12e_2", text)
+            self.assertNotIn("hf_secret_value_never_printed", text)
+            self.assertNotIn("TOKEN", text.replace("never put tokens here", ""))
+            bashrc = (home / ".bashrc").read_text()
+            self.assertEqual(bashrc.count(f". {env_file}"), 1, bashrc)
+            # The env helper is valid shell and sets what pipeline.sh needs.
+            out = subprocess.run(
+                ["bash", "-c", f'. {env_file} && echo "$GR00T_DIR|$FLORA_DIR|$HF_HOME|$GCS_SRC"'],
+                text=True, capture_output=True, check=True, env={"HOME": str(home), "PATH": os.environ["PATH"]},
+            ).stdout.strip()
+            self.assertEqual(out, f"{root}/data/Isaac-GR00T|{flora}|{root}/data/cache/huggingface|gs://hackathon-nvidia/UR12e_2")
 
 if __name__ == "__main__":
     unittest.main()

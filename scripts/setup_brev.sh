@@ -4,19 +4,21 @@
 # Prepares everything required by:
 #   - PR #1: scripts/pipeline.sh, scripts/train_groot.sh, scripts/mcap_to_lerobot.py, scripts/flora_steps.py
 #   - PR #3: scripts/groot_server.py, forgis/groot_client.py
-#   - Official NVlabs/Flora (.venv-annotation and .venv-rewarder kept strictly separate)
-#   - Official NVIDIA/Isaac-GR00T (uv sync --python 3.12)
+#   - Official NVlabs/Flora (.venv-annotation and .venv-rewarder kept strictly separate) and, on request,
+#     its weights (~186 GB: --only flora-weights)
+#   - Official NVIDIA/Isaac-GR00T (uv sync --python 3.12), checked with scripts/groot_smoke.py
 #   - Optional nvidia/Cosmos-Reason2-8B vLLM serving venv (strictly isolated)
 #
 # Usage:
 #   bash scripts/setup_brev.sh [OPTIONS]
 #   bash scripts/setup_brev.sh --dry-run
-#   bash scripts/setup_brev.sh --check
-#   bash scripts/setup_brev.sh --only base,repo,groot,flora
-#   bash scripts/setup_brev.sh --with-reason2
+#   bash scripts/setup_brev.sh --persist-env          # install, and source the env helper from ~/.bashrc
+#   bash scripts/setup_brev.sh --only flora-weights   # the Flora download (hours; run it in tmux or nohup)
+#   bash scripts/setup_brev.sh --check                # "Summary: 0 failure(s)" means ready
 #
-# Never stores or prints secrets. Export HF_TOKEN / GROOT_API_TOKEN interactively or via
-# your shell session before running pipeline.sh / groot_server.py / vllm serve.
+# Safe to re-run: finished steps are skipped and existing Isaac-GR00T / Flora checkouts stay at their commit
+# unless --update is given. Never stores or prints secrets: export HF_TOKEN / GROOT_API_TOKEN in your shell
+# (e.g. from a chmod-600 file outside the repo) before running pipeline.sh / groot_server.py / vllm serve.
 
 set -euo pipefail
 
@@ -159,15 +161,22 @@ Options:
   --dry-run             Print every planned step, path, and command without mutating
                         the filesystem or accessing the network.
   --check               Verify GPU, disk space, uv, ffmpeg, git-lfs, gcloud/gsutil,
-                        GR00T_DIR, FLORA_DIR/.venv-rewarder, FLORA_DIR/.venv-annotation,
-                        repo venv/deps, scripts/groot_server.py, and optional Reason 2.
+                        GR00T_DIR (+ scripts/groot_smoke.py), FLORA_DIR/.venv-rewarder,
+                        FLORA_DIR/.venv-annotation, Flora weights, repo venv/deps,
+                        scripts/groot_server.py, and optional Reason 2.
+                        Ends with "Summary: N failure(s)"; exit 0 = ready.
   --only <components>   Comma-separated subset of components to install:
-                        base,repo,groot,flora,reason2
+                        base,repo,groot,flora,flora-weights,reason2
                         (may also be passed as --only=base,flora).
   --with-reason2        Include optional isolated vLLM venv for nvidia/Cosmos-Reason2-8B
                         (also makes Reason 2 required under --check).
   --skip-reason2        Skip optional nvidia/Cosmos-Reason2-8B vLLM venv (default
                         unless --with-reason2, WITH_REASON2=1, or --only reason2).
+  --update              Fast-forward existing Isaac-GR00T / Flora checkouts to upstream
+                        (default: leave them at their commit, so a re-run never changes
+                        GR00T's code or Flora's pinned model revisions mid-run).
+  --persist-env         Also source the env helper ($BREV_ENV_FILE) from ~/.bashrc, so new
+                        shells and tmux windows get GR00T_DIR, FLORA_DIR, HF_HOME, ...
   -h, --help            Show this help message and exit.
 
 Components:
@@ -177,12 +186,17 @@ Components:
             mcap, mcap-ros2-support, numpy, pandas, pyarrow, pillow, pyzmq,
             msgpack, msgpack-numpy, pytest; checks PR #1 and PR #3 presence.
   groot     Idempotent NVIDIA/Isaac-GR00T clone (--recurse-submodules) +
-            uv sync --python 3.12 + import & groot_server.py runtime checks.
+            uv sync --python 3.12 + scripts/groot_smoke.py (GPU visible, our modality
+            config and groot_server.py import under this GR00T version).
   flora     Idempotent NVlabs/Flora clone + TWO separate Python 3.12 venvs per
             official Flora README/AGENTS.md:
               - $FLORA_DIR/.venv-annotation (torch==2.11.0 torchvision==0.26.0 cu128
                 + captioner/batch_utils/requirements.txt)
               - $FLORA_DIR/.venv-rewarder (rewarder/batch_utils/requirements.txt)
+  flora-weights
+            Not in the default set. Downloads Flora's weights with scripts/flora_prefetch.py:
+            Rewarder ~56 GB into HF_HOME; TempSeg + Captioner ~130 GB into FLORA_MODEL_CACHE
+            and HF_HOME. Refuses to start without enough free disk. Resumable.
   reason2   Optional isolated venv ($REASON2_VENV) with vllm>=0.11.0 and
             transformers>=4.57.0 for serving nvidia/Cosmos-Reason2-8B without
             conflicting with GR00T or Flora.
@@ -190,11 +204,17 @@ Components:
 Configurable environment variables (all optional):
   DATA_ROOT                     Base dir on largest writable disk (default: auto-detected)
   MIN_FREE_GB                   Free-space warning threshold in GiB (default: 500)
+  FLORA_WEIGHTS_GB              Disk the Flora weights need, checked by flora-weights
+                                (default: 190; 0 skips the check)
   GR00T_DIR                     Isaac-GR00T checkout path (canonical in pipeline.sh;
                                 default: $DATA_ROOT/Isaac-GR00T; GROOT_DIR also accepted
                                 as a fallback alias if GR00T_DIR is unset)
   FLORA_DIR                     NVlabs/Flora checkout path (canonical in pipeline.sh;
                                 default: $DATA_ROOT/Flora)
+  FLORA_MODEL_CACHE             Flora TempSeg/Captioner weights (default: $DATA_ROOT/cache/flora;
+                                Flora's own default is ~/.cache/flora/models)
+  GCS_SRC                       Episodes for pipeline.sh step 1 (default written to the env
+                                helper: gs://hackathon-nvidia/UR12e_2, our cell's folder)
   HF_HOME                       Hugging Face cache dir (default: $DATA_ROOT/cache/huggingface)
   UV_CACHE_DIR                  uv cache dir (default: $DATA_ROOT/cache/uv)
   PIP_CACHE_DIR                 pip cache dir (default: $DATA_ROOT/cache/pip)
@@ -220,9 +240,11 @@ Configurable environment variables (all optional):
 
 Examples:
   bash scripts/setup_brev.sh --dry-run
+  bash scripts/setup_brev.sh --persist-env
   bash scripts/setup_brev.sh --with-reason2
   bash scripts/setup_brev.sh --only flora,groot
-  DATA_ROOT=/ephemeral/forgis bash scripts/setup_brev.sh --dry-run
+  bash scripts/setup_brev.sh --only flora-weights
+  DATA_ROOT=/data/forgis bash scripts/setup_brev.sh --dry-run
   bash scripts/setup_brev.sh --check
 EOF
 }
@@ -234,6 +256,9 @@ DRY_RUN=0
 CHECK_ONLY=0
 ONLY_SPEC=""
 REASON2_FLAG="" # "", "with", "skip"
+UPDATE_REPOS=0
+PERSIST_ENV=0
+COMPONENTS_HELP="base,repo,groot,flora,flora-weights,reason2"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -243,6 +268,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --check)
       CHECK_ONLY=1
+      shift
+      ;;
+    --update)
+      UPDATE_REPOS=1
+      shift
+      ;;
+    --persist-env)
+      PERSIST_ENV=1
       shift
       ;;
     --with-reason2)
@@ -255,7 +288,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --only)
       if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-        log_error "--only requires a comma-separated component list (base,repo,groot,flora,reason2)"
+        log_error "--only requires a comma-separated component list ($COMPONENTS_HELP)"
         exit 2
       fi
       if [ -n "$ONLY_SPEC" ]; then
@@ -268,7 +301,7 @@ while [ "$#" -gt 0 ]; do
     --only=*)
       val="${1#--only=}"
       if [ -z "$val" ]; then
-        log_error "--only= requires a comma-separated component list (base,repo,groot,flora,reason2)"
+        log_error "--only= requires a comma-separated component list ($COMPONENTS_HELP)"
         exit 2
       fi
       if [ -n "$ONLY_SPEC" ]; then
@@ -295,6 +328,7 @@ done
 DATA_ROOT="$(detect_data_root)"
 DATA_ROOT="$(strip_trailing_slash "$DATA_ROOT")"
 MIN_FREE_GB="${MIN_FREE_GB:-500}"
+CHECK_FREE_GB="${CHECK_FREE_GB:-100}"
 
 # PR #1 scripts/pipeline.sh & scripts/train_groot.sh use GR00T_DIR (zeros).
 # Accept GROOT_DIR (letter O) as a convenience alias when GR00T_DIR is unset.
@@ -316,6 +350,11 @@ FLORA_DIR="$(strip_trailing_slash "${FLORA_DIR:-$_data_prefix/Flora}")"
 
 FLORA_REWARDER_VENV="$FLORA_DIR/.venv-rewarder"
 FLORA_ANNOTATION_VENV="$FLORA_DIR/.venv-annotation"
+# Flora's TempSeg/Captioner weights (~130 GB with the base model) go to $FLORA_MODEL_CACHE, default
+# ~/.cache/flora/models, i.e. usually the small root disk: keep them on DATA_ROOT.
+FLORA_MODEL_CACHE="${FLORA_MODEL_CACHE:-$_data_prefix/cache/flora}"
+FLORA_WEIGHTS_GB="${FLORA_WEIGHTS_GB:-190}"
+GCS_SRC_DEFAULT="gs://hackathon-nvidia/UR12e_2" # organisers' docs/recording.md: gs://hackathon-nvidia/<cell>/
 
 HF_HOME="${HF_HOME:-$_data_prefix/cache/huggingface}"
 UV_CACHE_DIR="${UV_CACHE_DIR:-$_data_prefix/cache/uv}"
@@ -342,7 +381,7 @@ BASE_MODEL="${BASE_MODEL:-nvidia/GR00T-N1.7-3B}"
 SERVER_PORT="${SERVER_PORT:-5555}"
 WITH_REASON2="${WITH_REASON2:-0}"
 
-export HF_HOME UV_CACHE_DIR PIP_CACHE_DIR
+export HF_HOME UV_CACHE_DIR PIP_CACHE_DIR FLORA_MODEL_CACHE
 
 # Ensure user-local bin paths (uv default install locations) and CUDA are discoverable.
 for p in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
@@ -370,6 +409,7 @@ RUN_BASE=0
 RUN_REPO=0
 RUN_GROOT=0
 RUN_FLORA=0
+RUN_FLORA_WEIGHTS=0
 RUN_REASON2=0
 
 if [ -n "$ONLY_SPEC" ]; then
@@ -382,22 +422,23 @@ if [ -n "$ONLY_SPEC" ]; then
       repo)    RUN_REPO=1; selected_any=1 ;;
       groot)   RUN_GROOT=1; selected_any=1 ;;
       flora)   RUN_FLORA=1; selected_any=1 ;;
+      flora-weights) RUN_FLORA_WEIGHTS=1; selected_any=1 ;;
       reason2) RUN_REASON2=1; selected_any=1 ;;
       '')
         IFS="$OLD_IFS"
-        log_error "Empty component in --only '$ONLY_SPEC' (valid: base,repo,groot,flora,reason2)"
+        log_error "Empty component in --only '$ONLY_SPEC' (valid: $COMPONENTS_HELP)"
         exit 2
         ;;
       *)
         IFS="$OLD_IFS"
-        log_error "Unknown component '$comp' in --only (valid: base,repo,groot,flora,reason2)"
+        log_error "Unknown component '$comp' in --only (valid: $COMPONENTS_HELP)"
         exit 2
         ;;
     esac
   done
   IFS="$OLD_IFS"
   if [ "$selected_any" = "0" ]; then
-    log_error "No components selected in --only '$ONLY_SPEC' (valid: base,repo,groot,flora,reason2)"
+    log_error "No components selected in --only '$ONLY_SPEC' (valid: $COMPONENTS_HELP)"
     exit 2
   fi
 else
@@ -466,15 +507,24 @@ run_sudo() {
   fi
 }
 
+# apt-get on a fresh cloud box: wait for unattended-upgrades' dpkg lock instead of failing, and keep
+# needrestart / debconf from stopping the run with an interactive dialog.
+apt_get() {
+  run_sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=600 "$@"
+}
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
 check_disk_space() {
   local free_gb
   free_gb="$(free_gb_for_path "$DATA_ROOT")"
-  log_info "DATA_ROOT=$DATA_ROOT (available: ${free_gb} GiB; recommended >= ${MIN_FREE_GB} GiB for ~130 GB Flora weights + Transfer + GR00T + episodes)"
+  log_info "DATA_ROOT=$DATA_ROOT (available: ${free_gb} GiB; recommended >= ${MIN_FREE_GB} GiB for ~186 GB Flora weights + Transfer + GR00T + episodes + checkpoints)"
+  case "$DATA_ROOT/" in
+    /ephemeral/*) log_warn "DATA_ROOT is under /ephemeral, which cloud providers usually wipe when the instance stops: never stop this instance, or set DATA_ROOT to a persistent disk." ;;
+  esac
   if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
-    log_warn "Free disk space at $DATA_ROOT is ${free_gb} GiB (< ${MIN_FREE_GB} GiB). Attach or point DATA_ROOT to a larger volume before downloading Flora weights (~130 GB) and training checkpoints."
+    log_warn "Free disk space at $DATA_ROOT is ${free_gb} GiB (< ${MIN_FREE_GB} GiB). Flora weights alone are ~186 GB (--only flora-weights checks before downloading); keep room for episodes and checkpoints."
     return 1
   fi
   log_ok "Disk space OK (${free_gb} GiB free >= ${MIN_FREE_GB} GiB)"
@@ -497,13 +547,17 @@ sync_git_repo() {
   fi
 
   if [ -e "$dest/.git" ]; then
-    local dirty
+    local dirty head
     dirty="$(git -C "$dest" status --porcelain 2>/dev/null || true)"
+    head="$(git -C "$dest" rev-parse --short HEAD 2>/dev/null || printf 'no commit')"
     if [ -n "$dirty" ]; then
       log_warn "$label ($dest) has uncommitted local edits; leaving working tree untouched (never clobbering)."
       return 0
+    elif [ "$UPDATE_REPOS" != "1" ]; then
+      # A re-run must not move GR00T's code or Flora's pinned model revisions under a running pipeline.
+      log_info "$label ($dest) already cloned at $head; left as is (pass --update to fast-forward it)."
     elif ! git -C "$dest" symbolic-ref -q HEAD >/dev/null 2>&1; then
-      log_warn "$label ($dest) is on a detached HEAD; leaving checkout untouched."
+      log_warn "$label ($dest) is on a detached HEAD ($head); --update leaves it untouched."
       return 0
     else
       if [ "$DRY_RUN" = "1" ]; then
@@ -605,9 +659,9 @@ setup_base() {
   run_cmd mkdir -p "$DATA_ROOT" "$HF_HOME" "$UV_CACHE_DIR" "$PIP_CACHE_DIR"
 
   if command -v apt-get >/dev/null 2>&1; then
-    run_sudo apt-get update
-    run_sudo apt-get install -y \
-      git git-lfs curl ca-certificates gnupg apt-transport-https \
+    apt_get update
+    apt_get install -y \
+      git git-lfs curl ca-certificates gnupg apt-transport-https tmux \
       ffmpeg libgl1 libglib2.0-0 build-essential python3 python3-venv
     run_cmd git lfs install
   else
@@ -653,8 +707,8 @@ setup_base() {
     fi
     run_shell "curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | ${sudo_prefix}gpg --yes --dearmor -o /usr/share/keyrings/cloud.google.gpg"
     run_shell "echo \"deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main\" | ${sudo_prefix}tee /etc/apt/sources.list.d/google-cloud-sdk.list >/dev/null"
-    run_sudo apt-get update
-    run_sudo apt-get install -y google-cloud-cli
+    apt_get update
+    apt_get install -y google-cloud-cli
   else
     log_warn "gcloud not found and apt-get unavailable; install Google Cloud CLI manually for pipeline.sh step 1 (gcloud storage rsync)."
   fi
@@ -708,25 +762,29 @@ setup_groot() {
   # Official verification command from NVIDIA/Isaac-GR00T README.
   run_in_dir "$GR00T_DIR" uv run python -c "import gr00t; print('GR00T installed successfully')"
 
-  # Verify PR #3 scripts/groot_server.py runtime imports including JPEG decoder (cv2 or PIL),
-  # without mutating Isaac-GR00T pyproject.toml.
+  # Our smoke check: GPU visible, config/groot/ur12e_config.py and scripts/groot_server.py import under
+  # this GR00T version (Isaac-GR00T's own deps include msgpack-numpy, pyzmq, tyro and OpenCV).
   if [ "$DRY_RUN" = "1" ]; then
-    run_in_dir "$GR00T_DIR" uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy; print('groot_server deps OK')"
-    run_shell "(cd $(printf '%q' "$GR00T_DIR") && (uv run --no-sync python -c \"import cv2\" || uv run --no-sync python -c \"from PIL import Image\"))"
-  else
-    if ! (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1); then
-      log_warn "One or more PR #3 scripts/groot_server.py deps (e.g. msgpack_numpy) are not bundled in Isaac-GR00T's uv.lock."
-      log_info "Launch scripts/groot_server.py with: uv run --with msgpack-numpy python \"$REPO/scripts/groot_server.py\" ..."
-    elif ! (cd "$GR00T_DIR" && (uv run --no-sync python -c "import cv2" >/dev/null 2>&1 || uv run --no-sync python -c "from PIL import Image" >/dev/null 2>&1)); then
-      log_warn "Neither cv2 nor PIL (Pillow) is importable in GR00T_DIR (required by forgis/groot_client.py JPEG decoding in scripts/groot_server.py)."
-    else
-      log_ok "Isaac-GR00T env has all scripts/groot_server.py runtime + JPEG decoder deps"
-    fi
+    run_in_dir "$GR00T_DIR" uv run --no-sync python "$REPO/scripts/groot_smoke.py"
+  elif ! (cd "$GR00T_DIR" && uv run --no-sync python "$REPO/scripts/groot_smoke.py"); then
+    report_problem "GR00T smoke check failed (output above): pipeline.sh training or groot_server.py would fail the same way."
   fi
 
-  if [ -z "${HF_TOKEN:-}" ] && [ ! -f "$HF_HOME/token" ] && [ ! -f "$HOME/.cache/huggingface/token" ]; then
-    log_warn "HF_TOKEN is not set and no cached Hugging Face token was found. $BASE_MODEL and nvidia/Cosmos-Reason2-2B are gated models: accept their licenses on Hugging Face and run 'export HF_TOKEN=...' or 'uv run huggingface-cli login'."
+  if ! hf_auth_present; then
+    log_warn "No Hugging Face token (HF_TOKEN or \$HF_HOME/token). GR00T's backbone nvidia/Cosmos-Reason2-2B is gated: accept its license on huggingface.co with your account, then export HF_TOKEN (see the summary) before training or serving."
   fi
+}
+
+# HF auth that huggingface_hub will actually use: $HF_TOKEN, or the token file under the (moved) HF_HOME.
+hf_auth_present() {
+  [ -n "${HF_TOKEN:-}" ] || [ -f "$HF_HOME/token" ]
+}
+
+# Problems that should not stop the other components but must make the run end non-zero.
+SETUP_PROBLEMS=0
+report_problem() {
+  log_error "$*"
+  SETUP_PROBLEMS=$((SETUP_PROBLEMS + 1))
 }
 
 setup_flora() {
@@ -759,7 +817,57 @@ setup_flora() {
   run_in_dir "$FLORA_DIR" "$FLORA_REWARDER_VENV/bin/python" -m pip install \
     -r "$FLORA_DIR/rewarder/batch_utils/requirements.txt"
 
-  log_info "Flora weights (~130 GB) download automatically to HF_HOME=$HF_HOME on first inference."
+  log_info "Flora weights (~186 GB: Rewarder ~56 GB to HF_HOME=$HF_HOME; TempSeg + Captioner ~130 GB to FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE and HF_HOME) are not downloaded yet: run 'bash scripts/setup_brev.sh --only flora-weights' (hours), or Flora fetches them on first use."
+}
+
+# Size in KiB of the given paths that exist (0 if none).
+du_kb() {
+  local total=0 p kb
+  for p in "$@"; do
+    [ -e "$p" ] || continue
+    kb="$(du -sk "$p" 2>/dev/null | awk 'NR==1 {print $1}')"
+    total=$((total + ${kb:-0}))
+  done
+  printf '%s' "$total"
+}
+
+flora_weights_kb() {
+  du_kb "$FLORA_MODEL_CACHE" "$HF_HOME/hub/models--nvidia--Flora-Rewarder" "$HF_HOME"/hub/models--Qwen--*
+}
+
+setup_flora_weights() {
+  log_step "Component: flora-weights (~${FLORA_WEIGHTS_GB} GB: Rewarder -> HF_HOME, TempSeg + Captioner -> FLORA_MODEL_CACHE + HF_HOME)"
+  local helper="$REPO/scripts/flora_prefetch.py"
+  if [ "$DRY_RUN" != "1" ]; then
+    local venv
+    for venv in "$FLORA_REWARDER_VENV" "$FLORA_ANNOTATION_VENV"; do
+      if [ ! -x "$venv/bin/python" ]; then
+        log_error "Flora venv $venv is missing: run 'bash scripts/setup_brev.sh --only flora' first. Nothing downloaded."
+        return 1
+      fi
+    done
+    if [ "$FLORA_WEIGHTS_GB" -gt 0 ]; then
+      local have_gb need_gb free_gb free_cache_gb
+      have_gb=$(( $(flora_weights_kb) / 1048576 ))
+      need_gb=$(( FLORA_WEIGHTS_GB - have_gb + 10 ))
+      [ "$need_gb" -ge 10 ] || need_gb=10
+      free_gb="$(free_gb_for_path "$HF_HOME")"
+      free_cache_gb="$(free_gb_for_path "$FLORA_MODEL_CACHE")"
+      [ "$free_cache_gb" -ge "$free_gb" ] || free_gb="$free_cache_gb"
+      if [ "$free_gb" -lt "$need_gb" ]; then
+        log_error "Flora weights need ~${need_gb} GiB more (${have_gb} GiB already there) but only ${free_gb} GiB is free at HF_HOME=$HF_HOME / FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE. Free space or point DATA_ROOT (or HF_HOME and FLORA_MODEL_CACHE) at a bigger disk; FLORA_WEIGHTS_GB=0 skips this check. Nothing downloaded."
+        return 1
+      fi
+      log_ok "Disk for Flora weights OK (${free_gb} GiB free, ~${need_gb} GiB needed)"
+    fi
+  fi
+  if ! hf_auth_present; then
+    log_info "No HF token set: Flora's model repos are public, so this should still work (export HF_TOKEN if a download is refused)."
+  fi
+  run_cmd mkdir -p "$HF_HOME" "$FLORA_MODEL_CACHE"
+  run_in_dir "$FLORA_DIR" "$FLORA_REWARDER_VENV/bin/python" "$helper" rewarder "$FLORA_DIR"
+  run_in_dir "$FLORA_DIR" "$FLORA_ANNOTATION_VENV/bin/python" "$helper" annotation "$FLORA_DIR"
+  [ "$DRY_RUN" = "1" ] || log_ok "Flora weights downloaded ($(( $(flora_weights_kb) / 1048576 )) GiB in FLORA_MODEL_CACHE + HF_HOME)"
 }
 
 setup_reason2() {
@@ -794,6 +902,7 @@ run_checks() {
   log_info "GR00T_DIR=$GR00T_DIR"
   log_info "FLORA_DIR=$FLORA_DIR"
   log_info "HF_HOME=$HF_HOME"
+  log_info "FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE"
   log_info "UV_CACHE_DIR=$UV_CACHE_DIR"
   log_info "REPO_VENV=$REPO_VENV"
   log_info "REASON2_VENV=$REASON2_VENV"
@@ -821,13 +930,13 @@ run_checks() {
     _warn "nvcc not on PATH (CUDA_HOME=${CUDA_HOME:-unset}); needed if flash-attn compiles from source"
   fi
 
-  # 2. Disk space
+  # 2. Disk space: what is left after the installs and downloads (episodes, Flora/Transfer outputs, checkpoints)
   local free_gb
   free_gb="$(free_gb_for_path "$DATA_ROOT")"
-  if [ "$free_gb" -ge "$MIN_FREE_GB" ]; then
-    _ok "Disk space on DATA_ROOT ($DATA_ROOT): ${free_gb} GiB free (>= ${MIN_FREE_GB} GiB)"
+  if [ "$free_gb" -ge "$CHECK_FREE_GB" ]; then
+    _ok "Disk space on DATA_ROOT ($DATA_ROOT): ${free_gb} GiB free (>= ${CHECK_FREE_GB} GiB)"
   else
-    _warn "Disk space on DATA_ROOT ($DATA_ROOT): ${free_gb} GiB free (< ${MIN_FREE_GB} GiB recommended for ~130 GB Flora weights + Transfer + GR00T)"
+    _warn "Disk space on DATA_ROOT ($DATA_ROOT): ${free_gb} GiB free (< ${CHECK_FREE_GB} GiB headroom for episodes, Flora/Transfer outputs and GR00T checkpoints)"
   fi
 
   # 3. Core CLI tools
@@ -882,12 +991,12 @@ run_checks() {
   if [ -d "$GR00T_DIR" ] && [ -f "$GR00T_DIR/gr00t/experiment/launch_finetune.py" ]; then
     _ok "GR00T_DIR checkout present: $GR00T_DIR"
     if command -v uv >/dev/null 2>&1 && (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t" >/dev/null 2>&1); then
-      _ok "GR00T_DIR uv environment imports gr00t"
-      if (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1) \
-         && (cd "$GR00T_DIR" && (uv run --no-sync python -c "import cv2" >/dev/null 2>&1 || uv run --no-sync python -c "from PIL import Image" >/dev/null 2>&1)); then
-        _ok "GR00T_DIR uv environment imports groot_server.py deps (tyro, zmq, msgpack, msgpack_numpy, cv2/PIL)"
+      _ok "GR00T_DIR uv environment imports gr00t ($(git -C "$GR00T_DIR" rev-parse --short HEAD 2>/dev/null || printf 'commit unknown'))"
+      local smoke_out
+      if smoke_out="$(cd "$GR00T_DIR" && uv run --no-sync python "$REPO/scripts/groot_smoke.py" 2>&1)"; then
+        _ok "GR00T smoke (scripts/groot_smoke.py): GPU visible, ur12e_config.py + groot_server.py import${smoke_out:+: $(printf '%s' "$smoke_out" | head -n 1)}"
       else
-        _warn "GR00T_DIR uv environment missing one of scripts/groot_server.py deps (check msgpack_numpy and cv2/PIL; use 'uv run --with msgpack-numpy python ...')"
+        _fail "GR00T smoke (scripts/groot_smoke.py) failed: $(printf '%s' "$smoke_out" | tail -n 3 | tr '\n' ' ')"
       fi
     else
       _fail "GR00T_DIR uv environment cannot import gr00t (run setup_brev.sh --only groot)"
@@ -925,31 +1034,47 @@ run_checks() {
     _fail "Flora annotation venv missing: $FLORA_ANNOTATION_VENV (expected by pipeline.sh step 3)"
   fi
 
-  # 6. Repo venv & Python deps (matches pipeline.sh PY discovery)
-  local repo_py="" cfg
-  if [ -n "${PY:-}" ] && [ -x "$PY" ]; then
-    repo_py="$PY"
-  elif [ -x "$REPO_VENV/bin/python" ]; then
-    repo_py="$REPO_VENV/bin/python"
-  elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
-    repo_py="$VIRTUAL_ENV/bin/python"
+  # Flora weights (--only flora-weights, or pipeline.sh step 3 on first use)
+  local rew_gb ann_gb
+  rew_gb=$(( $(du_kb "$HF_HOME/hub/models--nvidia--Flora-Rewarder") / 1048576 ))
+  ann_gb=$(( $(du_kb "$FLORA_MODEL_CACHE" "$HF_HOME"/hub/models--Qwen--*) / 1048576 ))
+  if [ -n "$(find "$HF_HOME/hub" "$FLORA_MODEL_CACHE" -name '*.incomplete' -print -quit 2>/dev/null || true)" ]; then
+    _warn "Flora weights still downloading or interrupted (Rewarder ${rew_gb} GiB, TempSeg+Captioner ${ann_gb} GiB so far; re-run --only flora-weights to resume)"
+  elif [ "$rew_gb" -ge 45 ] && [ "$ann_gb" -ge 100 ]; then
+    _ok "Flora weights on disk: Rewarder ${rew_gb} GiB (HF_HOME), TempSeg+Captioner ${ann_gb} GiB (FLORA_MODEL_CACHE + HF_HOME)"
+  else
+    _warn "Flora weights not (fully) downloaded: Rewarder ${rew_gb}/~52 GiB, TempSeg+Captioner ${ann_gb}/~121 GiB (bash scripts/setup_brev.sh --only flora-weights; else pipeline.sh step 3 downloads them itself)"
+  fi
+
+  # 6. Repo venv & Python deps: the python scripts/pipeline.sh will pick (PY, else $VIRTUAL_ENV, else the first
+  #    venv inside the repo), else REPO_VENV.
+  local repo_py="" pipeline_py="" cfg
+  if [ -n "${PY:-}" ]; then
+    pipeline_py="$PY"
+  elif [ -n "${VIRTUAL_ENV:-}" ]; then
+    pipeline_py="$VIRTUAL_ENV/bin/python"
+    _warn "VIRTUAL_ENV is set ($VIRTUAL_ENV): pipeline.sh will use its python, not the repo venv; run 'deactivate' first unless that is intended"
   else
     for cfg in "$REPO"/.venv/pyvenv.cfg "$REPO"/*/pyvenv.cfg "$REPO"/.*/pyvenv.cfg; do
       if [ -f "$cfg" ] && [ -x "$(dirname "$cfg")/bin/python" ]; then
-        repo_py="$(dirname "$cfg")/bin/python"
+        pipeline_py="$(dirname "$cfg")/bin/python"
         break
       fi
     done
   fi
+  repo_py="${pipeline_py:-$REPO_VENV/bin/python}"
+  if [ -z "$pipeline_py" ]; then
+    _warn "pipeline.sh finds no venv inside $REPO and would fall back to python3: keep REPO_VENV inside the repo, or export PY=$REPO_VENV/bin/python"
+  fi
 
-  if [ -n "$repo_py" ]; then
+  if [ -x "$repo_py" ]; then
     if "$repo_py" -c "import mcap, mcap_ros2, numpy, pandas, pyarrow, PIL, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1; then
       _ok "Repo Python deps OK ($repo_py)"
     else
       _fail "Repo Python ($repo_py) is missing one or more required packages (mcap, mcap-ros2-support, numpy, pandas, pyarrow, pillow, pyzmq, msgpack, msgpack-numpy)"
     fi
   else
-    _fail "Repo virtualenv missing at $REPO_VENV (run setup_brev.sh --only repo)"
+    _fail "Repo virtualenv missing at $repo_py (run setup_brev.sh --only repo)"
   fi
 
   # 7. PR #1 & PR #3 scripts in repo
@@ -975,16 +1100,22 @@ run_checks() {
   fi
 
   # 9. Credentials presence check (NEVER prints secret values!)
-  if [ -n "${HF_TOKEN:-}" ] || [ -f "$HF_HOME/token" ] || [ -f "$HOME/.cache/huggingface/token" ]; then
-    _ok "Hugging Face auth detected (env or cached token)"
+  if [ -n "${HF_TOKEN:-}" ]; then
+    _ok "Hugging Face auth detected (HF_TOKEN set)"
+  elif [ -f "$HF_HOME/token" ]; then
+    _ok "Hugging Face auth detected (token file in HF_HOME)"
   else
-    _warn "No Hugging Face token detected (export HF_TOKEN or run huggingface-cli login for gated GR00T-N1.7 / Cosmos-Reason2 / Flora downloads)"
+    local hf_msg="No Hugging Face token: export HF_TOKEN (GR00T's backbone nvidia/Cosmos-Reason2-2B and nvidia/Cosmos-Reason2-8B are gated; accept their licenses on huggingface.co first)"
+    if [ -f "$HOME/.cache/huggingface/token" ] && [ "$HF_HOME" != "$HOME/.cache/huggingface" ]; then
+      hf_msg="$hf_msg; ~/.cache/huggingface/token exists but is ignored because HF_HOME=$HF_HOME"
+    fi
+    _fail "$hf_msg"
   fi
 
   if [ -n "${GROOT_API_TOKEN:-}" ]; then
     _ok "GROOT_API_TOKEN is set"
   else
-    _warn "GROOT_API_TOKEN is unset (recommended before starting scripts/groot_server.py on a WAN-reachable port)"
+    _warn "GROOT_API_TOKEN is unset (set it before starting scripts/groot_server.py on a WAN-reachable port)"
   fi
 
   if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
@@ -992,7 +1123,14 @@ run_checks() {
   elif command -v gcloud >/dev/null 2>&1 && [ -n "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)" ]; then
     _ok "Active gcloud account configured"
   else
-    _warn "No active gcloud auth detected (activate service account with: gcloud auth activate-service-account --key-file ~/.config/forgis/team_key.json)"
+    _fail "No active gcloud auth, so pipeline.sh step 1 cannot read the episodes (gcloud auth activate-service-account --key-file ~/.config/forgis/team_key.json)"
+  fi
+
+  if [ -n "$(find "$REPO" -maxdepth 3 -name '*team_key*.json' -print -quit 2>/dev/null || true)" ]; then
+    _warn "A team_key.json is inside the repo ($REPO): move it to ~/.config/forgis/ (chmod 600)"
+  fi
+  if [ -e "$REPO/.env" ]; then
+    _warn "$REPO/.env exists on this box: it holds team tokens (cell, Discord); delete it unless you need it here"
   fi
 
   printf '\nSummary: %d failure(s), %d warning(s).\n' "$fails" "$warns"
@@ -1016,6 +1154,7 @@ write_env_helper() {
 export DATA_ROOT=$(printf '%q' "$DATA_ROOT")
 export GR00T_DIR=$(printf '%q' "$GR00T_DIR")
 export FLORA_DIR=$(printf '%q' "$FLORA_DIR")
+export FLORA_MODEL_CACHE=$(printf '%q' "$FLORA_MODEL_CACHE")
 export HF_HOME=$(printf '%q' "$HF_HOME")
 export UV_CACHE_DIR=$(printf '%q' "$UV_CACHE_DIR")
 export PIP_CACHE_DIR=$(printf '%q' "$PIP_CACHE_DIR")
@@ -1024,11 +1163,29 @@ export REASON2_VENV=$(printf '%q' "$REASON2_VENV")
 export REASON2_GPU_MEM_UTIL=$(printf '%q' "$REASON2_GPU_MEM_UTIL")
 export BASE_MODEL=$(printf '%q' "$BASE_MODEL")
 export SERVER_PORT=$(printf '%q' "$SERVER_PORT")
+export GCS_SRC="\${GCS_SRC:-$(printf '%s' "${GCS_SRC:-$GCS_SRC_DEFAULT}")}"
+case ":\$PATH:" in *":\$HOME/.local/bin:"*) ;; *) export PATH="\$HOME/.local/bin:\$PATH" ;; esac
 EOF
   if [ -n "${CUDA_HOME:-}" ]; then
     printf 'export CUDA_HOME=%q\n' "$CUDA_HOME" >> "$BREV_ENV_FILE"
   fi
   log_ok "Wrote non-secret env helper: $BREV_ENV_FILE"
+}
+
+# --persist-env: source the env helper from ~/.bashrc (once), so new shells and tmux windows get it.
+persist_env() {
+  local rc="$HOME/.bashrc"
+  if grep -qF "$BREV_ENV_FILE" "$rc" 2>/dev/null; then
+    log_ok "~/.bashrc already sources $BREV_ENV_FILE"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] append to %s: [ -f %q ] && . %q\n' "$rc" "$BREV_ENV_FILE" "$BREV_ENV_FILE"
+    return 0
+  fi
+  printf '\n# forgis: non-secret Brev env from scripts/setup_brev.sh\n[ -f %q ] && . %q\n' \
+    "$BREV_ENV_FILE" "$BREV_ENV_FILE" >> "$rc"
+  log_ok "~/.bashrc now sources $BREV_ENV_FILE (new shells; this one: source \"$BREV_ENV_FILE\")"
 }
 
 print_summary() {
@@ -1038,51 +1195,61 @@ print_summary() {
 Brev Setup Summary (Forgis x NVIDIA Physical AI Hackathon)
 ========================================================================
 
-1. Export these environment variables before running scripts/pipeline.sh
-   (note: pipeline.sh reads GR00T_DIR with ZEROS '00', while groot_server.py
-    reads GROOT_API_TOKEN with letter 'OO'):
+1. Load the non-secret environment in every shell that runs pipeline.sh or the server
+   (without it pipeline.sh silently skips Flora and Hugging Face downloads land in ~/.cache).
+   pipeline.sh reads GR00T_DIR with ZEROS '00'; groot_server.py reads GROOT_API_TOKEN with 'OO'.
 
-   # Or simply: source "$BREV_ENV_FILE"
+   source "$BREV_ENV_FILE"      # or re-run once with --persist-env
+   # which sets:
    export DATA_ROOT="$DATA_ROOT"
    export GR00T_DIR="$GR00T_DIR"
    export FLORA_DIR="$FLORA_DIR"
+   export FLORA_MODEL_CACHE="$FLORA_MODEL_CACHE"
    export HF_HOME="$HF_HOME"
    export UV_CACHE_DIR="$UV_CACHE_DIR"
    export PIP_CACHE_DIR="$PIP_CACHE_DIR"
-   export GCS_SRC="gs://hackathon-nvidia/<episodes-prefix>"
-   # Optional: export SKILLS_SRC="gs://hackathon-nvidia/<skills-prefix>"
-   # Export secrets interactively (never commit them):
-   # export HF_TOKEN="<your-huggingface-token>"
-   # export GROOT_API_TOKEN="<your-groot-api-token>"
+   export GCS_SRC="${GCS_SRC:-$GCS_SRC_DEFAULT}"
+   # Optional: export SKILLS_SRC="gs://<bucket>/<skill logs>"   (the team key reads only gs://hackathon-nvidia/UR12e_2/)
 
-   # Authenticate GCS for pipeline.sh step 1 (keep team_key.json outside the repo):
+2. Secrets: never on a command line, in the repo or in the env helper. HF_TOKEN and
+   GROOT_API_TOKEN (the same value as the laptop's .env) go in a chmod-600 file:
+EOF
+  cat <<'EOF'
+
+   mkdir -p ~/.config/forgis && chmod 700 ~/.config/forgis
+   read -rsp 'HF_TOKEN: ' T; echo; printf 'export HF_TOKEN=%q\n' "$T" > ~/.config/forgis/secrets.env
+   read -rsp 'GROOT_API_TOKEN: ' T; echo; printf 'export GROOT_API_TOKEN=%q\n' "$T" >> ~/.config/forgis/secrets.env; unset T
+   chmod 600 ~/.config/forgis/secrets.env && . ~/.config/forgis/secrets.env
+
+   team_key.json: scp it from the laptop to ~/.config/forgis/team_key.json (outside the repo), then:
    gcloud auth activate-service-account --key-file ~/.config/forgis/team_key.json
 
-2. Smoke-test pipeline.sh (GCS rsync + MCAP convert + Flora Rewarder/Captioner +
-   GR00T stats, skipping GPU fine-tuning):
+3. Flora weights (~186 GB, takes hours, resumable; Flora would otherwise fetch them on first use):
 
-   SKIP=6 bash scripts/pipeline.sh "\$DATA_ROOT/work"
+   nohup bash scripts/setup_brev.sh --only flora-weights > "$DATA_ROOT/flora_weights.log" 2>&1 &
 
-   Full training run (with optional server restart on GPU A via RESTART_SERVER=1):
+4. Pipeline (from this repo):
 
-   bash scripts/pipeline.sh "\$DATA_ROOT/work"
+   SKIP="3 6" bash scripts/pipeline.sh "$DATA_ROOT/work"   # plumbing only: rsync, convert, GR00T stats
+   SKIP=6 NO_CAPTIONS=1 bash scripts/pipeline.sh "$DATA_ROOT/work"   # + Flora Rewarder, no training
+   bash scripts/pipeline.sh "$DATA_ROOT/work"   # full run; NO_CAPTIONS=1 skips the Captioner (minutes per
+                                                # episode), RESTART_SERVER=1 serves the new checkpoint (GPU A)
+EOF
+  cat <<EOF
 
-3. Launch PR #3 GR00T JPEG-capable inference server (scripts/groot_server.py):
+5. GR00T inference server (scripts/groot_server.py; reads GROOT_API_TOKEN from the environment):
 
-   cd "\$GR00T_DIR"
-   GROOT_API_TOKEN="<your-groot-api-token>" uv run python "$REPO/scripts/groot_server.py" \\
+   cd "\$GR00T_DIR" && uv run python "$REPO/scripts/groot_server.py" \\
      --model-path "<checkpoint-dir>" \\
      --embodiment-tag NEW_EMBODIMENT \\
      --modality-config-path "$REPO/config/groot/ur12e_config.py" \\
      --port "$SERVER_PORT"
 
-4. Optional: launch self-hosted $REASON2_MODEL vLLM server (isolated venv;
-   ~18-24 GB VRAM BF16, can co-exist with GR00T N1.7 on the 96 GB serving GPU,
-   never co-run with Flora or Cosmos Transfer):
+6. Optional: self-hosted $REASON2_MODEL (isolated venv: --with-reason2). Needs >= 32 GB of
+   GPU memory (cosmos-reason2 README), so it fits beside GR00T N1.7 on the 96 GB serving GPU
+   at the fraction below; never beside Flora or Cosmos Transfer:
 
-   # Install isolated venv first if skipped:
-   # bash scripts/setup_brev.sh --only reason2
-   HF_HOME="\$HF_HOME" "$REASON2_VENV/bin/vllm" serve "$REASON2_MODEL" \\
+   "$REASON2_VENV/bin/vllm" serve "$REASON2_MODEL" \\
      --allowed-local-media-path "\$DATA_ROOT" \\
      --max-model-len "$REASON2_MAX_MODEL_LEN" \\
      --gpu-memory-utilization "$REASON2_GPU_MEM_UTIL" \\
@@ -1090,7 +1257,7 @@ Brev Setup Summary (Forgis x NVIDIA Physical AI Hackathon)
      --reasoning-parser qwen3 \\
      --port "$REASON2_PORT"
 
-5. Re-verify the environment anytime:
+7. Verify (exit 0 and "Summary: 0 failure(s)" = ready):
 
    bash scripts/setup_brev.sh --check
 ========================================================================
@@ -1101,9 +1268,22 @@ EOF
 # Main
 # ---------------------------------------------------------------------------
 if [ "$CHECK_ONLY" = "1" ]; then
-  run_checks
-  exit $?
+  if run_checks; then
+    exit 0
+  fi
+  exit 1
 fi
+
+# On any failure: say where it stopped and that re-running is safe (set -e has already stopped the run).
+CURRENT_COMPONENT="startup"
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log_error "setup_brev.sh stopped (exit $rc) in component '$CURRENT_COMPONENT'; later components did not run."
+    log_error "Fix the cause shown above, then re-run the same command: finished steps are skipped or safely redone."
+  fi
+}
+trap on_exit EXIT
 
 log_info "Starting Brev setup (dry_run=$DRY_RUN)"
 log_info "Resolved paths:"
@@ -1113,6 +1293,7 @@ log_info "  GR00T_DIR             = $GR00T_DIR"
 log_info "  FLORA_DIR             = $FLORA_DIR"
 log_info "  FLORA_REWARDER_VENV   = $FLORA_REWARDER_VENV"
 log_info "  FLORA_ANNOTATION_VENV = $FLORA_ANNOTATION_VENV"
+log_info "  FLORA_MODEL_CACHE     = $FLORA_MODEL_CACHE"
 log_info "  REPO_VENV             = $REPO_VENV"
 log_info "  REASON2_VENV          = $REASON2_VENV"
 log_info "  HF_HOME               = $HF_HOME"
@@ -1120,23 +1301,42 @@ log_info "  UV_CACHE_DIR          = $UV_CACHE_DIR"
 log_info "  PIP_CACHE_DIR         = $PIP_CACHE_DIR"
 
 if [ "$RUN_BASE" = "1" ]; then
+  CURRENT_COMPONENT="base"
   setup_base
 fi
 if [ "$RUN_REPO" = "1" ]; then
+  CURRENT_COMPONENT="repo"
   setup_repo
 fi
 if [ "$RUN_GROOT" = "1" ]; then
+  CURRENT_COMPONENT="groot"
   setup_groot
 fi
 if [ "$RUN_FLORA" = "1" ]; then
+  CURRENT_COMPONENT="flora"
   setup_flora
+fi
+if [ "$RUN_FLORA_WEIGHTS" = "1" ]; then
+  CURRENT_COMPONENT="flora-weights"
+  setup_flora_weights
 fi
 
 if [ "$RUN_REASON2" = "1" ]; then
+  CURRENT_COMPONENT="reason2"
   setup_reason2
 else
   log_info "[skip] reason2 (optional; pass --with-reason2 or --only reason2 to install isolated vLLM venv at $REASON2_VENV)"
 fi
 
+CURRENT_COMPONENT="env helper"
 write_env_helper
+if [ "$PERSIST_ENV" = "1" ]; then
+  persist_env
+fi
 print_summary
+
+trap - EXIT
+if [ "$SETUP_PROBLEMS" -gt 0 ]; then
+  log_error "Setup finished with $SETUP_PROBLEMS problem(s) reported above; fix them, re-run, then: bash scripts/setup_brev.sh --check"
+  exit 1
+fi
