@@ -73,7 +73,7 @@ def observation(obs: dict, task: str, open_m: float | None = None, closed_m: flo
     if missing:
         raise ValueError(f"no image from {missing}")
     rgb = {key: np.ascontiguousarray(obs["images"][cam][..., ::-1], dtype=np.uint8) for cam, key in VIDEO.items()}
-    video = {key: jpeg(image, jpeg_quality) if jpeg_quality else image[None, None] for key, image in rgb.items()}
+    video = {key: jpeg(image, jpeg_quality) if jpeg_quality is not None else image[None, None] for key, image in rgb.items()}
     state = {
         "single_arm": np.asarray(obs["position"], dtype=np.float32).reshape(1, 1, 6),
         "gripper": np.asarray([gripper_state(obs, open_m, closed_m)], dtype=np.float32).reshape(1, 1, 1),
