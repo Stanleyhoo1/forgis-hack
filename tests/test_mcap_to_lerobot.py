@@ -231,3 +231,12 @@ def test_real_mcap_with_skill_log(tmp_path):
     assert abs(len(one) - 2 * FPS) <= 1  # 1 s skipped, cut at 3 s
     actions = np.stack(pd.read_parquet(out / "data/chunk-000/episode_000001.parquet")["action"].to_numpy())
     assert actions[-1, 6] == 1.0 and np.allclose(actions[-1, :6], 0.5)
+
+
+def test_subset_keeps_unselected_episodes(tmp_path):
+    for name in ("ep_a", "out/ep_b"):
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "episode.json").write_text("{}")
+    (tmp_path / "only.txt").write_text("ep_a\n")
+    code = m.main([str(tmp_path), str(tmp_path / "out"), "--out", str(tmp_path / "out"), "--only", str(tmp_path / "only.txt")])
+    assert code == 1 and (tmp_path / "out/ep_b/episode.json").exists()

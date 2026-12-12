@@ -403,11 +403,12 @@ class Writer:
 
 def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str = STAGE1_TASK,
             stage2_task: str | None = None, flip: set[str] = frozenset(), fps: float | None = None,
-            keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None) -> dict:
-    """Write the dataset; returns counts of what was written and skipped."""
+            keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None,
+            protect: list[Path] = ()) -> dict:
+    """Write the dataset; returns counts of what was written and skipped. `protect`: more folders --out mustn't hold."""
     if out.exists():
         out_abs = out.resolve()
-        inside = [f for f in [*folders, *([skill_logs] if skill_logs else [])]
+        inside = [f for f in [*folders, *protect, *([skill_logs] if skill_logs else [])]
                   if f.resolve() == out_abs or out_abs in f.resolve().parents]
         if inside:
             raise ValueError(f"--out {out} holds the episodes or skill logs being converted ({inside[0]}); pick another folder")
@@ -497,7 +498,7 @@ def main(argv=None) -> int:
     parser.add_argument("--only", help="file listing the episode folder names to convert (one per line)")
     parser.add_argument("--exclude", help="file listing episode folder names to leave out (one per line)")
     args = parser.parse_args(argv)
-    folders = episode_folders(args.episodes)
+    folders = found = episode_folders(args.episodes)
     names = lambda path: {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}  # noqa: E731
     if args.only:
         only = names(args.only)
@@ -511,7 +512,7 @@ def main(argv=None) -> int:
     try:
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
                          set(args.flip), args.fps, args.keep_failed, args.skip_s,
-                         Path(args.skill_logs) if args.skill_logs else None)
+                         Path(args.skill_logs) if args.skill_logs else None, found)
     except ValueError as e:
         print(e)
         return 1
