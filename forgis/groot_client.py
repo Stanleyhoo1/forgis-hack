@@ -44,21 +44,41 @@ def unpack(message: bytes) -> Any:
 
 
 def jpeg(rgb: np.ndarray, quality: int) -> bytes:
-    from PIL import Image
+    """RGB uint8 to JPEG bytes, with OpenCV if installed (the laptop's venv), else Pillow."""
+    try:
+        import cv2
+    except ImportError:
+        from PIL import Image
 
-    buf = io.BytesIO()
-    Image.fromarray(rgb).save(buf, "JPEG", quality=quality)
-    return buf.getvalue()
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, "JPEG", quality=quality)
+        return buf.getvalue()
+    ok, data = cv2.imencode(".jpg", np.ascontiguousarray(rgb[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        raise ValueError("JPEG encoding failed")
+    return data.tobytes()
+
+
+def unjpeg(data: bytes) -> np.ndarray:
+    """JPEG bytes to RGB uint8, with OpenCV if installed, else Pillow."""
+    try:
+        import cv2
+    except ImportError:
+        from PIL import Image
+
+        return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+    bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError("not a decodable image")
+    return np.ascontiguousarray(bgr[..., ::-1])
 
 
 def decode_video(observation: dict) -> dict:
     """Server side of jpeg_quality: turn JPEG-bytes video entries back into (1, 1, H, W, 3) uint8 RGB, in place."""
-    from PIL import Image
-
     video = observation.get("video", {})
     for key, value in video.items():
         if isinstance(value, (bytes, bytearray)):
-            video[key] = np.asarray(Image.open(io.BytesIO(value)).convert("RGB"))[None, None]
+            video[key] = unjpeg(bytes(value))[None, None]
     return observation
 
 

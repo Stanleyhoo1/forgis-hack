@@ -35,7 +35,8 @@ class JpegVideo:
 
 class JpegPolicyServer(run.PolicyServer):
     def __init__(self, policy, **kwargs):
-        kwargs.setdefault("api_token", os.environ.get("GROOT_API_TOKEN") or None)
+        if not kwargs.get("api_token"):  # some Isaac-GR00T versions pass api_token=None explicitly
+            kwargs["api_token"] = os.environ.get("GROOT_API_TOKEN") or None
         super().__init__(policy=JpegVideo(policy), **kwargs)
 
 
