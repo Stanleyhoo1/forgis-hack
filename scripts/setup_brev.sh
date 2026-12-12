@@ -204,8 +204,13 @@ Components:
 Configurable environment variables (all optional):
   DATA_ROOT                     Base dir on largest writable disk (default: auto-detected)
   MIN_FREE_GB                   Free-space warning threshold in GiB (default: 500)
-  FLORA_WEIGHTS_GB              Disk the Flora weights need, checked by flora-weights
-                                (default: 190; 0 skips the check)
+  FLORA_PARTS                   Which Flora weights flora-weights fetches (default: rewarder,annotation).
+                                rewarder alone (~52 GiB) is all pipeline.sh needs with NO_CAPTIONS=1;
+                                annotation (TempSeg + Captioner, ~121 GiB) only feeds the Captioner
+  FLORA_WEIGHTS_GB              GiB the selected Flora weights take (default: measured sizes,
+                                52 + 121); 0 skips the free-disk check
+  FLORA_RESERVE_GB              GiB flora-weights leaves free for GR00T, episodes and checkpoints
+                                (default: 40)
   GR00T_DIR                     Isaac-GR00T checkout path (canonical in pipeline.sh;
                                 default: $DATA_ROOT/Isaac-GR00T; GROOT_DIR also accepted
                                 as a fallback alias if GR00T_DIR is unset)
@@ -353,7 +358,13 @@ FLORA_ANNOTATION_VENV="$FLORA_DIR/.venv-annotation"
 # Flora's TempSeg/Captioner weights (~130 GB with the base model) go to $FLORA_MODEL_CACHE, default
 # ~/.cache/flora/models, i.e. usually the small root disk: keep them on DATA_ROOT.
 FLORA_MODEL_CACHE="${FLORA_MODEL_CACHE:-$_data_prefix/cache/flora}"
-FLORA_WEIGHTS_GB="${FLORA_WEIGHTS_GB:-190}"
+FLORA_PARTS="${FLORA_PARTS:-rewarder,annotation}"
+FLORA_WEIGHTS_GB="${FLORA_WEIGHTS_GB:-}"
+FLORA_RESERVE_GB="${FLORA_RESERVE_GB:-40}"
+# GiB at the revisions Flora pins (Hugging Face API, 12 Dec): nvidia/Flora-Rewarder 51.8; TempSeg 0.3 +
+# Captioner 101.9 (Flora's allow_patterns) + its base Qwen/Qwen3.5-9B 18.0.
+FLORA_REWARDER_GIB=52
+FLORA_ANNOTATION_GIB=121
 GCS_SRC_DEFAULT="gs://hackathon-nvidia/UR12e_2" # organisers' docs/recording.md: gs://hackathon-nvidia/<cell>/
 
 HF_HOME="${HF_HOME:-$_data_prefix/cache/huggingface}"
@@ -831,43 +842,75 @@ du_kb() {
   printf '%s' "$total"
 }
 
-flora_weights_kb() {
-  du_kb "$FLORA_MODEL_CACHE" "$HF_HOME/hub/models--nvidia--Flora-Rewarder" "$HF_HOME"/hub/models--Qwen--*
+flora_rewarder_kb() {
+  du_kb "$HF_HOME/hub/models--nvidia--Flora-Rewarder"
+}
+
+flora_annotation_kb() {
+  du_kb "$FLORA_MODEL_CACHE" "$HF_HOME"/hub/models--Qwen--*
 }
 
 setup_flora_weights() {
-  log_step "Component: flora-weights (~${FLORA_WEIGHTS_GB} GB: Rewarder -> HF_HOME, TempSeg + Captioner -> FLORA_MODEL_CACHE + HF_HOME)"
+  # FLORA_PARTS: rewarder (pipeline.sh step 3's filter; all NO_CAPTIONS=1 runs need) and/or annotation (Captioner).
+  local want_rewarder=0 want_annotation=0 part weights_gib=0 have_kb=0 old_ifs="$IFS"
+  IFS=','
+  for part in $FLORA_PARTS; do
+    case "$part" in
+      rewarder) want_rewarder=1 ;;
+      annotation) want_annotation=1 ;;
+      *) IFS="$old_ifs"; log_error "FLORA_PARTS='$FLORA_PARTS': unknown part '$part' (use rewarder, annotation or rewarder,annotation)"; return 1 ;;
+    esac
+  done
+  IFS="$old_ifs"
+  if [ "$want_rewarder$want_annotation" = "00" ]; then
+    log_error "FLORA_PARTS is empty (use rewarder, annotation or rewarder,annotation)"
+    return 1
+  fi
+  if [ "$want_rewarder" = "1" ]; then weights_gib=$((weights_gib + FLORA_REWARDER_GIB)); fi
+  if [ "$want_annotation" = "1" ]; then weights_gib=$((weights_gib + FLORA_ANNOTATION_GIB)); fi
+  weights_gib="${FLORA_WEIGHTS_GB:-$weights_gib}"
+  log_step "Component: flora-weights ($FLORA_PARTS, ~${weights_gib} GiB: Rewarder -> HF_HOME, TempSeg + Captioner -> FLORA_MODEL_CACHE + HF_HOME)"
   local helper="$REPO/scripts/flora_prefetch.py"
   if [ "$DRY_RUN" != "1" ]; then
-    local venv
-    for venv in "$FLORA_REWARDER_VENV" "$FLORA_ANNOTATION_VENV"; do
+    local venv venvs=()
+    if [ "$want_rewarder" = "1" ]; then venvs+=("$FLORA_REWARDER_VENV"); fi
+    if [ "$want_annotation" = "1" ]; then venvs+=("$FLORA_ANNOTATION_VENV"); fi
+    for venv in "${venvs[@]}"; do
       if [ ! -x "$venv/bin/python" ]; then
         log_error "Flora venv $venv is missing: run 'bash scripts/setup_brev.sh --only flora' first. Nothing downloaded."
         return 1
       fi
     done
-    if [ "$FLORA_WEIGHTS_GB" -gt 0 ]; then
+    if [ "$weights_gib" -gt 0 ]; then
       local have_gb need_gb free_gb free_cache_gb
-      have_gb=$(( $(flora_weights_kb) / 1048576 ))
-      need_gb=$(( FLORA_WEIGHTS_GB - have_gb + 10 ))
-      [ "$need_gb" -ge 10 ] || need_gb=10
+      if [ "$want_rewarder" = "1" ]; then have_kb=$((have_kb + $(flora_rewarder_kb))); fi
+      if [ "$want_annotation" = "1" ]; then have_kb=$((have_kb + $(flora_annotation_kb))); fi
+      have_gb=$((have_kb / 1048576))
+      need_gb=$((weights_gib - have_gb))
+      [ "$need_gb" -ge 0 ] || need_gb=0
+      need_gb=$((need_gb + FLORA_RESERVE_GB))
       free_gb="$(free_gb_for_path "$HF_HOME")"
       free_cache_gb="$(free_gb_for_path "$FLORA_MODEL_CACHE")"
       [ "$free_cache_gb" -ge "$free_gb" ] || free_gb="$free_cache_gb"
       if [ "$free_gb" -lt "$need_gb" ]; then
-        log_error "Flora weights need ~${need_gb} GiB more (${have_gb} GiB already there) but only ${free_gb} GiB is free at HF_HOME=$HF_HOME / FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE. Free space or point DATA_ROOT (or HF_HOME and FLORA_MODEL_CACHE) at a bigger disk; FLORA_WEIGHTS_GB=0 skips this check. Nothing downloaded."
+        log_error "Flora weights ($FLORA_PARTS) need ~$((need_gb - FLORA_RESERVE_GB)) GiB more (${have_gb} GiB already there), plus ${FLORA_RESERVE_GB} GiB kept free for GR00T, episodes and checkpoints, but only ${free_gb} GiB is free at HF_HOME=$HF_HOME / FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE."
+        log_error "Options: FLORA_PARTS=rewarder (~${FLORA_REWARDER_GIB} GiB; enough for pipeline.sh with NO_CAPTIONS=1), a bigger disk (DATA_ROOT, or HF_HOME and FLORA_MODEL_CACHE), FLORA_RESERVE_GB=<GiB> to keep less free, or FLORA_WEIGHTS_GB=0 to skip this check. Nothing downloaded."
         return 1
       fi
-      log_ok "Disk for Flora weights OK (${free_gb} GiB free, ~${need_gb} GiB needed)"
+      log_ok "Disk for Flora weights OK (${free_gb} GiB free; ~$((need_gb - FLORA_RESERVE_GB)) GiB to download + ${FLORA_RESERVE_GB} GiB kept free)"
     fi
   fi
   if ! hf_auth_present; then
     log_info "No HF token set: Flora's model repos are public, so this should still work (export HF_TOKEN if a download is refused)."
   fi
   run_cmd mkdir -p "$HF_HOME" "$FLORA_MODEL_CACHE"
-  run_in_dir "$FLORA_DIR" "$FLORA_REWARDER_VENV/bin/python" "$helper" rewarder "$FLORA_DIR"
-  run_in_dir "$FLORA_DIR" "$FLORA_ANNOTATION_VENV/bin/python" "$helper" annotation "$FLORA_DIR"
-  [ "$DRY_RUN" = "1" ] || log_ok "Flora weights downloaded ($(( $(flora_weights_kb) / 1048576 )) GiB in FLORA_MODEL_CACHE + HF_HOME)"
+  if [ "$want_rewarder" = "1" ]; then
+    run_in_dir "$FLORA_DIR" "$FLORA_REWARDER_VENV/bin/python" "$helper" rewarder "$FLORA_DIR"
+  fi
+  if [ "$want_annotation" = "1" ]; then
+    run_in_dir "$FLORA_DIR" "$FLORA_ANNOTATION_VENV/bin/python" "$helper" annotation "$FLORA_DIR"
+  fi
+  [ "$DRY_RUN" = "1" ] || log_ok "Flora weights downloaded: Rewarder $(( $(flora_rewarder_kb) / 1048576 )) GiB, TempSeg + Captioner $(( $(flora_annotation_kb) / 1048576 )) GiB"
 }
 
 setup_reason2() {
@@ -916,6 +959,13 @@ run_checks() {
       _ok "GPU detected: $gpu_info"
       if [ -n "$vram_mib" ] && [ "$vram_mib" -lt 80000 ] 2>/dev/null; then
         _warn "GPU VRAM is ${vram_mib} MiB (< 80 GB); Flora and Cosmos Transfer expect an 80-96 GB GPU."
+      fi
+      # GR00T (torch 2.9, CUDA 12.8) and Flora's annotation venv (torch 2.11 cu128) need driver >= 570; Flora's
+      # Rewarder (vllm 0.33.0 pins torch 2.14, CUDA 13) needs >= 580; Isaac Sim 6.2 (GPU F) needs >= 580.95.
+      local driver
+      driver="$(printf '%s' "$gpu_info" | awk -F', *' '{print $NF}')"
+      if [ "${driver%%.*}" -lt 580 ] 2>/dev/null; then
+        _warn "NVIDIA driver $driver < 580: Flora's Rewarder (CUDA 13 torch) and Isaac Sim 6.2 cannot use this GPU; pick a Brev image with driver >= 580.95"
       fi
     else
       _fail "nvidia-smi present but failed to query GPU"
@@ -1014,34 +1064,41 @@ run_checks() {
     _fail "FLORA_DIR missing at $FLORA_DIR"
   fi
 
-  if [ -x "$FLORA_REWARDER_VENV/bin/python" ]; then
-    if "$FLORA_REWARDER_VENV/bin/python" -c "import torch" >/dev/null 2>&1; then
-      _ok "Flora rewarder venv ready: $FLORA_REWARDER_VENV"
-    else
-      _fail "Flora rewarder venv exists ($FLORA_REWARDER_VENV) but cannot import torch"
+  # A Flora venv is ready when its torch imports AND can use this GPU: the Rewarder's CUDA 13 torch imports
+  # fine under an older driver and only fails at pipeline.sh step 3.
+  check_flora_venv() {
+    local label="$1" venv="$2" mods="$3" out rc
+    if [ ! -x "$venv/bin/python" ]; then
+      _fail "Flora $label venv missing: $venv (expected by pipeline.sh step 3)"
+      return 0
     fi
-  else
-    _fail "Flora rewarder venv missing: $FLORA_REWARDER_VENV (expected by pipeline.sh step 3)"
-  fi
-
-  if [ -x "$FLORA_ANNOTATION_VENV/bin/python" ]; then
-    if "$FLORA_ANNOTATION_VENV/bin/python" -c "import torch, torchvision" >/dev/null 2>&1; then
-      _ok "Flora annotation venv ready: $FLORA_ANNOTATION_VENV"
+    if out="$("$venv/bin/python" -c "import sys, $mods; print(f'torch {torch.__version__} (CUDA {torch.version.cuda})', flush=True); sys.exit(0 if torch.cuda.is_available() else 3)" 2>&1)"; then
+      rc=0
     else
-      _fail "Flora annotation venv exists ($FLORA_ANNOTATION_VENV) but cannot import torch/torchvision"
+      rc=$?
     fi
-  else
-    _fail "Flora annotation venv missing: $FLORA_ANNOTATION_VENV (expected by pipeline.sh step 3)"
-  fi
+    if [ "$rc" = "0" ]; then
+      _ok "Flora $label venv ready: $venv${out:+ ($(printf '%s\n' "$out" | grep -m 1 '^torch '), GPU visible)}"
+    elif [ "$rc" = "3" ]; then
+      _fail "Flora $label venv ($venv): $(printf '%s\n' "$out" | grep -m 1 '^torch ') cannot use the GPU$(printf '%s\n' "$out" | grep -i -m 1 'driver' | sed 's/^ */: /')"
+    else
+      _fail "Flora $label venv exists ($venv) but cannot import $mods: $(printf '%s' "$out" | tail -n 1)"
+    fi
+  }
+  check_flora_venv rewarder "$FLORA_REWARDER_VENV" "torch"
+  check_flora_venv annotation "$FLORA_ANNOTATION_VENV" "torch, torchvision"
 
-  # Flora weights (--only flora-weights, or pipeline.sh step 3 on first use)
+  # Flora weights (--only flora-weights, or pipeline.sh step 3 on first use). The Rewarder is all pipeline.sh
+  # needs with NO_CAPTIONS=1; TempSeg + Captioner only feed the Captioner.
   local rew_gb ann_gb
   rew_gb=$(( $(du_kb "$HF_HOME/hub/models--nvidia--Flora-Rewarder") / 1048576 ))
   ann_gb=$(( $(du_kb "$FLORA_MODEL_CACHE" "$HF_HOME"/hub/models--Qwen--*) / 1048576 ))
-  if [ -n "$(find "$HF_HOME/hub" "$FLORA_MODEL_CACHE" -name '*.incomplete' -print -quit 2>/dev/null || true)" ]; then
+  if [ -n "$(find "$HF_HOME/hub/models--nvidia--Flora-Rewarder" "$HF_HOME"/hub/models--Qwen--* "$FLORA_MODEL_CACHE" -name '*.incomplete' -print -quit 2>/dev/null || true)" ]; then
     _warn "Flora weights still downloading or interrupted (Rewarder ${rew_gb} GiB, TempSeg+Captioner ${ann_gb} GiB so far; re-run --only flora-weights to resume)"
   elif [ "$rew_gb" -ge 45 ] && [ "$ann_gb" -ge 100 ]; then
     _ok "Flora weights on disk: Rewarder ${rew_gb} GiB (HF_HOME), TempSeg+Captioner ${ann_gb} GiB (FLORA_MODEL_CACHE + HF_HOME)"
+  elif [ "$rew_gb" -ge 45 ]; then
+    _warn "Flora Rewarder weights on disk (${rew_gb} GiB: enough for pipeline.sh with NO_CAPTIONS=1); TempSeg+Captioner ${ann_gb}/~121 GiB (without NO_CAPTIONS=1, step 3 downloads them itself)"
   else
     _warn "Flora weights not (fully) downloaded: Rewarder ${rew_gb}/~52 GiB, TempSeg+Captioner ${ann_gb}/~121 GiB (bash scripts/setup_brev.sh --only flora-weights; else pipeline.sh step 3 downloads them itself)"
   fi
@@ -1232,7 +1289,8 @@ EOF
    team_key.json: scp it from the laptop to ~/.config/forgis/team_key.json (outside the repo), then:
    gcloud auth activate-service-account --key-file ~/.config/forgis/team_key.json
 
-3. Flora weights (~186 GB, takes hours, resumable; Flora would otherwise fetch them on first use):
+3. Flora weights (~186 GB, 30 min to a few hours, resumable; Flora would otherwise fetch them on first use).
+   With NO_CAPTIONS=1 pipeline.sh needs only the Rewarder's ~56 GB: prefix FLORA_PARTS=rewarder on a small disk.
 
    nohup bash scripts/setup_brev.sh --only flora-weights > "$DATA_ROOT/flora_weights.log" 2>&1 &
 

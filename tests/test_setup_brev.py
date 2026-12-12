@@ -40,6 +40,8 @@ def run_setup(args: list[str], env_overrides: dict[str, str | None] | None = Non
         "CHECK_FREE_GB",
         "FLORA_MODEL_CACHE",
         "FLORA_WEIGHTS_GB",
+        "FLORA_PARTS",
+        "FLORA_RESERVE_GB",
         "GCS_SRC",
         "VIRTUAL_ENV",
         "PY",
@@ -569,6 +571,37 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("[OK]   GR00T_DIR uv environment imports gr00t", res.stdout)
             self.assertIn("GR00T smoke (scripts/groot_smoke.py) failed: torch 2.9.0 (CUDA 12.8) cannot see a GPU", res.stderr)
 
+    def test_check_fails_when_a_flora_venv_cannot_use_the_gpu(self) -> None:
+        """A CUDA 13 torch imports under a 570 driver; --check must still fail it (pipeline.sh step 3 would)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            smi = fake_bin / "nvidia-smi"
+            smi.write_text('#!/usr/bin/env bash\nif [[ "$*" == *nounits* ]]; then echo 97887; '
+                           'else echo "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB, 570.172.08"; fi\n')
+            smi.chmod(0o755)
+            flora = root / "Flora"
+            venvs = {
+                ".venv-rewarder": 'echo "torch 2.14.0+cu130 (CUDA 13.0)"; '
+                                  'echo "UserWarning: CUDA initialization: The NVIDIA driver on your system is too old" >&2; exit 3',
+                ".venv-annotation": 'echo "torch 2.11.0+cu128 (CUDA 12.8)"; exit 0',
+            }
+            for venv, body in venvs.items():
+                py = flora / venv / "bin" / "python"
+                py.parent.mkdir(parents=True)
+                py.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                py.chmod(0o755)
+            res = run_setup(["--check"], env_overrides={"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                                                        "DATA_ROOT": str(root), "FLORA_DIR": str(flora)})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("NVIDIA driver 570.172.08 < 580", res.stderr)
+            self.assertIn("Flora rewarder venv (" + str(flora / ".venv-rewarder") + "): torch 2.14.0+cu130 (CUDA 13.0) "
+                          "cannot use the GPU: UserWarning: CUDA initialization: The NVIDIA driver on your system is too old",
+                          res.stderr)
+            self.assertIn("[OK]   Flora annotation venv ready: " + str(flora / ".venv-annotation")
+                          + " (torch 2.11.0+cu128 (CUDA 12.8), GPU visible)", res.stdout)
+
     def test_check_flags_hf_token_outside_hf_home_and_download_in_progress(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -622,7 +655,42 @@ class TestSetupBrev(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Nothing downloaded", res.stderr)
+            self.assertIn("FLORA_PARTS=rewarder", res.stderr)  # the way out on a small disk is named
             self.assertFalse(calls.exists(), "a download started despite the disk check")
+            # 3. A reserve bigger than the disk refuses too: the download must leave room for training.
+            res = run_setup(
+                ["--only", "flora-weights"],
+                env_overrides={"DATA_ROOT": str(root), "FLORA_DIR": str(flora), "FLORA_RESERVE_GB": "100000000"},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("kept free for GR00T, episodes and checkpoints", res.stderr)
+            self.assertFalse(calls.exists(), "a download started despite the reserve")
+            # 4. An unknown part is refused before anything else.
+            res = run_setup(["--only", "flora-weights"], env_overrides={"DATA_ROOT": str(root), "FLORA_DIR": str(flora),
+                                                                        "FLORA_PARTS": "rewarder,captions"})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unknown part 'captions'", res.stderr)
+            self.assertFalse(calls.exists())
+
+    def test_flora_weights_rewarder_only(self) -> None:
+        """FLORA_PARTS=rewarder fetches only what NO_CAPTIONS=1 runs need, without the annotation venv."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flora = root / "Flora"
+            calls = root / "calls.txt"
+            py = flora / ".venv-rewarder" / "bin" / "python"
+            py.parent.mkdir(parents=True)
+            py.write_text(f'#!/usr/bin/env bash\necho "rewarder-venv $*" >> {calls}\n', encoding="utf-8")
+            py.chmod(0o755)
+            env = {"DATA_ROOT": str(root / "data"), "FLORA_DIR": str(flora), "FLORA_PARTS": "rewarder",
+                   "FLORA_RESERVE_GB": "0"}
+            res = run_setup(["--only", "flora-weights"], env_overrides=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("flora-weights (rewarder, ~52 GiB", res.stdout)
+            self.assertEqual(calls.read_text().splitlines(),
+                             [f"rewarder-venv {REPO}/scripts/flora_prefetch.py rewarder {flora}"])
+            dry = run_setup(["--dry-run", "--only", "flora-weights"], env_overrides=env)
+            self.assertNotIn("flora_prefetch.py annotation", dry.stdout.split("Brev Setup Summary")[0])
 
     def test_flora_weights_runs_prefetch_and_persist_env_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
