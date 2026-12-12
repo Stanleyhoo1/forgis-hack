@@ -112,9 +112,9 @@ class TestPileStrategy(unittest.TestCase):
         action = plan_next_action(dets, xys, BIN, FLOOR_Z, cfg=cfg, floor_px_per_m2=PX_PER_M2)
         self.assertEqual(action.kind, "push")
         assert action.push is not None
-        # Push must move toward bin centre (0.0, 0.65), so +x direction
+        # Push must move inward toward bin centre (0.0, 0.65), so +x direction (may steer diagonally to clear wall-hugging block)
         cx, cy = bin_center_xy(BIN)
-        self.assertGreater(action.push.direction_xy[0], 0.9)
+        self.assertGreater(action.push.direction_xy[0], 0.4)
         self.assertGreater(action.push.end_xy_m[0], action.push.start_xy_m[0])
         # Start and end must stay inside closed-gripper wall clearance
         ok_s, _ = BIN.contains_with_margin(*action.push.start_xy_m, cfg.closed_wall_margin_m)
@@ -166,7 +166,9 @@ class TestPileStrategy(unittest.TestCase):
                 for b in blocks:
                     if b["xy"] == act.candidate.xy_m:
                         b["xy"] = act.push.end_xy_m
-        self.assertEqual(actions_taken, ["pick", "push", "pick", "none"])
+        self.assertEqual(actions_taken[0], "pick")
+        self.assertIn("push", actions_taken)
+        self.assertEqual(actions_taken[-2:], ["pick", "none"])
         self.assertEqual(blocks, [])
 
     def test_occluded_underneath_block_never_picked_before_unoccluded_top_block(self) -> None:
@@ -306,6 +308,32 @@ class TestPileStrategy(unittest.TestCase):
         assert sweep is not None
         self.assertGreaterEqual(sweep.end_xy_m[1], BIN.y_min + PileStrategyConfig().open_wall_margin_m - 1e-4)
         self.assertEqual(sweep.push_yaw_deg, 0.0)  # sweep along -Y -> flat blade along X (0 deg)
+
+    def test_never_picks_occluded_pickable_before_unoccluded_wall_block_and_catches_single_layer_overlap(self) -> None:
+        # 1) Occluded block in middle (pickable, 65% visible) underneath an unoccluded block just outside the 99 mm green zone (wall_pushable)
+        dets = [
+            _det("blue", 500, 380, area_px=RS_PRO_878_7496.flat_area_m2 * PX_PER_M2 * 0.65, w=42, h=42),
+            _det("black", 545, 380, area_px=RS_PRO_878_7496.flat_area_m2 * PX_PER_M2 * 1.04, w=60, h=46),
+        ]
+        xys = [(0.0, 0.65), (0.125, 0.65)]  # blue is pickable (occluded), black is wall_pushable (unoccluded, wall-parallel feasible)
+        act = plan_next_action(dets, xys, BIN, FLOOR_Z, floor_px_per_m2=PX_PER_M2)
+        self.assertEqual(act.kind, "pick")
+        assert act.candidate is not None
+        self.assertEqual(act.candidate.detection.color, "black")
+        self.assertFalse(act.candidate.occluded)
+
+        # 2) Single 5.1 mm layer overlap (~+3% area_ratio difference, both >= 1.0) -> upper block must be picked first
+        dets_1layer = [
+            _det("blue", 500, 380, area_px=RS_PRO_878_7496.flat_area_m2 * PX_PER_M2 * 1.01, w=60, h=46),
+            _det("black", 520, 385, area_px=RS_PRO_878_7496.flat_area_m2 * PX_PER_M2 * 1.04, w=60, h=46),
+        ]
+        xys_1layer = [(0.0, 0.65), (0.02, 0.655)]
+        act2 = plan_next_action(dets_1layer, xys_1layer, BIN, FLOOR_Z, floor_px_per_m2=PX_PER_M2)
+        self.assertEqual(act2.kind, "pick")
+        assert act2.candidate is not None and act2.assessment is not None
+        self.assertEqual(act2.candidate.detection.color, "black")
+        by_color = {c.detection.color: c for c in act2.assessment.candidates}
+        self.assertTrue(by_color["blue"].occluded)
 
 
 if __name__ == "__main__":

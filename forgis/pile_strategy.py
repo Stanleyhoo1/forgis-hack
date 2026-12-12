@@ -144,8 +144,8 @@ class PileStrategyConfig:
     min_floor_clearance_m: float = 0.002    # never let tips come within 2 mm of bin floor (guarded by fz limit)
 
     # Occlusion / visibility guard: never grab underneath another block if an unoccluded block exists
-    min_visible_fraction: float = 0.85      # area_ratio below this means part of the block is hidden underneath
-    bbox_overlap_iou_thresh: float = 0.08   # overlapping bboxes: lower-elevation/smaller-ratio one is occluded
+    min_visible_fraction: float = 0.94      # area_ratio below this means part of the block is hidden underneath
+    bbox_overlap_iou_thresh: float = 0.03   # overlapping bboxes: lower-elevation/smaller-ratio one is occluded
 
     # Top-of-pile scoring weights
     w_area_scale: float = 0.50              # apparent-size ratio vs colour baseline (closer to cam2 = higher)
@@ -580,9 +580,13 @@ def assess_pile(
         for j in range(n):
             if i == j:
                 continue
-            if _bbox_overlap_frac(detections[i], detections[j]) >= cfg.bbox_overlap_iou_thresh:
-                # If j looks higher/more complete than i, then j is on top of i
-                if area_ratios[j] > area_ratios[i] + 0.05:
+            bbox_ov = _bbox_overlap_frac(detections[i], detections[j])
+            xy_dist = math.hypot(xy_by_index[i][0] - xy_by_index[j][0], xy_by_index[i][1] - xy_by_index[j][1])
+            footprint_touch = xy_dist < 0.45 * (geoms[i].length_m + geoms[j].length_m)
+            if bbox_ov >= cfg.bbox_overlap_iou_thresh or footprint_touch:
+                # At ~40-55 cm cam2 height, even a single 5.1 mm layer adds ~2% apparent area:
+                # if j overlaps i and j has higher area_ratio (+1.2% margin), or i is clipped (< 0.985) and j >= i, j is on top of i.
+                if area_ratios[j] > area_ratios[i] + 0.012 or (area_ratios[i] < 0.985 and area_ratios[j] >= area_ratios[i]):
                     occluded_flags[i] = True
 
     # 7. Score each block for top-of-pile priority
@@ -594,9 +598,11 @@ def assess_pile(
         visible_fraction = max(0.0, min(1.0, area_ratio))
         is_occluded = occluded_flags[i]
 
-        # Perspective cue: at ~40 cm survey height, each ~2 cm of stack elevation increases apparent area ~10%
-        area_cue = max(0.0, min(1.0, (area_ratio - 0.85) / 0.45))
-        est_layer = 0 if is_occluded else (2 if area_ratio >= 1.24 else (1 if area_ratio >= 1.10 else 0))
+        # Perspective cue: at ~40-55 cm survey height, off-axis floor blocks near walls can show ~1.04-1.06
+        # area_ratio from their visible 5.1 mm side face. Keep est_layer=0 below 1.08 so wall pushes never
+        # raise tip_z above a 5.1 mm floor block (while pairwise occlusion & area_ratio sorting still rank 1-layer stacks).
+        area_cue = max(0.0, min(1.0, (area_ratio - 0.95) / 0.15))
+        est_layer = 0 if is_occluded else (2 if area_ratio >= 1.16 else (1 if area_ratio >= 1.08 else 0))
 
         dist_pile = math.hypot(xy[0] - pile_center[0], xy[1] - pile_center[1])
         center_cue = max(0.0, 1.0 - dist_pile / max(half_diag, 1e-6))
@@ -685,16 +691,21 @@ def plan_wall_push(
     obstacles = [pt for pt in other_xys if math.hypot(pt[0] - bx, pt[1] - by) > 0.012]
 
     best_choice: tuple | None = None
-    for deg in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -70.0, 70.0):
+    geom_target = geometry_for_color(candidate.detection.color, cfg.color_geometry)
+    # Clear the block's half-length + half pusher blade (~5 mm) so the gripper descends onto open floor, NOT on top of the block!
+    back_offset = max(0.038, 0.5 * geom_target.length_m + 0.008)
+    min_start_clear_m = 0.5 * geom_target.height_m + 0.008  # ~31 mm for RS PRO, ~28 mm for beige
+    for deg in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -70.0, 70.0, -80.0, 80.0):
         rad = math.radians(deg)
         c, s = math.cos(rad), math.sin(rad)
         ux = base_ux * c - base_uy * s
         uy = base_ux * s + base_uy * c
 
         # Start behind the block's wall-side edge, clamped inside closed-gripper wall margin
-        back_offset = 0.032
         sx = min(max(bx - ux * back_offset, bin_fp.x_min + m), bin_fp.x_max - m)
         sy = min(max(by - uy * back_offset, bin_fp.y_min + m), bin_fp.y_max - m)
+        start_dist_from_block = math.hypot(sx - bx, sy - by)
+        start_clears_block = start_dist_from_block >= min_start_clear_m
 
         # Tentative end point along this direction
         ex = min(max(sx + ux * base_dist, bin_fp.x_min + m), bin_fp.x_max - m)
@@ -737,8 +748,8 @@ def plan_wall_push(
         actual_dist = math.hypot(ex - sx, ey - sy)
         end_wall_clear = nearest_wall_distance_m((ex, ey), bin_fp)
         reaches_pickable = end_wall_clear >= cfg.open_wall_margin_m
-        # Prefer: 0 corridor obstacles -> reaches pickable zone -> smallest steering angle -> most inward gain
-        score = (n_obs, 0 if reaches_pickable else 1, abs(deg), -end_wall_clear, -actual_dist)
+        # Prefer: start lands on empty floor (not on top of block!) -> 0 corridor obstacles -> reaches pickable zone -> smallest steering angle -> most inward gain
+        score = (0 if start_clears_block else 1, n_obs, 0 if reaches_pickable else 1, abs(deg), -end_wall_clear, -actual_dist)
         if best_choice is None or score < best_choice[0]:
             best_choice = (score, sx, sy, ex, ey, ux, uy, actual_dist, n_obs, deg)
 
@@ -908,39 +919,18 @@ def plan_next_action(
     def _failed_pick_count(xy: tuple[float, float]) -> int:
         return sum(1 for fx, fy in failed_pick_xys if math.hypot(fx - xy[0], fy - xy[1]) < 0.025)
 
-    # Separate clean pickable blocks from partially-trapped blocks that already failed a grasp attempt
+    def _recent_push_count(xy: tuple[float, float]) -> int:
+        return sum(1 for px, py in recent_push_xys if math.hypot(px - xy[0], py - xy[1]) < 0.025)
+
+    # Separate clean pickable blocks from partially-trapped blocks that already failed a grasp attempt,
+    # and strictly separate UNOCCLUDED from OCCLUDED so we NEVER grab underneath a top block
+    # (even if the top block sits just outside the 99 mm green zone in wall_pushable!).
     clean_pickable = [c for c in pickable if _failed_pick_count(c.xy_m) == 0]
+    unoccluded_pickable = [c for c in clean_pickable if not c.occluded]
+    occluded_pickable = [c for c in clean_pickable if c.occluded]
     trapped_pickable = [c for c in pickable if _failed_pick_count(c.xy_m) > 0]
 
-    if clean_pickable:
-        # ALWAYS prefer fully visible (unoccluded) blocks and highest visible_fraction first so we never grab underneath!
-        if assessment.is_pile_mode:
-            clean_pickable.sort(
-                key=lambda c: (
-                    1 if c.occluded else 0,
-                    -round(c.visible_fraction, 2),
-                    -c.est_layer,
-                    -c.top_score,
-                    c.dist_to_bin_center_m,
-                )
-            )
-            mode_note = (
-                f"pile-mode top/most-visible pick (layer={clean_pickable[0].est_layer}, "
-                f"vis={clean_pickable[0].visible_fraction:.0%}, top_score={clean_pickable[0].top_score:.2f})"
-            )
-        else:
-            clean_pickable.sort(
-                key=lambda c: (
-                    1 if c.occluded else 0,
-                    -round(c.visible_fraction, 2),
-                    -c.est_layer,
-                    -c.top_score,
-                    -c.min_neighbor_px,
-                    c.dist_to_bin_center_m,
-                )
-            )
-            mode_note = f"sparse pick (vis={clean_pickable[0].visible_fraction:.0%}, top_score={clean_pickable[0].top_score:.2f})"
-        chosen = clean_pickable[0]
+    def _make_pick_action(chosen: ScoredCandidate, note_prefix: str) -> PileAction:
         edge_plan = detect_on_edge_and_plan_pinch(chosen.detection, cfg)
         best_yaw = (
             edge_plan.grasp_yaw_deg
@@ -956,27 +946,42 @@ def plan_next_action(
             edge_pinch=edge_plan if edge_plan.is_on_edge else None,
             assessment=assessment,
             reason=(
-                f"{mode_note} [{edge_plan.reason}]: {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
+                f"{note_prefix} [{edge_plan.reason}]: {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
                 if edge_plan.is_on_edge
-                else f"{mode_note} (yaw={best_yaw:.0f} deg): {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
+                else f"{note_prefix} (yaw={best_yaw:.0f} deg): {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
             ),
         )
 
-    # If a pickable block is partially trapped (failed previous grasp), relocate/untrap it instead of repeating the same grasp!
-    if trapped_pickable:
-        trapped_pickable.sort(key=lambda c: (1 if c.occluded else 0, -round(c.visible_fraction, 2), -c.est_layer))
-        chosen = trapped_pickable[0]
-        push = plan_wall_push(chosen, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys)
-        return PileAction(
-            kind="push",
-            candidate=chosen,
-            push=push,
-            assessment=assessment,
-            reason=f"relocate partially-trapped {chosen.detection.color} block (avoid repeat grasp): {push.reason}",
-        )
+    # 1) Priority 1: UNOCCLUDED pickable blocks (highest layer & highest apparent area_ratio first!)
+    if unoccluded_pickable:
+        if assessment.is_pile_mode:
+            unoccluded_pickable.sort(
+                key=lambda c: (
+                    -c.est_layer,
+                    -round(c.area_ratio, 3),
+                    -c.top_score,
+                    c.dist_to_bin_center_m,
+                )
+            )
+            mode_note = (
+                f"pile-mode top/unoccluded pick (layer={unoccluded_pickable[0].est_layer}, "
+                f"vis={unoccluded_pickable[0].visible_fraction:.0%}, ar={unoccluded_pickable[0].area_ratio:.3f})"
+            )
+        else:
+            unoccluded_pickable.sort(
+                key=lambda c: (
+                    -c.est_layer,
+                    -round(c.area_ratio, 3),
+                    -c.top_score,
+                    -c.min_neighbor_px,
+                    c.dist_to_bin_center_m,
+                )
+            )
+            mode_note = f"sparse unoccluded pick (vis={unoccluded_pickable[0].visible_fraction:.0%}, ar={unoccluded_pickable[0].area_ratio:.3f})"
+        return _make_pick_action(unoccluded_pickable[0], mode_note)
 
-    # Gap (a) first choice: before pushing, check if any unoccluded wall block can be picked
-    # with fingers closing PARALLEL to the nearest wall (reuses standard grasp safety envelope).
+    # 2) Priority 2 (Gap a): UNOCCLUDED wall-parallel graspable blocks — grab top blocks near the wall
+    # BEFORE ever touching an occluded middle block underneath them!
     if cfg.enable_wall_parallel_grasp:
         wp_candidates: list[tuple[ScoredCandidate, float, str]] = []
         for c in wall_blocked:
@@ -988,8 +993,8 @@ def plan_next_action(
         if wp_candidates:
             wp_candidates.sort(
                 key=lambda item: (
-                    -round(item[0].visible_fraction, 2),
                     -item[0].est_layer,
+                    -round(item[0].area_ratio, 3),
                     -item[0].top_score,
                     -item[0].nearest_wall_dist_m,
                 )
@@ -1010,21 +1015,75 @@ def plan_next_action(
                 ),
             )
 
-    # No pickable blocks left -> plan obstacle-aware push for every wall-blocked block and pick the cleanest lane first!
+    # 3) Priority 3: UNOCCLUDED wall-blocked blocks that cannot be wall-parallel grasped (push them inward first
+    # so any top block resting over an occluded middle block is cleared off the top before picking underneath)
+    fresh_unoccluded_wall = [
+        c for c in wall_blocked
+        if not c.occluded and _recent_push_count(c.xy_m) < cfg.max_pushes_same_spot
+    ]
+    if fresh_unoccluded_wall:
+        planned_top_wall = [
+            (c, plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys))
+            for c in fresh_unoccluded_wall
+        ]
+        planned_top_wall.sort(
+            key=lambda item: (
+                -item[0].est_layer,
+                -round(item[0].area_ratio, 3),
+                item[1].corridor_obstacles,
+                0 if item[0].zone == "wall_pushable" else 1,
+                abs(item[1].steered_angle_deg),
+                -item[0].top_score,
+                -item[0].nearest_wall_dist_m,
+            )
+        )
+        chosen, push = planned_top_wall[0]
+        return PileAction(
+            kind="push",
+            candidate=chosen,
+            push=push,
+            assessment=assessment,
+            reason=push.reason,
+        )
+
+    # 4) Priority 4: Relocate partially-trapped pickable blocks that already failed a grasp
+    if trapped_pickable:
+        trapped_pickable.sort(key=lambda c: (1 if c.occluded else 0, -round(c.visible_fraction, 2), -round(c.area_ratio, 3)))
+        chosen = trapped_pickable[0]
+        push = plan_wall_push(chosen, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys)
+        return PileAction(
+            kind="push",
+            candidate=chosen,
+            push=push,
+            assessment=assessment,
+            reason=f"relocate partially-trapped {chosen.detection.color} block (avoid repeat grasp): {push.reason}",
+        )
+
+    # 5) Priority 5: Fallback to occluded pickable blocks ONLY when zero unoccluded blocks remain anywhere in bin
+    if occluded_pickable:
+        occluded_pickable.sort(
+            key=lambda c: (
+                -round(c.visible_fraction, 2),
+                -round(c.area_ratio, 3),
+                -c.top_score,
+                c.dist_to_bin_center_m,
+            )
+        )
+        chosen = occluded_pickable[0]
+        mode_note = f"fallback most-visible pick (vis={chosen.visible_fraction:.0%}, ar={chosen.area_ratio:.3f})"
+        return _make_pick_action(chosen, mode_note)
+
+    # 6) Priority 6: Fallback to remaining wall-blocked pushes (occluded or previously pushed corner blocks)
     planned_pushes = [
         (c, plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys))
         for c in wall_blocked
     ]
-    def _recent_push_count(xy: tuple[float, float]) -> int:
-        return sum(1 for px, py in recent_push_xys if math.hypot(px - xy[0], py - xy[1]) < 0.025)
-
-    # Never push an occluded/underneath block if an unoccluded/more-visible wall block exists;
-    # deprioritize blocks that have already been pushed >= max_pushes_same_spot times so we don't loop forever.
     planned_pushes.sort(
         key=lambda item: (
             1 if _recent_push_count(item[0].xy_m) >= cfg.max_pushes_same_spot else 0,
             1 if item[0].occluded else 0,
             -round(item[0].visible_fraction, 2),
+            -round(item[0].area_ratio, 3),
             -item[0].est_layer,
             item[1].corridor_obstacles,
             0 if item[0].zone == "wall_pushable" else 1,
