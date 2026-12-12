@@ -485,9 +485,12 @@ def fit(samples: Sequence[Sample]) -> tuple[dict[str, Any], list[str]]:
         z = (ffs - mu) / sd
         labelled = [rows[i][0].face for i in idx]
         cen = None
-        if all(f in FACES for f in labelled) and len(set(labelled)) == 2:
-            cen = {f: z[[j for j, lf in enumerate(labelled) if lf == f]].mean(0) for f in FACES}
+        if all(f in FACES for f in labelled):  # labelled: trust the labels, even when only one face was shot
             assign, how = labelled, "labels"
+            if len(set(labelled)) == 2:
+                cen = {f: z[[j for j, lf in enumerate(labelled) if lf == f]].mean(0) for f in FACES}
+            else:
+                how += f" (only {labelled[0]}: no face model, defaults classify at run time)"
         elif len(idx) >= 4:
             lab, c = _two_means(z)
             cen = {"closed": c[0], "open": c[1]}

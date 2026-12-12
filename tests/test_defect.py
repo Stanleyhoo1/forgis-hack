@@ -119,6 +119,21 @@ class FitTest(unittest.TestCase):
         self.assertAlmostEqual(a["anomaly_score"], b["anomaly_score"], delta=0.15)
 
 
+class OneFaceLabelsTest(unittest.TestCase):
+    def test_labels_are_trusted_when_only_one_face_was_shot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            recs = []
+            for i in range(5):
+                cv2.imwrite(str(d / f"o{i}.jpg"), render("beige", "open", seed=300 + i))
+                recs.append({"file": f"o{i}.jpg", "label": f"beige_good_1_open"})
+            (d / "labels.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            data, report = defect.fit(defect.iter_samples([d]))
+            self.assertEqual(data["counts"].get("beige_open"), 5)  # not split into open/closed by 2-means
+            self.assertNotIn("beige", data["face"])
+            self.assertTrue(any("only open" in r for r in report))
+
+
 class ModelFileTest(unittest.TestCase):
     def test_reload_when_the_file_changes_and_env_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
