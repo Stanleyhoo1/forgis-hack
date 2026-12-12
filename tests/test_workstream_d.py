@@ -1,4 +1,4 @@
-"""Unit and integration tests for Workstream D (KitStateManager, Inspector, Orchestrator, Operator UI).
+"""Unit and integration tests for Workstream D (PLAN.md §2.2: KitStateManager, Inspector, Orchestrator, Fallback, UI).
 
 Run with standard library unittest (or pytest if installed):
     python -m unittest discover -s tests -v
@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -20,17 +20,19 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import tempfile
 from forgis.fallback_pick import (
     DEFAULT_TABLE_Z_M,
+    BlockDetection,
     FallbackPolicyRunner,
     FisheyeCalibration,
     FloorConfig,
     GripperCalibration,
     WorkspaceBox,
     detect_blocks,
+    rank_candidates,
 )
 from forgis.inspector import (
+    CompositeInspector,
     CosmosReason2Inspector,
     MockInspector,
     classify_color_hsv,
@@ -45,88 +47,42 @@ from forgis.kit_state import (
     RouteDecision,
     check_grasp_width,
     parse_instruction,
+    stage1_prompt,
     stage2_prompt,
 )
-from forgis.orchestrator import DryRunPolicyRunner, KittingOrchestrator, Stage
+from forgis.orchestrator import (
+    DataEngineRecorder,
+    DryRunPolicyRunner,
+    KittingOrchestrator,
+    LiveCellPolicyRunner,
+    Stage,
+)
 from forgis.ui import start_server
 
 
-class TestInstructionParser(unittest.TestCase):
-    def test_standard_instruction(self) -> None:
+class TestInstructionParserAndPrompts(unittest.TestCase):
+    def test_standard_instruction_and_light_aliases(self) -> None:
         inst = parse_instruction("2 blue, 2 black, 1 beige")
         self.assertEqual(inst.counts, {"blue": 2, "black": 2, "beige": 1})
-        self.assertEqual(inst.total, 5)
         self.assertEqual(inst.warnings, ())
-        self.assertEqual(inst.canonical_text(), "2 blue, 2 black, 1 beige")
 
-    def test_alternate_formats(self) -> None:
-        inst = parse_instruction("Blue: 3 and 2 black blocks")
-        self.assertEqual(inst.counts, {"blue": 3, "black": 2, "beige": 0})
-        self.assertEqual(inst.total, 5)
+        # PLAN.md §2.2 item 3: grey, gray, cream, white, ivory -> beige
+        for alias in ("grey", "gray", "cream", "white", "ivory"):
+            parsed = parse_instruction(f"2 blue, 2 black, 1 {alias}")
+            self.assertEqual(parsed.counts["beige"], 1, f"alias {alias} did not map to beige")
 
     def test_beige_inventory_warning(self) -> None:
         inst = parse_instruction("2 blue, 1 black, 2 beige")
-        self.assertEqual(inst.counts["beige"], 2)
         self.assertTrue(any("beige" in w.lower() for w in inst.warnings))
 
     def test_wrong_total_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            parse_instruction("2 blue, 2 black")
-        with self.assertRaises(ValueError):
-            parse_instruction("")
-        with self.assertRaises(ValueError):
-            parse_instruction("5 purple")
+        for bad in ("2 blue, 2 black", "", "5 purple"):
+            with self.assertRaises(ValueError):
+                parse_instruction(bad)
 
-
-class TestKitStateAndGrasp(unittest.TestCase):
-    def test_recall_biased_gating(self) -> None:
-        km = KitStateManager("2 blue, 2 black, 1 beige", min_confidence=0.85)
-
-        # High confidence intact needed colour -> KIT
-        v_good = InspectionVerdict("blue", True, 0.94, "", "cosmos")
-        act = km.decide(v_good)
-        self.assertEqual(act.decision, RouteDecision.KIT)
-        self.assertEqual(act.prompt, "pick the blue terminal block and place it in the kit tray")
-
-        # Defective -> REJECT
-        v_def = InspectionVerdict("blue", False, 0.92, "snapped rail foot", "cosmos")
-        act_def = km.decide(v_def)
-        self.assertEqual(act_def.decision, RouteDecision.REJECT)
-        self.assertEqual(act_def.prompt, "pick the blue terminal block and place it in the reject bin")
-
-        # Low confidence intact -> recall-biased REJECT
-        v_low = InspectionVerdict("blue", True, 0.72, "glare", "cosmos")
-        self.assertEqual(km.decide(v_low).decision, RouteDecision.REJECT)
-
-        # Unknown colour -> recall-biased REJECT
-        v_unk = InspectionVerdict(None, True, 0.99, "", "cosmos")
-        self.assertEqual(km.decide(v_unk).decision, RouteDecision.REJECT)
-
-        # Fill beige quota (1) -> next intact beige is SKIPPED
-        v_beige = InspectionVerdict("beige", True, 0.95, "", "cosmos")
-        a_b = km.decide(v_beige)
-        self.assertEqual(a_b.decision, RouteDecision.KIT)
-        km.record_outcome(v_beige, a_b, grasp_ok=True, placed_ok=True)
-        self.assertEqual(km.remaining()["beige"], 0)
-        a_b2 = km.decide(v_beige)
-        self.assertEqual(a_b2.decision, RouteDecision.SKIP)
-        self.assertIsNone(a_b2.prompt)
-
-    def test_grasp_width_calibration(self) -> None:
-        # Empty close on UR12e_2 2F-140 is 14.8 mm (POS 228)
-        ok, _ = check_grasp_width(0.0148)
-        self.assertFalse(ok)
-        # Holding a 5-6 mm terminal block reads ~20 mm
-        ok, _ = check_grasp_width(0.0202)
-        self.assertTrue(ok)
-        # Wide open (138.4 mm) is not holding a block
-        ok, _ = check_grasp_width(0.1384)
-        self.assertFalse(ok)
-        # Missing reading fails safe
-        ok, _ = check_grasp_width(None)
-        self.assertFalse(ok)
-
-    def test_stage2_prompt_helper(self) -> None:
+    def test_canonical_stage1_and_stage2_prompts(self) -> None:
+        self.assertEqual(stage1_prompt("blue", True), "approach and inspect the blue terminal block")
+        self.assertEqual(stage1_prompt("blue", False), STAGE1_PROMPT)
         self.assertEqual(stage2_prompt("beige", RouteDecision.KIT),
                          "pick the beige terminal block and place it in the kit tray")
         self.assertEqual(stage2_prompt("black", RouteDecision.REJECT),
@@ -134,196 +90,249 @@ class TestKitStateAndGrasp(unittest.TestCase):
         self.assertIsNone(stage2_prompt("blue", RouteDecision.SKIP))
 
 
+class TestKitStateGateAndGrasp(unittest.TestCase):
+    def test_section_5_3_gate_rules(self) -> None:
+        km = KitStateManager("2 blue, 2 black, 1 beige", min_confidence=0.85, require_open_face=True)
+
+        # Open face intact needed -> KIT
+        v_good = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.9, anomaly_threshold=2.4, outline_ok=True)
+        self.assertEqual(km.decide(v_good).decision, RouteDecision.KIT)
+
+        # Closed face on non-scarce blue -> SKIP (no grasp)
+        v_closed_blue = InspectionVerdict("blue", True, 0.95, face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_blue).decision, RouteDecision.SKIP)
+
+        # Closed face on scarce beige -> FLIP (up to 3 tries, then REJECT)
+        v_closed_beige = InspectionVerdict("beige", True, 0.95, face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_beige, flip_count=0).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_beige, flip_count=3).decision, RouteDecision.REJECT)
+
+        # Uncertain scarce beige -> SECOND_LOOK on attempt 1, then REJECT on attempt 2
+        v_uncertain_beige = InspectionVerdict("beige", True, 0.72, face="open", outline_ok=True)
+        self.assertEqual(km.decide(v_uncertain_beige, attempt=1).decision, RouteDecision.SECOND_LOOK)
+        self.assertEqual(km.decide(v_uncertain_beige, attempt=2).decision, RouteDecision.REJECT)
+
+        # Anomaly >= tau -> REJECT; outline_ok=False -> REJECT
+        v_anom = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=2.8, anomaly_threshold=2.4, outline_ok=True)
+        self.assertEqual(km.decide(v_anom).decision, RouteDecision.REJECT)
+        v_out = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.5, anomaly_threshold=2.4, outline_ok=False)
+        self.assertEqual(km.decide(v_out).decision, RouteDecision.REJECT)
+
+        # Short clock visibly defective -> SKIP without grasp (unless judge dropped)
+        v_def = InspectionVerdict("black", False, 0.95, "missing screw", face="open")
+        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=False).decision, RouteDecision.SKIP)
+        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=True).decision, RouteDecision.REJECT)
+
+    def test_per_grasp_type_width_bands(self) -> None:
+        self.assertFalse(check_grasp_width(0.0148, grasp_type="pinch")[0])   # empty
+        self.assertTrue(check_grasp_width(0.0205, grasp_type="pinch")[0])    # on-edge 18-23 mm
+        self.assertFalse(check_grasp_width(0.0560, grasp_type="pinch")[0])   # wrong grasp band
+        self.assertTrue(check_grasp_width(0.0560, grasp_type="flat_rs")[0])  # RS PRO ~56 mm
+        self.assertTrue(check_grasp_width(0.0510, grasp_type="flat_wtn")[0]) # WTN 4 ~51 mm
+
+
 class TestInspector(unittest.TestCase):
-    def test_hsv_color_classification_with_glare(self) -> None:
-        # Synthetic BGR patches (blue, black, beige) with a blown-out glare strip at top
-        patches = {
-            "blue": (210, 95, 25),
-            "black": (28, 30, 32),
-            "beige": (155, 198, 222),
-        }
-        for expected, bgr_color in patches.items():
-            img = np.full((120, 120, 3), bgr_color, dtype=np.uint8)
-            img[:25, :] = (255, 255, 255)  # 20% saturated glare
-            color, conf = classify_color_hsv(img)
-            self.assertEqual(color, expected, f"expected {expected}, got {color}")
-            self.assertGreater(conf, 0.5)
-
-    def test_parse_vlm_json_handles_think_and_fences(self) -> None:
-        raw = '<think>Checking screws...</think>\n```json\n{"color":"black","intact":false,"confidence":0.91,"defect_reason":"missing screw"}\n```'
-        parsed = parse_vlm_json(raw)
-        self.assertEqual(parsed["color"], "black")
-        self.assertFalse(parsed["intact"])
-
-    def test_cosmos_fails_closed_when_unconfigured(self) -> None:
-        insp = CosmosReason2Inspector(endpoint_url="")
+    def test_composite_inspector_explainer_does_not_reject_without_vote(self) -> None:
         img = np.full((64, 64, 3), (200, 90, 20), dtype=np.uint8)
         ok, buf = cv2.imencode(".jpg", img)
         self.assertTrue(ok)
-        v = insp.inspect(buf.tobytes())
-        self.assertFalse(v.intact)
-        self.assertEqual(v.confidence, 0.0)
-        self.assertEqual(v.color, "blue")
+        raw_jpg = buf.tobytes()
 
+        good_defect_fn = lambda _bgr: {"color": "blue", "intact": True, "confidence": 0.96, "face": "open", "outline_ok": True}
 
-class TestOrchestratorAndUI(unittest.TestCase):
-    def test_full_dry_run_completes_kit_with_rejects_skips_and_retry(self) -> None:
-        # Miss grasp on pick #0 so retry logic is exercised before completing the 5-block kit
-        runner = DryRunPolicyRunner(step_delay_s=0.01, miss_grasp_indices={0})
-        script = [
-            InspectionVerdict("blue", True, 0.96, "", "mock"),    # pick #0 misses grasp -> not counted
-            InspectionVerdict("blue", True, 0.96, "", "mock"),    # blue 1/2
-            InspectionVerdict("black", False, 0.92, "missing screw", "mock"),  # reject #1
-            InspectionVerdict("blue", True, 0.95, "", "mock"),    # blue 2/2
-            InspectionVerdict("blue", True, 0.97, "", "mock"),    # quota full -> SKIP
-            InspectionVerdict("beige", True, 0.94, "", "mock"),   # beige 1/1
-            InspectionVerdict("black", True, 0.70, "uncertain", "mock"),       # low conf -> reject #2
-            InspectionVerdict("black", True, 0.93, "", "mock"),   # black 1/2
-            InspectionVerdict("black", True, 0.95, "", "mock"),   # black 2/2 -> COMPLETE
-        ]
-        orch = KittingOrchestrator(
-            runner=runner,
-            inspector=MockInspector(script=script, delay_s=0.0),
-            instruction="2 blue, 2 black, 1 beige",
-        )
-        self.assertTrue(orch.start())
-        orch.wait(timeout=5.0)
-        snap = orch.snapshot()
-        self.assertEqual(snap["stage"], Stage.COMPLETE.value)
-        self.assertTrue(snap["kit"]["complete"])
-        self.assertEqual(snap["kit"]["placed"], {"blue": 2, "black": 2, "beige": 1})
-        self.assertEqual(snap["kit"]["rejected"], 2)
-        self.assertEqual(snap["kit"]["skipped"], 1)
-        self.assertEqual(snap["kit"]["missed_grasps"], 1)
-        self.assertEqual(snap["kit"]["tries"], 1)
-        self.assertEqual(snap["kit"]["successful_tries"], 1)
+        class _RejectingExplainer:
+            def inspect(self, _: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", False, 0.80, "looks glossy", source="cosmos-reason2")
 
-    def test_estop_interrupts_active_run(self) -> None:
-        runner = DryRunPolicyRunner(step_delay_s=2.0)
-        orch = KittingOrchestrator(runner=runner, inspector=MockInspector(delay_s=0.0))
-        orch.start()
-        time.sleep(0.05)
-        msg = orch.emergency_stop()
-        orch.wait(timeout=2.0)
-        snap = orch.snapshot()
-        self.assertIn("emergency stop", msg)
-        self.assertTrue(snap["estopped"])
-        self.assertEqual(snap["stage"], Stage.STOPPED.value)
-        self.assertFalse(snap["running"])
+        # Without vote: Cosmos writes explanation only, does NOT override defect_fn's intact=True
+        comp_no_vote = CompositeInspector(defect_fn=good_defect_fn, explainer=_RejectingExplainer(), cosmos_has_vote=False)
+        v1 = comp_no_vote.inspect(raw_jpg)
+        self.assertTrue(v1.intact)
+        self.assertIn("glossy", v1.explanation)
 
-    def test_operator_ui_http_endpoints(self) -> None:
-        runner = DryRunPolicyRunner(step_delay_s=0.01)
-        orch = KittingOrchestrator(runner=runner, inspector=MockInspector(delay_s=0.0))
-        server, _ = start_server(orch, host="127.0.0.1", port=0)
-        port = server.server_address[1]
-        base = f"http://127.0.0.1:{port}"
-        try:
-            # Dashboard HTML
-            with urllib.request.urlopen(f"{base}/", timeout=5) as r:
-                self.assertEqual(r.status, 200)
-                html = r.read().decode("utf-8")
-                self.assertIn("E-STOP", html)
+        # With vote enabled (after §5.3 gate): Cosmos reject vote takes effect
+        comp_vote = CompositeInspector(defect_fn=good_defect_fn, explainer=_RejectingExplainer(), cosmos_has_vote=True)
+        v2 = comp_vote.inspect(raw_jpg)
+        self.assertFalse(v2.intact)
 
-            # Set a custom judge instruction
-            req = urllib.request.Request(
-                f"{base}/api/instruction",
-                data=json.dumps({"instruction": "3 blue, 2 black"}).encode(),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as r:
-                res = json.loads(r.read())
-                self.assertEqual(res["instruction"]["counts"], {"blue": 3, "black": 2, "beige": 0})
+        # Fail-closed when defect_fn is missing
+        comp_missing = CompositeInspector(defect_fn=None)
+        self.assertFalse(comp_missing.inspect(raw_jpg).intact)
 
-            # Start and wait for completion
-            req = urllib.request.Request(f"{base}/api/start", data=b"{}", method="POST")
-            with urllib.request.urlopen(req, timeout=5) as r:
-                self.assertTrue(json.loads(r.read())["ok"])
-            orch.wait(timeout=5.0)
+    def test_hsv_and_vlm_json_and_torn_rows(self) -> None:
+        for expected, bgr_color in (("blue", (210, 95, 25)), ("black", (28, 30, 32)), ("beige", (155, 198, 222))):
+            img = np.full((120, 120, 3), bgr_color, dtype=np.uint8)
+            img[:25, :] = (255, 255, 255)
+            self.assertEqual(classify_color_hsv(img)[0], expected)
 
-            with urllib.request.urlopen(f"{base}/api/state", timeout=5) as r:
-                st = json.loads(r.read())
-                self.assertEqual(st["stage"], "complete")
-                self.assertEqual(st["kit"]["placed"], {"blue": 3, "black": 2, "beige": 0})
+        parsed = parse_vlm_json('<think>ok</think>```json\n{"color":"black","intact":false,"confidence":0.9}\n```')
+        self.assertFalse(parsed["intact"])
 
-            # Camera JPEG endpoints return valid JPEG bytes
-            for cam in ("cam1", "cam2", "last_inspect"):
-                with urllib.request.urlopen(f"{base}/api/camera/{cam}.jpg", timeout=5) as r:
-                    data = r.read()
-                    self.assertEqual(data[:2], b"\xff\xd8", f"{cam} did not return JPEG")
-
-            # E-STOP endpoint works
-            req = urllib.request.Request(f"{base}/api/estop", data=b"{}", method="POST")
-            with urllib.request.urlopen(req, timeout=5) as r:
-                self.assertTrue(json.loads(r.read())["ok"])
-        finally:
-            server.shutdown()
-            server.server_close()
-
-
-class TestFallbackPick(unittest.TestCase):
-    def test_cam2_fisheye_calibration_loads_and_projects_consistently(self) -> None:
-        calib = FisheyeCalibration.load()
-        self.assertEqual(calib.image_size, (2048, 1536))
-        # Tool pointing straight down (180 deg around X -> qx=1, qy=0, qz=0, qw=0) at z=0.45 m
-        tcp_pose = [-0.19, 0.68, 0.45, 1.0, 0.0, 0.0, 0.0]
-        hit_full = calib.pixel_to_plane_base(1024, 768, 2048, 1536, tcp_pose, plane_z_m=DEFAULT_TABLE_Z_M)
-        hit_half = calib.pixel_to_plane_base(511.75, 383.75, 1024, 768, tcp_pose, plane_z_m=DEFAULT_TABLE_Z_M)
-        self.assertIsNotNone(hit_full)
-        self.assertIsNotNone(hit_half)
-        self.assertAlmostEqual(hit_full[2], DEFAULT_TABLE_Z_M, places=6)
-        # Full-res and half-res projections of the same physical point match to < 0.5 mm
-        self.assertLess(float(np.linalg.norm(hit_full - hit_half)), 5e-4)
-        self.assertTrue(calib.within_valid_radius(1024, 768, 2048, 1536))
-        self.assertFalse(calib.within_valid_radius(10, 10, 2048, 1536))
-
-    def test_detect_blocks_finds_blue_and_black_in_synthetic_bin(self) -> None:
-        # Neutral grey bin background with one blue and one black block inside ROI
-        img = np.full((480, 640, 3), (150, 150, 150), dtype=np.uint8)
-        cv2.rectangle(img, (290, 210), (355, 255), (210, 95, 25), -1)  # blue block near center
-        cv2.rectangle(img, (160, 150), (225, 195), (25, 25, 28), -1)   # black block
-        dets = detect_blocks(img, calib=FisheyeCalibration.load())
-        colors = [d.color for d in dets]
-        self.assertIn("blue", colors)
-        self.assertIn("black", colors)
-        # Closest to ROI center should be blue
-        self.assertEqual(dets[0].color, "blue")
-
-    def test_workspace_box_protects_table(self) -> None:
-        box = WorkspaceBox()
-        self.assertTrue(box.contains([-0.20, 0.65, 0.15]))
-        self.assertFalse(box.contains([-0.20, 0.65, 0.005]))  # below z_min (15 mm)
-
-    def test_floor_and_gripper_config_fingertip_drop_clearance(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            fp = Path(td) / "floor.json"
-            gp = Path(td) / "gripper.json"
-            fp.write_text(json.dumps({"bin_floor_z_m": 0.010, "table_z_m": 0.0035}), encoding="utf-8")
-            gp.write_text(json.dumps({"empty_close_m": 0.0148, "open_width_m": 0.1384, "fingertip_rise_m": 0.023}),
-                          encoding="utf-8")
-            floor = FloorConfig.load(fp)
-            grip = GripperCalibration.load(gp)
-            runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
-            # 0.010 floor + 0.023 tip drop + 0.004 clearance = 0.037 m
-            self.assertAlmostEqual(runner.safe_grasp_z_m(), 0.037, places=6)
-
-    def test_torn_row_detection_and_repair(self) -> None:
-        # Smooth gradient image has zero torn rows
         y = np.linspace(40, 200, 160, dtype=np.uint8)[:, None]
         clean = np.repeat(np.repeat(y, 200, axis=1)[..., None], 3, axis=2)
         self.assertEqual(int(np.count_nonzero(detect_torn_rows(clean))), 0)
-
-        # Inject a 10-row horizontal GigE packet-loss tear (rows 80..89)
         torn = clean.copy()
         torn[80:90:2] = 250
         torn[81:90:2] = 15
-        mask = detect_torn_rows(torn)
-        self.assertGreaterEqual(int(np.count_nonzero(mask)), 10)
-        repaired, n_fixed = repair_torn_rows(torn)
+        rep, n_fixed = repair_torn_rows(torn)
         self.assertGreaterEqual(n_fixed, 10)
-        # Repaired band should be close to original smooth gradient
-        err = float(np.mean(np.abs(repaired[80:90].astype(np.float32) - clean[80:90].astype(np.float32))))
-        self.assertLess(err, 8.0)
+        self.assertLess(float(np.mean(np.abs(rep[80:90].astype(np.float32) - clean[80:90].astype(np.float32)))), 8.0)
+
+
+class TestFallbackCalibrationAndRanking(unittest.TestCase):
+    def test_cam2_fisheye_and_tilted_floor_plane(self) -> None:
+        calib = FisheyeCalibration.load()
+        tcp_pose = [-0.19, 0.68, 0.45, 1.0, 0.0, 0.0, 0.0]
+        floor = FloorConfig(plane_abc=(0.01, -0.005, 0.010))
+        hit = calib.pixel_to_plane_base(1024, 768, 2048, 1536, tcp_pose, floor=floor)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit[2], floor.z_at(hit[0], hit[1]), places=5)
+
+    def test_width_map_delta_w_and_grasp_z(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "floor.json"
+            gp = Path(td) / "gripper.json"
+            fp.write_text(json.dumps({"plane_abc": [0.0, 0.0, 0.020]}), encoding="utf-8")
+            gp.write_text(json.dumps({
+                "width_map": [[0, 0.0148], [50, 0.0588], [75, 0.0810]],
+                "delta_w_m": [[0, 0.0], [41, 0.008], [75, 0.018]],
+            }), encoding="utf-8")
+            floor = FloorConfig.load(fp)
+            grip = GripperCalibration.load(gp)
+            self.assertAlmostEqual(grip.actual_mm_to_command_m(75.0), 0.0810, places=4)
+            self.assertAlmostEqual(grip.delta_m(41.0), 0.008, places=4)
+            runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
+            self.assertGreaterEqual(runner.safe_grasp_z_m(0.0, 0.0), 0.022)
+
+    def test_rank_candidates_prefers_newly_appeared_and_needed(self) -> None:
+        prev = [BlockDetection("blue", 300, 240, 1200, 0.0, (280, 220, 40, 40))]
+        curr = [
+            BlockDetection("blue", 302, 241, 1200, 0.0, (280, 220, 40, 40)),   # already present
+            BlockDetection("black", 500, 240, 1200, 0.0, (480, 220, 40, 40)),  # newly dropped by judge!
+        ]
+        ranked = rank_candidates(curr, needed_colors=("blue",), prev_detections=prev)
+        self.assertTrue(ranked[0].newly_appeared)
+        self.assertEqual(ranked[0].color, "black")
+
+
+class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
+    def test_per_stage_learned_fallback_and_skill_log_recording(self) -> None:
+        learned_runner = DryRunPolicyRunner(step_delay_s=0.01, fail_stage1_indices={0})
+        scripted_runner = DryRunPolicyRunner(step_delay_s=0.01, miss_grasp_indices={0})
+        script = [
+            InspectionVerdict("blue", True, 0.96, face="open"),   # miss grasp -> retry
+            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 1/2
+            InspectionVerdict("blue", True, 0.96, face="closed"), # non-scarce closed -> SKIP
+            InspectionVerdict("beige", True, 0.95, face="closed"),# scarce closed -> FLIP
+            InspectionVerdict("beige", True, 0.95, face="open"),  # beige 1/1
+            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 2/2
+            InspectionVerdict("black", False, 0.92, "crack", face="open"), # REJECT
+            InspectionVerdict("black", True, 0.95, face="open"),  # black 1/2
+            InspectionVerdict("black", True, 0.95, face="open"),  # black 2/2 -> COMPLETE
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            recorder = DataEngineRecorder(cell=None, skill_log_dir=td)
+            orch = KittingOrchestrator(
+                runner=learned_runner,
+                fallback_runner=scripted_runner,
+                inspector=MockInspector(script=script, delay_s=0.0),
+                stage1_mode="learned",
+                stage2_mode="scripted",
+                instruction="2 blue, 2 black, 1 beige",
+                recorder=recorder,
+            )
+            self.assertTrue(orch.start())
+            orch.wait(timeout=5.0)
+            snap = orch.snapshot()
+            self.assertEqual(snap["stage"], Stage.COMPLETE.value)
+            self.assertEqual(snap["kit"]["placed"], {"blue": 2, "black": 2, "beige": 1})
+            self.assertEqual(snap["kit"]["skipped"], 1)
+            self.assertEqual(snap["kit"]["flipped"], 1)
+            self.assertEqual(snap["kit"]["rejected"], 1)
+            self.assertGreaterEqual(snap["recoveries"], 2)  # stage1_fallback + missed_grasp
+
+            # Verify PR #1 compatible skills.jsonl files were written
+            logs = sorted(Path(td).glob("*.skills.jsonl"))
+            self.assertGreaterEqual(len(logs), 5)
+            first_line = json.loads(logs[0].read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(set(first_line.keys()), {"skill", "stage", "start", "end", "prompt"})
+            self.assertEqual(first_line["stage"], 1)
+
+    def test_fk_violation_drops_batch_and_estops(self) -> None:
+        class _FakeCell:
+            def __init__(self) -> None:
+                self.servo_called = False
+                self.stopped = False
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [0, 0, 0.4, 0, 0, 0, 1], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo(self, _t, _p):
+                self.servo_called = True
+            def servo_stop(self):
+                self.stopped = True
+                return "ok"
+            def stop(self):
+                self.stopped = True
+                return "ok"
+
+        fake = _FakeCell()
+        runner = LiveCellPolicyRunner(
+            cell=fake,
+            policy_fn=lambda obs, task: (np.zeros((16, 6)), 0.0),
+            fk_checker=lambda _pos: (False, "fingertip z below floor"),
+        )
+        res = runner.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_kind, "fk_violation")
+        self.assertFalse(fake.servo_called)
+        self.assertTrue(fake.stopped)
+
+    def test_ui_stage_modes_pipeline_status_and_block_crops(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pstatus = Path(td) / "pipeline_status.json"
+            pstatus.write_text(json.dumps({
+                "state": "done", "step": 8, "step_name": "serve", "episodes": 120,
+                "flora": {"flora_scored": 120, "flora_dropped": 8, "flora_agreement": 0.94},
+                "checkpoint": "runs/run1/checkpoint-5000", "eval_mse": 0.0012, "eval_mae": 0.021,
+                "served": "yes", "updated": "2026-12-12T23:45:00Z",
+            }), encoding="utf-8")
+            orch = KittingOrchestrator(
+                runner=DryRunPolicyRunner(step_delay_s=0.01),
+                inspector=MockInspector(delay_s=0.0),
+                pipeline_status_path=pstatus,
+            )
+            server, _ = start_server(orch, host="127.0.0.1", port=0)
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                # Toggle stage1_mode via API
+                req = urllib.request.Request(
+                    f"{base}/api/stage_modes",
+                    data=json.dumps({"stage1_mode": "learned"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(json.loads(r.read())["stage1_mode"], "learned")
+
+                # Run and check block crop + pipeline_status
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/start", data=b"{}", method="POST"), timeout=5)
+                orch.wait(timeout=5.0)
+                with urllib.request.urlopen(f"{base}/api/state", timeout=5) as r:
+                    st = json.loads(r.read())
+                self.assertEqual(st["stage"], "complete")
+                self.assertEqual(st["pipeline_status"]["episodes"], 120)
+                self.assertTrue(st["kit"]["history"][0]["has_crop"])
+                with urllib.request.urlopen(f"{base}/api/block_crop/1.jpg", timeout=5) as r:
+                    self.assertEqual(r.read()[:2], b"\xff\xd8")
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

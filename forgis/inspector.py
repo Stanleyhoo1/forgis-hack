@@ -16,7 +16,8 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Protocol, Sequence
+from dataclasses import replace
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -300,19 +301,148 @@ class CosmosReason2Inspector:
             )
 
 
+class CompositeInspector:
+    """PLAN.md §2.2 item 2 inspector: WS C forgis.defect decides intact; Cosmos Reason explains (vote gated).
+
+    - Runs GigE tear repair before inspection.
+    - Calls `defect_fn(bgr)` (or auto-loads `forgis.defect.inspect` once WS C commits it) for colour, face,
+      anomaly score vs tau, and outline check. Fails CLOSED (intact=False, confidence=0.0) if unconfigured or on error.
+    - Optionally calls `explainer` (e.g. CosmosReason2Inspector) to populate `explanation` for the Operator UI.
+      Only applies a Cosmos reject vote when `cosmos_has_vote=True` (after passing the 0-false-reject gate in §5.3).
+    """
+
+    def __init__(
+        self,
+        defect_fn: Callable[[np.ndarray], InspectionVerdict | dict[str, Any]] | None = None,
+        explainer: Inspector | None = None,
+        cosmos_has_vote: bool = False,
+        crop_frac: float = 0.65,
+    ) -> None:
+        self._defect_fn = defect_fn
+        self.explainer = explainer
+        self.cosmos_has_vote = bool(cosmos_has_vote)
+        self.crop_frac = float(crop_frac)
+
+    def _resolve_defect_fn(self) -> Callable[[np.ndarray], InspectionVerdict | dict[str, Any]] | None:
+        if self._defect_fn is not None:
+            return self._defect_fn
+        try:
+            import forgis.defect as defect_mod  # type: ignore[import-not-found]
+
+            for name in ("inspect", "inspect_block", "evaluate"):
+                fn = getattr(defect_mod, name, None)
+                if callable(fn):
+                    self._defect_fn = fn
+                    return fn
+        except ImportError:
+            return None
+        return None
+
+    def inspect(self, image_jpeg: bytes) -> InspectionVerdict:
+        import cv2
+
+        t0 = time.monotonic()
+        crop_bytes = center_crop_jpeg(image_jpeg, self.crop_frac, repair_tears=True)
+        bgr = cv2.imdecode(np.frombuffer(crop_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        hsv_color: str | None = None
+        if bgr is not None:
+            hsv_color, _ = classify_color_hsv(bgr)
+
+        fn = self._resolve_defect_fn()
+        if fn is None or bgr is None:
+            base = InspectionVerdict(
+                color=hsv_color,
+                intact=False,
+                confidence=0.0,
+                defect_reason="forgis.defect inspector not available (fail-closed reject)",
+                source="defect-unconfigured",
+                latency_s=round(time.monotonic() - t0, 3),
+                face="unknown",
+                outline_ok=False,
+            )
+        else:
+            try:
+                raw = fn(bgr)
+                if isinstance(raw, InspectionVerdict):
+                    base = raw
+                elif isinstance(raw, dict):
+                    base = InspectionVerdict(
+                        color=raw.get("color") or hsv_color,
+                        intact=bool(raw.get("intact", False)),
+                        confidence=float(raw.get("confidence", 0.0)),
+                        defect_reason=str(raw.get("defect_reason") or raw.get("reason") or ""),
+                        source=str(raw.get("source") or "forgis.defect"),
+                        latency_s=round(time.monotonic() - t0, 3),
+                        face=str(raw.get("face") or "unknown"),
+                        anomaly_score=raw.get("anomaly_score"),
+                        anomaly_threshold=raw.get("anomaly_threshold", raw.get("tau")),
+                        outline_ok=bool(raw.get("outline_ok", True)),
+                        explanation=str(raw.get("explanation") or ""),
+                    )
+                else:
+                    raise TypeError(f"Unexpected defect_fn return type: {type(raw).__name__}")
+            except Exception as exc:
+                base = InspectionVerdict(
+                    color=hsv_color,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason=f"forgis.defect error (fail-closed): {type(exc).__name__}",
+                    source="defect-error",
+                    latency_s=round(time.monotonic() - t0, 3),
+                    face="unknown",
+                    outline_ok=False,
+                )
+
+        if self.explainer is not None:
+            try:
+                exp = self.explainer.inspect(crop_bytes)
+                expl_text = exp.defect_reason or (
+                    f"Cosmos Reason: {exp.color or '?'} {'intact' if exp.intact else 'defect'} "
+                    f"({exp.confidence:.0%})"
+                )
+                if self.cosmos_has_vote and not exp.intact and exp.source == "cosmos-reason2":
+                    base = replace(
+                        base,
+                        intact=False,
+                        defect_reason=base.defect_reason or f"Cosmos Reason reject: {exp.defect_reason}",
+                        explanation=expl_text,
+                        latency_s=round(time.monotonic() - t0, 3),
+                    )
+                else:
+                    base = replace(
+                        base,
+                        explanation=expl_text,
+                        latency_s=round(time.monotonic() - t0, 3),
+                    )
+            except Exception as exc:
+                base = replace(base, explanation=f"explainer unavailable ({type(exc).__name__})")
+        return base
+
+
 class MockInspector:
     """Cycles through realistic Challenge 3 inspection verdicts for offline testing and UI demos."""
 
     DEFAULT_SCRIPT: tuple[InspectionVerdict, ...] = (
-        InspectionVerdict("blue", True, 0.96, "", "mock-cosmos", 0.35),
-        InspectionVerdict("black", False, 0.93, "missing clamp screw", "mock-cosmos", 0.42),
-        InspectionVerdict("black", True, 0.94, "", "mock-cosmos", 0.31),
-        InspectionVerdict("blue", True, 0.72, "glare near rail foot (uncertain)", "mock-cosmos", 0.39),
-        InspectionVerdict("beige", True, 0.95, "", "mock-cosmos", 0.33),
-        InspectionVerdict("blue", True, 0.97, "", "mock-cosmos", 0.29),
-        InspectionVerdict("blue", True, 0.96, "", "mock-cosmos", 0.30),  # tests quota-full SKIP
-        InspectionVerdict("black", False, 0.89, "unseen defect: cracked side wall", "mock-cosmos", 0.44),
-        InspectionVerdict("black", True, 0.95, "", "mock-cosmos", 0.32),
+        InspectionVerdict("blue", True, 0.96, "", "mock-defect", 0.12, face="open", anomaly_score=0.82,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Both M3 screws & rail feet intact."),
+        InspectionVerdict("black", False, 0.93, "missing clamp screw", "mock-defect", 0.14, face="open",
+                          anomaly_score=3.85, anomaly_threshold=2.4, outline_ok=True,
+                          explanation="Left clamp screw shaft appears empty."),
+        InspectionVerdict("black", True, 0.94, "", "mock-defect", 0.11, face="open", anomaly_score=0.91,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Housing & clamps intact."),
+        InspectionVerdict("blue", True, 0.95, "", "mock-defect", 0.10, face="closed", anomaly_score=0.75,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Closed wall up; skipping non-scarce."),
+        InspectionVerdict("beige", True, 0.95, "", "mock-defect", 0.13, face="open", anomaly_score=0.88,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Open side intact beige block."),
+        InspectionVerdict("blue", True, 0.97, "", "mock-defect", 0.10, face="open", anomaly_score=0.79,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Clean blue block."),
+        InspectionVerdict("blue", True, 0.96, "", "mock-defect", 0.10, face="open", anomaly_score=0.81,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Quota full -> skip."),
+        InspectionVerdict("black", False, 0.89, "unseen defect: snapped rail foot", "mock-defect", 0.15, face="open",
+                          anomaly_score=4.20, anomaly_threshold=2.4, outline_ok=False,
+                          explanation="Lower DIN-rail foot silhouette truncated."),
+        InspectionVerdict("black", True, 0.95, "", "mock-defect", 0.11, face="open", anomaly_score=0.95,
+                          anomaly_threshold=2.4, outline_ok=True, explanation="Intact black block completes kit."),
     )
 
     def __init__(self, script: Sequence[InspectionVerdict] | None = None, delay_s: float = 0.25) -> None:
