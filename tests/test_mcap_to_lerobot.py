@@ -88,3 +88,15 @@ def test_refuses_out_holding_episodes(tmp_path):
     else:
         raise AssertionError("expected a refusal")
     assert (tmp_path / "ep" / "episode.json").exists()
+
+
+def test_corrupt_frames_keep_count(tmp_path):
+    import subprocess
+    frames = [jpeg(i * 20) for i in range(10)]
+    frames[0], frames[4], frames[9] = b"garbage", frames[4][: len(frames[4]) // 2], b""
+    fixed, bad = m.patch_corrupt(frames)
+    assert bad == 3 and fixed[0] == frames[1] and fixed[9] == frames[8] and len(fixed) == 10
+    m.encode(frames, tmp_path / "v.mp4", 10, False)
+    n = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames",
+                        "-of", "csv=p=0", str(tmp_path / "v.mp4")], capture_output=True, text=True).stdout
+    assert int(n) == 10

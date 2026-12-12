@@ -94,9 +94,37 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, still_
     return None
 
 
+def decodable(jpeg: bytes) -> bool:
+    from PIL import Image
+
+    try:
+        Image.open(io.BytesIO(jpeg)).load()
+        return True
+    except Exception:
+        return False
+
+
+def patch_corrupt(frames: list[bytes]) -> tuple[list[bytes], int]:
+    """Swap undecodable JPEGs (e.g. GigE packet loss) for the nearest good frame, so the video keeps one frame per row."""
+    good = [i for i, f in enumerate(frames) if decodable(f)]
+    if not good:
+        raise ValueError("no decodable frames")
+    if len(good) == len(frames):
+        return frames, 0
+    out, k = [], 0
+    for i in range(len(frames)):
+        while k + 1 < len(good) and abs(good[k + 1] - i) <= abs(good[k] - i):
+            k += 1
+        out.append(frames[good[k]])
+    return out, len(frames) - len(good)
+
+
 def encode(frames: list[bytes], path: Path, fps: float, flip: bool) -> None:
     """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    frames, bad = patch_corrupt(frames)
+    if bad:
+        print(f"{path}: replaced {bad} corrupt frame(s) with neighbours")
     cmd = ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", f"{fps:g}", "-c:v", "mjpeg",
            "-i", "-"]
     if flip:
