@@ -62,6 +62,9 @@ CANON = (160, 120)  # aligned block crop (w, h), long axis horizontal
 TPL = (80, 60)  # template size (w, h)
 CELL = 10  # template grid cell, px (8 x 6 cells)
 NEUTRAL = (128, 128, 128)
+MAX_BLOB_ASPECT = 2.2  # a candidate blob longer than this x its width is a shadow along a wall, not a block
+SQUARE_ASPECT = 1.15  # min-area rect closer to square than this: align it in all four 90-degree turns
+SPLIT_MIN_Z = 2.5  # unlabelled data: two face clusters must be at least this far apart to count as open/closed
 MIN_GOOD_PER_KEY = 3  # fewer good images than this for a colour+face -> no model for it (fail closed)
 CROP_FRAC = 0.65  # CompositeInspector's centre crop; `fit` applies the same to full frames
 TAU_MARGIN = 1.3  # tau = margin x the worst leave-one-out score of the good images (1.3: synthetic sweep) ...
@@ -122,6 +125,12 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
             mom = cv2.moments(cnt)
             if mom["m00"] <= 0:
                 continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            if bx <= 1 or by <= 1 or bx + bw >= w - 1 or by + bh >= h - 1:
+                continue  # touches the crop's edge: a wall shadow or the gripper, never the centred target
+            (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+            if max(rw, rh) > MAX_BLOB_ASPECT * max(1.0, min(rw, rh)):
+                continue  # long and thin: a shadow along a wall (blocks are <= 1.3:1)
             cx, cy = mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]
             d = math.hypot(cx - cx0, cy - cy0)
             if d > max_center_dist_frac * min(w, h):
@@ -135,9 +144,12 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
     cv2.drawContours(sil, [cnt], -1, 255, thickness=cv2.FILLED)
     inside = sil > 0
     n = max(1, int(np.count_nonzero(inside)))
-    share = {c: float(np.count_nonzero(m & inside)) / n for c, m in masks.items()}
-    other = max((v for c, v in share.items() if c != color), default=0.0)
-    color_conf = float(np.clip(share[color] / max(1e-6, share[color] + other), 0.0, 1.0))
+    own = masks[color] & inside
+    share = float(np.count_nonzero(own)) / n
+    # pixels another colour claims that this one doesn't: the masks overlap (dark blue is also "black"), and
+    # counting the overlap against the block capped good blue/black below the gate's 0.85 (Yubo's review)
+    other = max((float(np.count_nonzero(m & inside & ~own)) / n for c, m in masks.items() if c != color), default=0.0)
+    color_conf = float(np.clip(share / max(1e-6, share + other), 0.0, 1.0))
     mom = cv2.moments(cnt)
     center = (mom["m10"] / mom["m00"], mom["m01"] / mom["m00"])
     return Block(color, color_conf, cnt, sil, center, cv2.minAreaRect(cnt))
@@ -168,11 +180,23 @@ class Aligned:
 
 
 def align(bgr: np.ndarray, block: Block) -> list[Aligned]:
-    """The block rotated so its long axis is horizontal and resized to a fixed size, in both 180-degree turns."""
+    """The block rotated so its long axis is horizontal and resized to a fixed size, in both 180-degree turns; a
+    near-square block (the beige WTN 4, 40.7 x 40.9 mm) has no long axis, so all four 90-degree turns."""
     (cx, cy), (rw, rh), angle = block.rect
     if rw < rh:
         angle += 90.0
         rw, rh = rh, rw
+    turns = [(angle, rw, rh)]
+    if rw <= SQUARE_ASPECT * max(1.0, rh):
+        side = max(rw, rh)
+        turns = [(angle, side, side), (angle + 90.0, side, side)]
+    out: list[Aligned] = []
+    for ang, tw, th in turns:
+        out.extend(_align_at(bgr, block, cx, cy, ang, tw, th))
+    return out
+
+
+def _align_at(bgr: np.ndarray, block: Block, cx: float, cy: float, angle: float, rw: float, rh: float) -> list[Aligned]:
     h, w = bgr.shape[:2]
     M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
     rot = cv2.warpAffine(bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=NEUTRAL)
@@ -408,6 +432,14 @@ def read_crop(path: Path, full_frame: bool | None = None) -> np.ndarray | None:
     return img
 
 
+def _clear_split(z: np.ndarray, lab: np.ndarray, c: np.ndarray) -> bool:
+    """A 2-means split is a real open/closed split only if both groups have >= 2 images and their centres are
+    >= SPLIT_MIN_Z apart (standardized units). Otherwise all one face: the hover log carries no face labels, and
+    splitting one face in two made fake open/closed models (Yubo's review)."""
+    return bool(min(np.count_nonzero(lab == 0), np.count_nonzero(lab == 1)) >= 2
+                and float(np.linalg.norm(c[1] - c[0])) >= SPLIT_MIN_Z)
+
+
 def _two_means(z: np.ndarray, iters: int = 20) -> tuple[np.ndarray, np.ndarray]:
     """Split standardized face features into two clusters; centre 1 is the one with more edges (open)."""
     order = np.argsort(z[:, 1])
@@ -421,6 +453,12 @@ def _two_means(z: np.ndarray, iters: int = 20) -> tuple[np.ndarray, np.ndarray]:
     if c[0][1] > c[1][1]:
         c, lab = c[::-1].copy(), 1 - lab
     return lab, c
+
+
+def _robust_max(v: Sequence[float]) -> float:
+    """The second-worst leave-one-out score once there are >= 4 (else the worst): one mislabelled good image
+    (a defective block in the good set) can't then open its whole defect class (Yubo's review)."""
+    return float(sorted(v)[-2]) if len(v) >= 4 else float(max(v))
 
 
 def _fit_key(key: str, alis_list: list[list[Aligned]], groups: Sequence[str] | None = None
@@ -451,7 +489,7 @@ def _fit_key(key: str, alis_list: list[list[Aligned]], groups: Sequence[str] | N
             loo["outline"].append(t2.outline(a))
             loo["appearance"].append(t2.appearance(a))
             loo["features"].append(_feature_score(s2, key, a))
-    tau = {k: max(TAU_MARGIN * max(v), TAU_FLOOR[k]) for k, v in loo.items()}
+    tau = {k: max(TAU_MARGIN * _robust_max(v), TAU_FLOOR[k]) for k, v in loo.items()}
     m = scorer.models[key]
     entry = {"count": len(chosen), "tau": tau, "template": tpl.to_json(),
              "features": {"mean": m["mean"].tolist(), "std": m["std"].tolist()}}
@@ -491,7 +529,7 @@ def fit(samples: Sequence[Sample]) -> tuple[dict[str, Any], list[str]]:
                 cen = {f: z[[j for j, lf in enumerate(labelled) if lf == f]].mean(0) for f in FACES}
             else:
                 how += f" (only {labelled[0]}: no face model, defaults classify at run time)"
-        elif len(idx) >= 4:
+        elif len(idx) >= 4 and _clear_split(z, *_two_means(z)):
             lab, c = _two_means(z)
             cen = {"closed": c[0], "open": c[1]}
             assign, how = ["open" if k == 1 else "closed" for k in lab], "2-means (more edges = open)"
