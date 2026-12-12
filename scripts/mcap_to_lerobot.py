@@ -497,7 +497,12 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         state = np.column_stack([steps["joints"], g])
         action = np.column_stack([next_joints, g_next])
         stage1_prompt, stage2_prompt = task_prompts(info.get("task"))
-        log = skill_log(folder, info, skill_logs)
+        try:
+            log = skill_log(folder, info, skill_logs)
+        except ValueError:
+            if split:
+                raise
+            log = []  # only consulted for a stage-1-only check here; the task JSON still applies
         stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
         logged1 = [entry["prompt"] for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
         # a stage-1-only demo (task JSON with "stage1" and no "stage2", no stage-2 skill): one segment, its own prompt
