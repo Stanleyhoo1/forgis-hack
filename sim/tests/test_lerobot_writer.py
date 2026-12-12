@@ -23,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from forgis.camera_view import apply_view, load_views
 from sim.twin import lerobot_writer as lw
 
 REPO = Path(__file__).resolve().parents[2]
@@ -144,6 +145,7 @@ def test_read_back_columns(sim_ds, episodes):
 
 
 def test_read_back_videos(sim_ds, episodes):
+    views = load_views()
     for k, e in enumerate(episodes):
         n = len(e["cam2"])
         for cam in ("cam1", "cam2"):
@@ -156,9 +158,10 @@ def test_read_back_videos(sim_ds, episodes):
             assert video.shape == (n, 480, 640, 3)
             sent = np.array([lw.dataset_frame(f) for f in e[cam]])
             upright = sent[:, ::-1, ::-1] if cam == "cam1" else sent
-            assert psnr(video, upright) > 30, cam
+            expected = np.array([apply_view(f, views[cam]) for f in upright]) if cam in views else upright
+            assert psnr(video, expected) > 30, cam
             if cam == "cam1":
-                assert psnr(video, sent) < psnr(video, upright) - 10  # turned 180 degrees, as PR #1 --flip cam1
+                assert psnr(video, sent) < psnr(video, expected) - 10  # turned 180 degrees + cropped as PR #7
     first = decode(sim_ds / "videos/chunk-000/observation.images.cam2/episode_000000.mp4")[0]
     assert first[480 // 10 + 20:480 // 4 - 20, 640 // 10 + 20:640 // 5 - 10].min() > 200  # the square, top left
 
@@ -243,12 +246,16 @@ def test_same_dataset_as_pr1(tmp_path, monkeypatch, sim_ds, episodes):
     monkeypatch.setattr(m, "read", lambda folder, fps=None: steps[Path(folder).name])
     real = tmp_path / "pr1"
     options = {"skip_s": 0.0} if "skip_s" in inspect.signature(m.convert).parameters else {}  # sim has no settling
+    if "views" in inspect.signature(m.convert).parameters:
+        options["views"] = load_views()
     report = m.convert(m.episode_folders([str(tmp_path / "in")]), real, split=False, flip={"cam1"}, **options)
     assert report["written"] == 2
 
     # meta: the same files (ours adds GR00T's stats) and contents, but for our "source" tags
     assert {p.name for p in (sim_ds / "meta").iterdir()} == \
         {p.name for p in (real / "meta").iterdir()} | {"stats.json", "relative_stats.json"}
+    if (real / "meta/camera_views.json").is_file():
+        assert meta(sim_ds, "camera_views.json") == meta(real, "camera_views.json")
     ours = meta(sim_ds, "info.json")
     assert ours.pop("source") == "sim" and ours.pop("sim")
     assert ours == meta(real, "info.json")
@@ -355,3 +362,24 @@ def test_frame_sizes_and_cell_yaml():
     s = lw._settings(None)  # sim/cell.yaml as it stands
     assert s["fps"] == 15.0 and s["size"] == {"cam2": (640, 480), "cam1": (640, 480)} and s["flip"] == ["cam1"]
     assert s["widths"] == (0.1384, 0.0148)
+
+
+def test_camera_views_crop_guards_and_no_crop(tmp_path, episodes):
+    """Default applies config/cameras.json (requires flip when needs_flip); views={} disables crop; resume checks match."""
+    e = episodes[0]
+    with pytest.raises(ValueError, match="upright frame"):
+        lw.EpisodeWriter(tmp_path / "no_flip", CFG, flip=[])
+
+    # views={} writes uncropped upright frames and empty camera_views.json
+    uncropped = tmp_path / "uncropped"
+    w = lw.EpisodeWriter(uncropped, CFG, views={})
+    w.add_episode(e["cam1"], e["cam2"], e["joints"], e["gripper"], PROMPT)
+    w.finalize()
+    assert meta(uncropped, "camera_views.json") == {}
+    sent = np.array([lw.dataset_frame(f) for f in e["cam1"]])
+    assert psnr(decode(uncropped / "videos/chunk-000/observation.images.cam1/episode_000000.mp4"),
+                sent[:, ::-1, ::-1]) > 30
+
+    # resuming with different views is refused
+    with pytest.raises(ValueError, match="camera views"):
+        lw.EpisodeWriter(uncropped, CFG)

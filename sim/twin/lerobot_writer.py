@@ -56,6 +56,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from forgis.camera_view import View, crop_box, ffmpeg_filter, load_views
+
 # ---- vendored from PR #1: origin/pr/1:scripts/mcap_to_lerobot.py as of 438ffec, unchanged ----
 CHUNK = 1000
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"]
@@ -150,13 +152,14 @@ def mend_distinct(frames: list[bytes]) -> tuple[list[bytes | None], int, int]:
     return out, out.count(None), torn
 
 
-def encode(frames: list[bytes], path: Path, fps: float, flip: bool) -> None:
-    """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip."""
+def encode(frames: list[bytes], path: Path, fps: float, flip: bool, crop: str | None = None) -> None:
+    """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip, then cropped by an ffmpeg crop filter."""
     path.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", f"{fps:g}", "-c:v", "mjpeg",
            "-i", "-"]
-    if flip:
-        cmd += ["-vf", "hflip,vflip"]
+    filters = (["hflip,vflip"] if flip else []) + ([crop] if crop else [])
+    if filters:
+        cmd += ["-vf", ",".join(filters)]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", "-g", "15", str(path)]
     subprocess.run(cmd, input=b"".join(frames), check=True)
 
@@ -301,9 +304,11 @@ class EpisodeWriter:
 
     def __init__(self, root: str | Path, cfg: dict | None = None, *, overwrite: bool = False,
                  cam1_fill: str = "black", flip: Sequence[str] | None = None,
+                 views: dict[str, View] | None = None,
                  gripper_action: str = "commanded", jpeg_quality: int = JPEG_QUALITY) -> None:
         """cfg: sim/cell.yaml as a dict (None: load it). flip: cameras to turn 180 degrees (default: those with
-        cameras.<cam>.image_rotated_180, i.e. cam1, as pipeline.sh / train_groot.sh's --flip cam1)."""
+        cameras.<cam>.image_rotated_180, i.e. cam1, as pipeline.sh / train_groot.sh's --flip cam1).
+        views: camera crops (None: load config/cameras.json; {}: no cropping)."""
         if cam1_fill not in ("black", "omit"):
             raise ValueError(f"cam1_fill {cam1_fill!r}: 'black' or 'omit'")
         if gripper_action not in ("commanded", "measured"):
@@ -314,6 +319,11 @@ class EpisodeWriter:
         self.fps: float = s["fps"]
         self.sizes: dict[str, tuple[int, int]] = s["size"]
         self.flip: set[str] = set(s["flip"] if flip is None else flip)
+        self.views: dict[str, View] = load_views() if views is None else dict(views)
+        for cam, view in self.views.items():
+            if view.needs_flip and cam not in self.flip:
+                raise ValueError(f"{cam}'s crop (config/cameras.json) is defined on the upright frame: "
+                                 f"include {cam} in flip, or pass views={{}}")
         for cam, size in self.sizes.items():
             if size != DATASET_SIZE:
                 warnings.warn(f"{cam} stored at {size[0]} x {size[1]}: the real episodes are "
@@ -354,6 +364,12 @@ class EpisodeWriter:
                     raise ValueError(f"{self.out}: {cam} is {w} x {h}, this writer {self.sizes[cam]}")
                 self.cameras[cam] = list(feature["shape"])
         meta = self.out / "meta"
+        views_path = meta / "camera_views.json"
+        if views_path.is_file():
+            existing_views = json.loads(views_path.read_text())
+            expected_views = self._camera_views_meta()
+            if existing_views != expected_views:
+                raise ValueError(f"{self.out}: camera views {existing_views}, this writer {expected_views}")
         self.episodes = [json.loads(line) for line in (meta / "episodes.jsonl").read_text().splitlines() if line]
         for line in (meta / "tasks.jsonl").read_text().splitlines():
             if line:
@@ -442,9 +458,12 @@ class EpisodeWriter:
             jpegs, bad, torn = patch_corrupt(jpegs)
             if bad or torn:
                 print(f"{source} {cam}: {bad} corrupt frame(s) replaced, {torn} torn of {len(jpegs)} mended from neighbours")
-            self.cameras.setdefault(cam, image_shape(jpegs[0]))
+            shape = image_shape(jpegs[0])
+            self.cameras.setdefault(cam, shape)
             key = f"observation.images.{cam}"
-            encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip)
+            crop = ffmpeg_filter(self.views[cam], shape[1], shape[0]) if cam in self.views else None
+            encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip,
+                   crop)
         table = pd.DataFrame({
             "observation.state": list(state.astype(np.float32)),
             "action": list(action.astype(np.float32)),
@@ -462,10 +481,18 @@ class EpisodeWriter:
         self.episodes.append({"episode_index": index, "tasks": [text], "length": n, "source": source})
         self.frames += n
 
+    def _camera_views_meta(self) -> dict[str, dict]:
+        return {
+            cam: {"crop": list(view.crop), "flipped": cam in self.flip,
+                  "box_px": list(crop_box(view, self.cameras[cam][1], self.cameras[cam][0]))}
+            for cam, view in self.views.items() if cam in self.cameras
+        }
+
     def _write_meta(self) -> None:
         """PR #1's Writer.finish(), plus info.json's "source": "sim" and "sim" (how the frames were made)."""
         meta = self.out / "meta"
         meta.mkdir(parents=True, exist_ok=True)
+        (meta / "camera_views.json").write_text(json.dumps(self._camera_views_meta(), indent=2))
         names = JOINTS + ["gripper"]
         features = {
             f"observation.images.{cam}": {

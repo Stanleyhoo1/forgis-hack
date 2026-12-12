@@ -20,6 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from forgis.camera_view import View, load_views  # noqa: E402
 from sim.isaac import episode_io as io  # noqa: E402
 from sim.twin import model as M  # noqa: E402
 
@@ -30,13 +31,14 @@ def source_tag(meta: dict) -> str:
 
 
 def convert(frames_root: str | Path, dataset_root: str | Path, cfg: dict | None = None, overwrite: bool = False,
-            cam1_fill: str = "black", limit: int | None = None, log: Callable[[str], None] = print) -> dict:
+            cam1_fill: str = "black", limit: int | None = None, views: dict[str, View] | None = None,
+            log: Callable[[str], None] = print) -> dict:
     """Add every complete hand-off episode not yet in the dataset; finalize; returns the writer's counts plus
     "added" and "problems" (check_dataset)."""
     from sim.twin.lerobot_writer import EpisodeWriter, check_dataset
 
     cfg = cfg if cfg is not None else M.load_config()
-    writer = EpisodeWriter(dataset_root, cfg, overwrite=overwrite, cam1_fill=cam1_fill)
+    writer = EpisodeWriter(dataset_root, cfg, overwrite=overwrite, cam1_fill=cam1_fill, views=views)
     have = {e.get("source") for e in writer.episodes}
     added = 0
     for index in io.done_indices(frames_root):
@@ -68,12 +70,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cam1-fill", choices=("black", "omit"), default="black",
                    help="episodes without cam1 frames: black front view, or no front video (wrist-only config)")
     p.add_argument("--limit", type=int, default=None, help="add at most this many episodes")
+    p.add_argument("--cameras-config", type=Path, default=None,
+                   help="camera views to crop to (default config/cameras.json)")
+    p.add_argument("--no-crop", action="store_true", help="keep every camera's full frame")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    out = convert(args.frames, args.dataset, M.load_config(args.config), args.overwrite, args.cam1_fill, args.limit)
+    views = {} if args.no_crop else load_views(args.cameras_config)
+    out = convert(args.frames, args.dataset, M.load_config(args.config), args.overwrite, args.cam1_fill, args.limit,
+                  views=views)
     return 1 if out["problems"] else 0
 
 
