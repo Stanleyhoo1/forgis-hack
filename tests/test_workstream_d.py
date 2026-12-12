@@ -1857,8 +1857,11 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
 
         # 2. Live FallbackPolicyRunner: IK fallback succeeds from real grasp_z (+5 mm tips) AND over real reject_above!
         ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
         gz_blue = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)
-        grasp_quat, ok_q, _ = fb.select_grasp_quat(cx, cy, gz_blue, sa_quat, opening_mm=60.5)
+        grasp_quat, ok_q, _ = fb.select_grasp_quat(
+            cx, cy, gz_blue, sa_quat, opening_mm=60.5, current_wrist3_rad=float(q_sa[5])
+        )
         self.assertTrue(ok_q)
         q_seed = np.radians([-130.7, -90.2, 125.1, -125.2, -89.9, -40.5])
         q_at_grasp = solve_pose_ik(q_seed, [cx, cy, gz_blue] + grasp_quat, max_joint_jump_rad=float(np.pi))
@@ -1931,7 +1934,6 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
 
         # (c) Full run_stage2(REJECT) starting from source_above yaw -> Y-aligned approach/descent/lift ->
         #     release descent & post-release lift over real reject_above (x = +0.5433 m) with EVERY move_l refused!
-        q_sa = np.radians(poses["source_above"]["joints_deg"])
         cell_full = _RealConfigIKCell(q_sa)
         fb_full = FallbackPolicyRunner(cell=cell_full, estop_cell=cell_full, floor=fc, gripper_calib=gc, dry_run_motions=False)
         fb_full._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_full.h_c_m])
@@ -1941,8 +1943,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             cell_full.q = q_rej.copy()
             return {"final_deg": np.degrees(q_rej).tolist()}
 
-        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
-                mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home):
+        with mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home):
             res = fb_full.run_stage2("reject defective blue block", RouteDecision.REJECT, threading.Event(), expected_color="blue")
         self.assertTrue(res.ok, res.reason)
         # All 4 source-bin moves (approach, pre-descent, guarded descent, post-grasp lift) used the exact same Y-aligned quat
@@ -1953,6 +1954,93 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         # Release descent + post-release lift over real reject_above (x=+0.5433 m) both ran via IK fallback & returned up
         self.assertAlmostEqual(float(fk.fk(cell_full.q)[0, 3]), float(fk.fk(q_rej)[0, 3]), places=3)
         self.assertAlmostEqual(float(fk.fk(cell_full.q)[2, 3]), float(fk.fk(q_rej)[2, 3]), places=3)
+
+    def test_wrist3_nearest_to_home_yaw_branch_and_200_deg_cable_wrap_guard(self) -> None:
+        from forgis import cell as cellmod
+        from forgis.fallback_pick import quat_xyzw_to_rotmat
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        sb = fc.source_bin
+        cx = 0.5 * (sb.x_min + sb.x_max)
+        cy = 0.5 * (sb.y_min + sb.y_max)
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        gz = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)
+
+        # Base orientation straight down with tool_x along +X (R = diag(1, -1, -1)):
+        # R @ Rz(+90 deg) -> tool_x = (0, -1, 0); R @ Rz(-90 deg) -> tool_x = (0, +1, 0).
+        down_x = [1.0, 0.0, 0.0, 0.0]
+
+        # When current wrist_3 = +100 deg (above home -44.93 deg):
+        #   +90 deg -> +190 deg (234.9 deg from home -> exceeds ±180 deg, rejected!)
+        #   -90 deg -> +10 deg (54.9 deg from home -> chosen, unwinding toward home!)
+        q_unwind_neg, ok_neg, _ = fb.select_grasp_quat(
+            cx, cy, gz, down_x, opening_mm=60.5,
+            current_wrist3_rad=float(np.radians(100.0)),
+            home_wrist3_deg=-44.93,
+        )
+        self.assertTrue(ok_neg)
+        R_neg = quat_xyzw_to_rotmat(*q_unwind_neg)
+        # Rz(-90 deg) maps tool_x from (+1,0,0) -> (0, +1, 0)
+        self.assertGreater(float(R_neg[1, 0]), 0.99)
+
+        # When current wrist_3 = -100 deg (below home -44.93 deg):
+        #   +90 deg -> -10 deg (34.9 deg from home -> chosen over -90 deg -> -190 deg = 145.1 deg from home!)
+        q_unwind_pos, ok_pos, _ = fb.select_grasp_quat(
+            cx, cy, gz, down_x, opening_mm=60.5,
+            current_wrist3_rad=float(np.radians(-100.0)),
+            home_wrist3_deg=-44.93,
+        )
+        self.assertTrue(ok_pos)
+        R_pos = quat_xyzw_to_rotmat(*q_unwind_pos)
+        # Rz(+90 deg) maps tool_x from (+1,0,0) -> (0, -1, 0)
+        self.assertLess(float(R_pos[1, 0]), -0.99)
+
+        # Live cycle/pick guard: |wrist_3 - home_wrist3| > 200 deg refuses BEFORE sending any command!
+        wound_q = np.radians([-130.0, -104.0, 106.0, -92.5, -92.4, 200.0])  # 244.9 deg from -44.93 deg (> 200 deg)
+
+        class _WoundCell:
+            def __init__(self) -> None:
+                self.moved = False
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "position": wound_q.tolist(),
+                    "tcp_pose": [cx, cy, 0.35, 1.0, 0.0, 0.0, 0.0],
+                    "moving": False,
+                }
+
+            def move_l(self, *_a, **_kw):
+                self.moved = True
+                raise AssertionError("move_l must not be called when wrist_3 > 200 deg from home")
+
+            def move_j(self, *_a, **_kw):
+                self.moved = True
+                raise AssertionError("move_j must not be called when wrist_3 > 200 deg from home")
+
+            def gripper_move(self, *_a, **_kw):
+                self.moved = True
+                raise AssertionError("gripper_move must not be called when wrist_3 > 200 deg from home")
+
+        c_wound = _WoundCell()
+        fb_live = FallbackPolicyRunner(cell=c_wound, estop_cell=c_wound, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        self.assertIsNotNone(fb_live.check_wrist3_cable_guard(c_wound.state()))
+
+        with mock.patch.object(cellmod, "load_pose", return_value=[-134.89, -110.01, 105.48, -85.73, -89.86, -44.93]):
+            r1 = fb_live.run_stage1("approach blue", threading.Event())
+        self.assertFalse(r1.ok)
+        self.assertEqual(r1.error_kind, "wrist3_cable_wrap")
+        self.assertIn("unwind wrist_3", r1.reason)
+        self.assertFalse(c_wound.moved)
+
+        fb_live._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_live.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", return_value=[-134.89, -110.01, 105.48, -85.73, -89.86, -44.93]):
+            r2 = fb_live.run_stage2("pick blue", RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertFalse(r2.ok)
+        self.assertEqual(r2.error_kind, "wrist3_cable_wrap")
+        self.assertIn("unwind wrist_3", r2.reason)
+        self.assertFalse(c_wound.moved)
 
 
 if __name__ == "__main__":

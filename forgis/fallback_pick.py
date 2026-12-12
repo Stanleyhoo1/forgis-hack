@@ -71,6 +71,24 @@ FLAT_GRASP_WIDTH_WTN4_MM = 40.9     # Wieland WTN 4 (grey, gray)
 DEFAULT_FLAT_GRASP_WIDTH_MM = FLAT_GRASP_WIDTH_RS_PRO_MM  # safe default for unknown / beige
 MAX_CALIBRATED_RULER_GAP_MM = 67.0  # widest calibrated ruler gap in config/gripper.json (0.090 m command)
 
+# wrist_3 cable-wrap protection (cam2 + 2F-140 cables; matches scripts/jog_home.py unwind_wrist3).
+DEFAULT_HOME_WRIST3_DEG = -44.93    # fallback when config/poses.json is unavailable
+MAX_WRIST3_GRASP_FROM_HOME_DEG = 180.0
+MAX_WRIST3_FROM_HOME_DEG = 200.0
+
+
+def _load_home_wrist3_deg() -> float:
+    """Return home pose's wrist_3 angle (deg) from config/poses.json (fallback -44.93 deg)."""
+    try:
+        from forgis.cell import load_pose
+
+        joints = load_pose("home")
+        if len(joints) >= 6 and math.isfinite(float(joints[5])):
+            return float(joints[5])
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_HOME_WRIST3_DEG
+
 FLAT_GRASP_WIDTH_BY_COLOR_MM: dict[str, float] = {
     "blue": FLAT_GRASP_WIDTH_RS_PRO_MM,
     "black": FLAT_GRASP_WIDTH_RS_PRO_MM,
@@ -1324,6 +1342,35 @@ class FallbackPolicyRunner:
         )
         return True, margin, reason
 
+    def check_wrist3_cable_guard(
+        self,
+        state_or_joints: dict | Sequence[float] | float | None,
+        *,
+        max_offset_deg: float = MAX_WRIST3_FROM_HOME_DEG,
+        home_wrist3_deg: float | None = None,
+    ) -> str | None:
+        """Refuse if current wrist_3 is > `max_offset_deg` (default 200 deg) from home's wrist_3 (cable wrap guard)."""
+        w3_rad: float | None = None
+        if isinstance(state_or_joints, dict):
+            pos = state_or_joints.get("position")
+            if isinstance(pos, (list, tuple, np.ndarray)) and len(pos) >= 6:
+                w3_rad = float(pos[5])
+        elif isinstance(state_or_joints, (int, float)) and not isinstance(state_or_joints, bool):
+            w3_rad = float(state_or_joints)
+        elif isinstance(state_or_joints, (list, tuple, np.ndarray)) and len(state_or_joints) >= 6:
+            w3_rad = float(state_or_joints[5])
+        if w3_rad is None or not math.isfinite(w3_rad):
+            return None
+        home_deg = _load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)
+        w3_deg = math.degrees(w3_rad)
+        offset_deg = abs(w3_deg - home_deg)
+        if offset_deg > float(max_offset_deg):
+            return (
+                f"refused: wrist_3={w3_deg:+.1f} deg is {offset_deg:.1f} deg from home "
+                f"({home_deg:+.1f} deg, max {float(max_offset_deg):g} deg): unwind wrist_3 first"
+            )
+        return None
+
     def select_grasp_quat(
         self,
         x: float,
@@ -1334,14 +1381,17 @@ class FallbackPolicyRunner:
         opening_mm: float | None = None,
         color: str | None = None,
         block_angle_deg: float | None = None,
+        current_wrist3_rad: float | None = None,
+        home_wrist3_deg: float | None = None,
     ) -> tuple[list[float], bool, str]:
         """Choose a `wrist_3` yaw around tool Z maximizing `check_bin_wall_clearance` margin at full pre-open width.
 
         Preserves `base_quat`'s tool-Z axis (and thus tilt angle <= `MAX_WALL_TILT_DEG = 10 deg`). Evaluates
         `[0 deg, +90 deg, -90 deg]`, exact alignment of `tool_x` (jaw-closing axis) with `source_bin`'s longer
-        horizontal axis (Y on the real 230.9 x 334.4 mm bin), and optional block-short-axis yaw. Returns
-        `(best_quat, ok, reason)`. Fails closed (returns `(base_quat, False, reason)`) if no yaw clears the walls
-        or if tilt exceeds `MAX_WALL_TILT_DEG`.
+        horizontal axis (Y on the real 230.9 x 334.4 mm bin), and optional block-short-axis yaw. When
+        `current_wrist3_rad` is supplied, enforces `|wrist_3 - home_wrist3| <= 180 deg` (avoiding one-directional
+        cable wind-up) and breaks symmetric yaw ties in favour of the branch closest to `home`'s `wrist_3`.
+        Returns `(best_quat, ok, reason)`. Fails closed if no yaw clears the walls or tilt > `MAX_WALL_TILT_DEG`.
         """
         q_base_arr = np.asarray([float(v) for v in base_quat], dtype=float)
         q_norm = float(np.linalg.norm(q_base_arr))
@@ -1367,13 +1417,35 @@ class FallbackPolicyRunner:
             ang = math.radians(float(block_angle_deg))
             deltas.extend([_wrap_pi(ang + math.pi / 2.0), _wrap_pi(ang - math.pi / 2.0)])
 
+        use_home = current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad))
+        home_deg = (_load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)) if use_home else 0.0
+        cur_w3_deg = math.degrees(float(current_wrist3_rad)) if use_home else 0.0
+        cur_dist_home = abs(cur_w3_deg - home_deg) if use_home else 0.0
+
         best_quat: list[float] | None = None
         best_margin = -float("inf")
+        best_tie = float("inf")
         best_abs_delta = float("inf")
         best_reason = ""
         base_reason = ""
 
         for idx, delta in enumerate(deltas):
+            if use_home:
+                # On UR12e_2, R_base @ Rz(+delta) corresponds to q[5] += delta.
+                pred_w3_deg = cur_w3_deg + math.degrees(delta)
+                dist_home = abs(pred_w3_deg - home_deg)
+                # Keep predicted wrist_3 within ±180 deg of home (or strictly unwinding if already outside).
+                if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
+                    if idx == 0:
+                        base_reason = (
+                            f"wrist_3 {pred_w3_deg:+.1f} deg exceeds ±{MAX_WRIST3_GRASP_FROM_HOME_DEG:g} deg "
+                            f"from home ({home_deg:+.1f} deg)"
+                        )
+                    continue
+                tie_metric = dist_home
+            else:
+                tie_metric = abs(delta)
+
             c, s = math.cos(delta), math.sin(delta)
             Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
             R_c = R_base @ Rz
@@ -1389,14 +1461,18 @@ class FallbackPolicyRunner:
             if not ok:
                 continue
             abs_d = abs(delta)
-            # Maximize wall margin; break near-ties (<= 1 mm) in favour of smaller wrist_3 rotation.
+            # Maximize wall margin; break near-ties (<= 1 mm) by closest wrist_3 to home (or smallest spin).
             if (
                 best_quat is None
                 or margin > best_margin + 1e-3
-                or (abs(margin - best_margin) <= 1e-3 and abs_d < best_abs_delta)
+                or (
+                    abs(margin - best_margin) <= 1e-3
+                    and (tie_metric < best_tie - 1e-3 or (abs(tie_metric - best_tie) <= 1e-3 and abs_d < best_abs_delta))
+                )
             ):
                 best_quat = q_list
                 best_margin = margin
+                best_tie = tie_metric
                 best_abs_delta = abs_d
                 best_reason = reason
 
@@ -1799,6 +1875,12 @@ class FallbackPolicyRunner:
             # Refuse to run without an explicit source_above pose (never silently use home!).
             if not self.dry_run_motions:
                 load_pose(self.source_pose)
+                if self.cell is not None:
+                    w3_err = self.check_wrist3_cable_guard(self.cell.state())
+                    if w3_err:
+                        return StageResult(
+                            ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                        )
             self._move_pose(self.source_pose, stop_event=stop_event)
             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                 return StageResult(ok=False, reason="stopped before scan", error_kind="stopped",
@@ -1813,6 +1895,11 @@ class FallbackPolicyRunner:
             raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
             # Restrict detections strictly to hits inside source_bin + wall clearance BEFORE tracking prev_detections
             # (so blocks placed in the kit/reject bin can NEVER count as 'newly appeared' on the next survey!).
+            cur_w3 = (
+                float(st["position"][5])
+                if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+                else None
+            )
             in_bin: list[tuple[BlockDetection, np.ndarray]] = []
             for cand in raw_dets:
                 proj = self.calib.pixel_to_plane_base(
@@ -1828,6 +1915,7 @@ class FallbackPolicyRunner:
                     st["tcp_pose"][3:7],
                     opening_mm=cand_open_mm,
                     block_angle_deg=cand.angle_deg,
+                    current_wrist3_rad=cur_w3,
                 )
                 if not wall_ok:
                     continue
@@ -1877,12 +1965,18 @@ class FallbackPolicyRunner:
                     )
                     if refined is None or not self.workspace.contains(refined):
                         continue
+                    cur_w3_h = (
+                        float(st_h["position"][5])
+                        if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
+                        else None
+                    )
                     ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]), width_mm=chosen_w_mm)
                     _, ref_wall_ok, _ = self.select_grasp_quat(
                         float(refined[0]), float(refined[1]), ref_z,
                         st_h["tcp_pose"][3:7],
                         opening_mm=chosen_open_mm,
                         block_angle_deg=det.angle_deg,
+                        current_wrist3_rad=cur_w3_h,
                     )
                     if not ref_wall_ok:
                         continue
@@ -1947,6 +2041,11 @@ class FallbackPolicyRunner:
             )
             if proj is None or not self.workspace.contains(proj):
                 continue
+            cur_w3_acq = (
+                float(st_h["position"][5])
+                if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
+                else None
+            )
             det_w_mm = self.grasp_width_mm_for_color(det.color)
             det_open_mm = self.preopen_actual_mm(det.color)
             gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=det_w_mm)
@@ -1955,6 +2054,7 @@ class FallbackPolicyRunner:
                 st_h["tcp_pose"][3:7],
                 opening_mm=det_open_mm,
                 block_angle_deg=det.angle_deg,
+                current_wrist3_rad=cur_w3_acq,
             )
             if not wall_ok:
                 continue
@@ -2010,7 +2110,18 @@ class FallbackPolicyRunner:
                 err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
                 return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
                                    elapsed_s=time.monotonic() - t0)
+            if not self.dry_run_motions:
+                w3_err = self.check_wrist3_cable_guard(st)
+                if w3_err:
+                    return StageResult(
+                        ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                    )
             quat = list(st["tcp_pose"][3:])
+            cur_w3_s2 = (
+                float(st["position"][5])
+                if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+                else None
+            )
 
             target_color = expected_color or (self._target_candidate.color if self._target_candidate is not None else None)
             grasp_w_mm = self.grasp_width_mm_for_color(target_color)
@@ -2022,7 +2133,8 @@ class FallbackPolicyRunner:
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
-            # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg).
+            # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg
+            # and keeps wrist_3 nearest to home within ±180 deg to avoid cable wind-up).
             block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
             grasp_quat, _, _ = self.select_grasp_quat(
                 float(hit[0]),
@@ -2031,6 +2143,7 @@ class FallbackPolicyRunner:
                 quat,
                 opening_mm=preopen_mm,
                 block_angle_deg=block_angle,
+                current_wrist3_rad=cur_w3_s2,
             )
 
             # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6)
