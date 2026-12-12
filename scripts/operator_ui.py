@@ -34,6 +34,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-confidence", type=float, default=0.85, help="recall-biased intact confidence gate")
     ap.add_argument("--cosmos-url", default="", help="OpenAI-compatible Cosmos Reason 2 base URL")
     ap.add_argument("--cosmos-model", default="nvidia/Cosmos-Reason2-8B", help="Cosmos Reason 2 model name")
+    ap.add_argument("--groot-host", default="", help="GR00T N1.7 ZMQ server host (uses forgis.groot_client)")
+    ap.add_argument("--groot-port", type=int, default=5555, help="GR00T N1.7 ZMQ server port (default 5555)")
+    ap.add_argument("--groot-token", default="", help="optional GR00T server --api-token")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
     args = ap.parse_args(argv)
 
@@ -42,7 +45,20 @@ def main(argv: list[str] | None = None) -> int:
         from forgis.fallback_pick import FallbackPolicyRunner
 
         cell = connect(timeout_s=5.0)
-        runner = FallbackPolicyRunner(cell=cell) if args.fallback else LiveCellPolicyRunner(cell=cell)
+        if args.fallback:
+            runner = FallbackPolicyRunner(cell=cell)
+        else:
+            policy_fn = None
+            if args.groot_host:
+                from forgis.groot_client import GrootPolicy
+
+                # LiveCellPolicyRunner maps 0..1 gripper -> metres via open/closed_m, so keep open_m=None here.
+                policy_fn = GrootPolicy(
+                    host=args.groot_host,
+                    port=args.groot_port,
+                    api_token=args.groot_token or None,
+                )
+            runner = LiveCellPolicyRunner(cell=cell, policy_fn=policy_fn)
         inspector = (
             CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model)
             if args.cosmos_url
