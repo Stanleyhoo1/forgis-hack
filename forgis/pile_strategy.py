@@ -1,25 +1,20 @@
-"""Standalone top-down pile-clearing and wall-to-centre push strategy for UR12e_2 kitting.
+"""Jumbled-bin / dense-pile clearing strategy (standalone, dry-run-first, zero impact on fallback_pick.py).
 
-Opt-in experimental module: does NOT modify forgis/fallback_pick.py or forgis/orchestrator.py.
-Designed to be tested offline / in dry-run / in Isaac Sim before wiring into live runs.
-
-Physical dimensions from assets/cad/README.md (measured directly from the organiser STL meshes):
-  - RS PRO 878-7496 (blue, black):  5.1 x 60.0 x 46.5 mm  (flat face ~2790 mm^2)
-  - Wieland WTN 4   (beige):        6.1 x 40.7 x 40.9 mm  (flat face ~1665 mm^2, ~0.60x area)
-
-Default starting bin inventory (kitting_description.docx): 10 blue, 8 black, 2 beige (20 total;
-judges or overflow tests may place > 20 or stacked piles). No colour priority is enforced by default.
-
-Core strategy:
-  1. Detect crowded / stacked / >20-block piles automatically from count, overlap, and area ratio.
-  2. Estimate relative stack height ("top-of-pile" score) per block using:
-       - colour-normalized apparent area (accounting for smaller beige blocks),
-       - contour completeness / aspect consistency (unoccluded top blocks),
-       - cluster / bin-centre bias (stacks peak toward the middle).
-  3. Clear pickable blocks top-down and middle-first so stacks settle safely.
-  4. When blocks sit too close to bin walls/corners for an open-gripper grasp, plan a guarded
-     closed-gripper push (pink tips closed = 5 mm radius vs 75+ mm open) inward toward the bin
-     centre, then re-survey and pick.
+Safety-hardened against UR12e_2 real configs (config/floor.json, config/gripper.json, forgis/tool.py):
+  - Every pick, wall-parallel grasp, spread pick-and-drop, and optional push validates start, end, and
+    descent against exact forgis/tool.py TOOL_PARTS wall clearance (matching fallback_pick.check_bin_wall_clearance).
+  - All heights use FloorConfig.z_at(x, y) (tilted bin-floor plane) with >= 5 mm minimum floor clearance
+    and forgis.tool.transit_tcp_z_m() (~0.262 m on main).
+  - Gripper openings use flat CAD widths (46.5 mm RS PRO / 40.9 mm Wieland beige, +14 mm pre-open ->
+    60.5 / 54.9 mm ruler gap) mapped through GripperCalibration (config/gripper.json) including delta_w_m
+    fingertip rise, with separate narrow edge-pinch widths (5.1 / 6.1 mm) for Gap (c) on-edge blocks.
+  - Default spread strategy (per Yubo's safety review) prefers wall-safe PICK-AND-DROP at bin centre
+    (reusing fallback_pick's grasp/place envelope) over fixed-Z floor sweeps; optional wall pushes are
+    strictly gated on yaw-aware wall clearance, >= 5 mm tilted-floor clearance, and clear start points
+    (never descending onto target or neighbour blocks, never raising AssertionError).
+  - Image-frame minAreaRect angles are converted to base-frame yaw via image_angle_to_base_yaw_deg().
+  - Top-down unoccluded-first ranking (>20 pile mode, CAD-normalized for blue/black vs beige) with
+    no colour priority unless needed_colors is explicitly passed.
 """
 
 from __future__ import annotations
@@ -31,10 +26,17 @@ from typing import Any, Literal, Mapping, Sequence
 import numpy as np
 
 from forgis import tool as _tool
-from forgis.fallback_pick import BinFootprint, BlockDetection
+from forgis.fallback_pick import (
+    BinFootprint,
+    BlockDetection,
+    FisheyeCalibration,
+    FloorConfig,
+    GripperCalibration,
+    pose_to_matrix,
+)
 
 # ---------------------------------------------------------------------------
-# CAD-measured block geometry (assets/cad/README.md) & default inventory
+# Exact CAD dimensions (metres) from assets/cad/README.md
 # ---------------------------------------------------------------------------
 
 DEFAULT_BLOCK_COUNTS: dict[str, int] = {"blue": 10, "black": 8, "beige": 2}
@@ -43,23 +45,21 @@ DEFAULT_TOTAL_BLOCKS: int = sum(DEFAULT_BLOCK_COUNTS.values())  # 20
 
 @dataclass(frozen=True)
 class BlockGeometry:
-    """Physical dimensions of one terminal-block model in metres (from assets/cad/README.md)."""
+    """Physical CAD bounding-box dimensions of a terminal block in metres."""
 
     model: str
-    width_m: float   # X: thin dimension (grasp thickness when lying on edge, height when lying flat)
-    length_m: float  # Y: long dimension
-    height_m: float  # Z: height standing on DIN rail feet
+    width_m: float   # thin thickness (grasp axis when standing on edge)
+    length_m: float  # longest face dimension
+    height_m: float  # second face dimension (grasp axis when lying flat)
 
     @property
     def flat_area_m2(self) -> float:
-        """Largest face area (lying flat, Y x Z)."""
+        """Top-down footprint area (m^2) when lying flat on its broad face."""
         return self.length_m * self.height_m
 
     @property
     def flat_aspect(self) -> float:
-        """Length / height ratio of the flat face (>= 1.0)."""
-        lo, hi = sorted((self.length_m, self.height_m))
-        return hi / max(lo, 1e-6)
+        return max(self.length_m, self.height_m) / max(min(self.length_m, self.height_m), 1e-6)
 
 
 RS_PRO_878_7496 = BlockGeometry(
@@ -98,9 +98,28 @@ def grasp_width_mm_for_color(
     color: str,
     overrides: Mapping[str, BlockGeometry] | None = None,
 ) -> float:
-    """Nominal closed-grasp target width in mm for a colour (uses CAD thickness, clamped >= 5 mm)."""
+    """Nominal FLAT-block grasp width in mm (short face: 46.5 mm RS PRO, 40.9 mm Wieland beige)."""
+    geom = geometry_for_color(color, overrides)
+    return round(min(geom.length_m, geom.height_m) * 1000.0, 2)
+
+
+def edge_pinch_width_mm_for_color(
+    color: str,
+    overrides: Mapping[str, BlockGeometry] | None = None,
+) -> float:
+    """Narrow ON-EDGE pinch width in mm (CAD thickness: 5.1 mm RS PRO, 6.1 mm Wieland beige)."""
     geom = geometry_for_color(color, overrides)
     return round(max(5.0, geom.width_m * 1000.0), 2)
+
+
+def preopen_width_mm_for_color(
+    color: str,
+    *,
+    preopen_margin_mm: float = 14.0,
+    overrides: Mapping[str, BlockGeometry] | None = None,
+) -> float:
+    """Physical ruler-gap pre-open width in mm for a flat block (60.5 mm RS PRO, 54.9 mm beige)."""
+    return round(min(67.0, grasp_width_mm_for_color(color, overrides) + preopen_margin_mm), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +131,7 @@ ZoneKind = Literal["pickable", "wall_pushable", "wall_corner_tight", "outside"]
 
 @dataclass(frozen=True)
 class PileStrategyConfig:
-    """Tunables for pile detection, top-down scoring, and closed-gripper wall pushes."""
+    """Tunables for pile detection, top-down scoring, pick-and-drop spread, and wall-safe pushes."""
 
     # Pile-mode detection triggers
     pile_count_threshold: int = 20          # > 20 (or >= threshold when overlap is high)
@@ -121,27 +140,30 @@ class PileStrategyConfig:
     overlap_ratio_threshold: float = 0.35   # fraction of blocks with a close neighbour -> pile mode
     coverage_ratio_threshold: float = 0.55  # total block area / bin floor area -> dense pile
 
-    # Wall clearance margins (m) from inner bin wall to tool axis, derived from forgis/tool.py TOOL_PARTS
-    # at a 120 mm bin rim (below_rim = 0.125 m, + 10 mm air margin, matching fallback_pick.check_bin_wall_clearance):
-    #   - Open grasp (50 mm pre-open) along closing axis (tool X): 0.025 + 0.064 (2F-140 outer arms) + 0.010 = 0.099 m
-    #   - Vertical thin axis (tool Y, knuckles 19.6 mm + 10 mm margin) for wall-parallel grasp: 0.030 m
-    #   - Closed-gripper blade push (pink tip 5 mm outer, outer arms parallel to wall; <=10 deg tilt keeps knuckles
-    #     clear of rim while tips reach 18 mm from wall behind a wall-hugging block): 0.018 m
-    finger_pad_margin_m: float = 0.010
-    preopen_width_mm: float = 50.0
-    open_wall_margin_m: float = 0.099
-    closed_wall_margin_m: float = 0.018
+    # Wall clearance margins (m) derived from forgis/tool.py TOOL_PARTS (+ 20 mm air margin,
+    # matching FallbackPolicyRunner.finger_pad_margin_m=0.020 & check_bin_wall_clearance):
+    #   - Flat pre-open (~60.5 mm RS PRO): along = 0.030 + 0.064 + 0.020 = 0.114 m, across = 0.0196 + 0.020 = 0.040 m
+    #   - Closed gripper (0 mm): along = 0.064 + 0.020 = 0.084 m, across = 0.0196 + 0.020 = 0.040 m
+    finger_pad_margin_m: float = 0.020
+    preopen_margin_mm: float = 14.0         # added to flat block width (46.5+14=60.5 mm, 40.9+14=54.9 mm)
+    preopen_width_mm: float = 60.5          # nominal worst-case RS PRO flat pre-open ruler gap (mm)
+    open_wall_margin_m: float = 0.114       # worst-case isotropic open margin (along tool X at 60.5 mm pre-open)
+    closed_wall_margin_m: float = 0.040     # thin-axis (tool Y) clearance: 19.6 mm inner knuckles + 20 mm air
 
-    # Push motion parameters
+    # Safety-first spread mode (per Yubo's review):
+    # When True, trapped/crowded blocks are spread via wall-safe pick-and-drop at bin centre rather than fixed-Z sweeps.
+    prefer_pick_and_drop_spread: bool = True
+
+    # Push motion parameters (only used when wall-clearance-verified via check_yaw_bin_clearance(..., opening_mm=0.0))
     push_distance_m: float = 0.065          # sweep inward by ~6.5 cm into the pickable zone
-    push_tip_height_above_floor_m: float = 0.0025 # tips ~2.5 mm above bin floor (flat RS PRO block is 5.1 mm tall!)
-    push_layer_height_m: float = 0.006      # extra Z height per stacked layer (~block thickness) so tips push the top block
-    max_pushes_same_spot: int = 3           # after N pushes at the same spot (wedged/tumbling), try another block first
+    min_floor_clearance_m: float = 0.005    # main's 5 mm floor clearance rule (+-3 mm tip uncertainty)
+    push_tip_height_above_floor_m: float = 0.005  # >= min_floor_clearance_m over FloorConfig.z_at(x, y)
+    push_layer_height_m: float = 0.006      # extra Z height per clearly stacked layer
+    max_pushes_same_spot: int = 3           # after N pushes/attempts at same spot, switch target
     push_hover_above_rim_m: float = _tool.RIM_TIPS_CLEARANCE_M + 0.020  # 40 mm tip clearance over rim
     push_speed_m_s: float = 0.03            # slow guarded push
     push_force_limit_n: float = 10.0        # abort/backoff if wrench spikes during push
-    push_corridor_half_width_m: float = 0.045  # block-to-block clearance along push lane so it doesn't collide/slide under another block
-    min_floor_clearance_m: float = 0.002    # never let tips come within 2 mm of bin floor (guarded by fz limit)
+    push_corridor_half_width_m: float = 0.045  # block-to-block clearance along push lane
 
     # Occlusion / visibility guard: never grab underneath another block if an unoccluded block exists
     min_visible_fraction: float = 0.94      # area_ratio below this means part of the block is hidden underneath
@@ -153,34 +175,35 @@ class PileStrategyConfig:
     w_solidity: float = 0.20                # unoccluded bbox aspect match to CAD flat face
 
     # Optional colour geometry overrides & gaps (a-c) tunables
-    enable_wall_parallel_grasp: bool = True  # gap (a): try closing fingers parallel to wall before pushing
-    wall_parallel_min_clear_m: float = 0.030 # exact tool Y clearance: 19.6 mm inner knuckles + 10 mm margin (forgis/tool.py)
-    stacked_contact_excess_m: float = 0.004  # gap (b): guarded-descent contact TCP z above single flat block -> stacked
+    enable_wall_parallel_grasp: bool = True  # gap (a): align tool Y (40 mm) to nearest wall when block orientation allows
+    wall_parallel_min_clear_m: float = 0.040 # exact tool Y clearance: 19.6 mm inner knuckles + 20 mm margin (forgis/tool.py)
+    wall_parallel_angle_tol_deg: float = 30.0  # block axis must align within +-30 deg of wall-parallel yaw so open tips clear
+    stacked_contact_excess_m: float = 0.008  # gap (b): excess above single flat block (accounts for tip squash + 3 mm step)
     on_edge_aspect_threshold: float = 3.0    # gap (c): bbox aspect >= 3.0 indicates block standing on thin edge
     color_geometry: Mapping[str, BlockGeometry] = field(default_factory=lambda: dict(DEFAULT_COLOR_GEOMETRY))
 
 
 @dataclass(frozen=True)
 class ScoredCandidate:
-    """One detected block enriched with base-frame XY, zone classification, and stack/top score."""
+    """A single detected block enriched with CAD-normalized pile/occlusion scores and wall zone."""
 
     detection: BlockDetection
     xy_m: tuple[float, float]
     zone: ZoneKind
-    top_score: float              # higher = more likely on top / middle of pile
-    area_ratio: float             # apparent area / colour-normalized floor baseline (>1.0 suggests elevated)
-    visible_fraction: float       # estimated visible fraction 0..1 (< min_visible_fraction => occluded underneath)
-    occluded: bool                # True if partially hidden or overlapped by a higher block
-    est_layer: int                # 0 = floor, 1+ = likely stacked on top of other blocks
+    top_score: float            # 0..1+ composite score (higher = closer to top & centre, unoccluded)
+    area_ratio: float           # observed_area_px / expected_floor_area_px_for_color (>1 => stacked higher)
+    visible_fraction: float     # clamped 0..1 estimate of how much of the block is unoccluded
+    occluded: bool              # True if partially hidden under another block
+    est_layer: int              # 0 = floor/low, 1 = stacked ~1+ layer, 2+ = high pile
     dist_to_bin_center_m: float
     nearest_wall_dist_m: float
     min_neighbor_px: float
-    grasp_width_mm: float
+    grasp_width_mm: float       # flat-block grasp width (46.5 mm RS PRO, 40.9 mm beige)
 
 
 @dataclass(frozen=True)
 class PileAssessment:
-    """Summary of the current source-bin state."""
+    """Overall bin-state assessment for one settled cam2 survey."""
 
     total_detected: int
     is_pile_mode: bool
@@ -193,7 +216,7 @@ class PileAssessment:
 
 @dataclass(frozen=True)
 class PushAction:
-    """Guarded closed-gripper push plan to nudge a wall-hugging block toward the bin centre."""
+    """Planned closed-gripper wall-to-centre push (validated against tool.py wall clearance & tilted floor)."""
 
     target: ScoredCandidate
     start_xy_m: tuple[float, float]
@@ -207,10 +230,32 @@ class PushAction:
     force_limit_n: float
     corridor_obstacles: int = 0
     steered_angle_deg: float = 0.0
-    push_yaw_deg: float = 0.0       # gripper yaw so the flat 20 mm side of closed pink fingers sweeps perpendicular to push dir
+    push_yaw_deg: float = 0.0
     target_layer: int = 0
-    may_tumble: bool = False        # True when pushing a stacked block off another block -> expect drop/scatter
-    needs_resurvey: bool = True     # always re-survey with cam2 after pushing to verify settled XY (re-push if needed)
+    may_tumble: bool = False
+    needs_resurvey: bool = True
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class SpreadAction:
+    """Pick-and-drop spread move (Yubo's recommended alternative to fixed-Z floor sweeps).
+
+    Picks a wall-safe block using fallback_pick's grasp envelope, lifts to transit_tcp_z_m,
+    and releases over an open drop spot near the bin centre, then re-surveys cam2.
+    """
+
+    target: ScoredCandidate
+    pick_xy_m: tuple[float, float]
+    pick_yaw_deg: float
+    drop_xy_m: tuple[float, float]
+    drop_tcp_z_m: float
+    transit_tcp_z_m: float
+    preopen_width_mm: float
+    preopen_command_m: float
+    grasp_width_mm: float
+    grasp_command_m: float
+    needs_resurvey: bool = True
     reason: str = ""
 
 
@@ -222,6 +267,7 @@ class ContactZCheck:
     contact_tcp_z_m: float
     expected_tcp_z_m: float
     excess_m: float
+    delta_w_m: float
     reason: str
 
 
@@ -233,27 +279,34 @@ class EdgePinchPlan:
     obs_aspect: float
     pinch_width_mm: float
     pre_open_width_mm: float
+    pre_open_command_m: float
+    pinch_command_m: float
     grasp_yaw_deg: float
     reason: str
 
 
 @dataclass(frozen=True)
 class PileAction:
-    """Next recommended action for the clearing loop: pick, push, or none (bin empty)."""
+    """Next recommended action: pick, spread_pick_drop, push, or none."""
 
-    kind: Literal["pick", "push", "none"]
+    kind: Literal["pick", "spread_pick_drop", "push", "none"]
     candidate: ScoredCandidate | None = None
     push: PushAction | None = None
+    spread: SpreadAction | None = None
     grasp_width_mm: float | None = None
+    preopen_width_mm: float | None = None
+    preopen_command_m: float | None = None
+    grasp_command_m: float | None = None
     grasp_yaw_deg: float | None = None
     est_grasp_start_tcp_z_m: float | None = None
+    transit_tcp_z_m: float | None = None
     edge_pinch: EdgePinchPlan | None = None
     assessment: PileAssessment | None = None
     reason: str = ""
 
 
 # ---------------------------------------------------------------------------
-# Geometry & zone helpers
+# Geometry, floor, gripper & frame-conversion helpers
 # ---------------------------------------------------------------------------
 
 def bin_center_xy(bin_fp: BinFootprint) -> tuple[float, float]:
@@ -265,19 +318,72 @@ def nearest_wall_distance_m(xy: tuple[float, float], bin_fp: BinFootprint) -> fl
     return min(x - bin_fp.x_min, bin_fp.x_max - x, y - bin_fp.y_min, bin_fp.y_max - y)
 
 
+def floor_z_at(
+    xy: tuple[float, float],
+    floor_z_m: float,
+    floor: FloorConfig | None = None,
+) -> float:
+    """Return tilted bin-floor surface Z at (x, y) using FloorConfig.z_at when available."""
+    if floor is not None:
+        return float(floor.z_at(xy[0], xy[1]))
+    return float(floor_z_m)
+
+
+def effective_transit_tcp_z_m(
+    bin_fp: BinFootprint,
+    floor_z_m: float,
+    floor: FloorConfig | None = None,
+) -> float:
+    """Exact transit TCP Z matching forgis/tool.transit_tcp_z_m() (~0.262 m on real config/floor.json)."""
+    table_z = floor.table_z_m if floor is not None else floor_z_m
+    return round(_tool.transit_tcp_z_m(table_z, bin_fp.wall_top_z_m, at_least_m=0.25), 4)
+
+
+def image_angle_to_base_yaw_deg(
+    image_angle_deg: float,
+    *,
+    survey_tcp_pose: Sequence[float] | None = None,
+    calib: FisheyeCalibration | None = None,
+    cam_to_base_yaw_offset_deg: float = 0.0,
+) -> float:
+    """Convert an image-frame minAreaRect angle (deg) into UR12e base-frame yaw in [0, 180).
+
+    When survey_tcp_pose + calib are provided, projects the image-plane unit direction vector
+    through base_T_cam = pose_to_matrix(survey_tcp_pose) @ calib.tcp_T_camera into base XY.
+    Otherwise applies cam_to_base_yaw_offset_deg (default 0.0 for aligned synthetic/sim cameras).
+    """
+    if survey_tcp_pose is not None and calib is not None:
+        base_T_cam = pose_to_matrix(list(survey_tcp_pose)) @ calib.tcp_T_camera
+        rad = math.radians(image_angle_deg)
+        d_cam = np.array([math.cos(rad), math.sin(rad), 0.0], dtype=np.float64)
+        d_base = base_T_cam[:3, :3] @ d_cam
+        if math.hypot(float(d_base[0]), float(d_base[1])) > 1e-6:
+            return round(math.degrees(math.atan2(float(d_base[1]), float(d_base[0]))) % 180.0, 1)
+    return round((float(image_angle_deg) + float(cam_to_base_yaw_offset_deg)) % 180.0, 1)
+
+
+def _angular_diff_180(a_deg: float, b_deg: float) -> float:
+    """Smallest angular difference in [0, 90] between two undirected axes (mod 180 deg)."""
+    d = abs((a_deg - b_deg) % 180.0)
+    return min(d, 180.0 - d)
+
+
 def gripper_wall_margins_m(
     bin_fp: BinFootprint,
     floor_z_m: float,
     opening_mm: float,
     cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    tips_z_m: float | None = None,
 ) -> tuple[float, float]:
-    """Exact (along_closing_x_m, across_y_m) wall clearance from forgis/tool.py TOOL_PARTS at bin floor.
+    """Exact (along_closing_x_m, across_y_m) wall clearance from forgis/tool.py TOOL_PARTS.
 
     Matches forgis/fallback_pick.py gripper_wall_clearance_m(opening_mm, below_rim_m):
     accounts for tapered pink_finger.stl (0-68 mm), aluminium blocks (65-78 mm, 44 mm reach),
     inner knuckles (78 mm+, 19.6 mm across), and 2F-140 outer fingers (80 mm+, 64 mm reach).
     """
-    below_rim = max(0.0, bin_fp.wall_top_z_m + 0.005 - floor_z_m)
+    tz = (floor_z_m + cfg.min_floor_clearance_m) if tips_z_m is None else float(tips_z_m)
+    below_rim = max(0.0, bin_fp.wall_top_z_m + 0.005 - tz)
     along, across, _ = _tool.reach_below_m(below_rim)
     return (
         round(0.5 * (opening_mm / 1000.0) + along + cfg.finger_pad_margin_m, 4),
@@ -292,12 +398,16 @@ def check_yaw_bin_clearance(
     floor_z_m: float,
     opening_mm: float,
     cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    floor: FloorConfig | None = None,
+    tips_z_m: float | None = None,
 ) -> tuple[bool, float, float]:
-    """Check if the vertical gripper at `(xy, yaw_deg)` clears all 4 bin walls per forgis/tool.py.
+    """Check if the vertical gripper at (xy, yaw_deg) clears all 4 bin walls per forgis/tool.py.
 
-    Returns (ok, mx, my) using the exact rotation projection from fallback_pick.check_bin_wall_clearance.
+    Matches fallback_pick.check_bin_wall_clearance() rotation projection for vertical tool (tilt=0).
     """
-    along, across = gripper_wall_margins_m(bin_fp, floor_z_m, opening_mm, cfg)
+    fz = floor_z_at(xy, floor_z_m, floor)
+    along, across = gripper_wall_margins_m(bin_fp, fz, opening_mm, cfg, tips_z_m=tips_z_m)
     rad = math.radians(yaw_deg)
     c, s = abs(math.cos(rad)), abs(math.sin(rad))
     mx = along * c + across * s
@@ -306,18 +416,49 @@ def check_yaw_bin_clearance(
     return ok, round(mx, 4), round(my, 4)
 
 
+def check_segment_bin_clearance(
+    start_xy: tuple[float, float],
+    end_xy: tuple[float, float],
+    yaw_deg: float,
+    bin_fp: BinFootprint,
+    floor_z_m: float,
+    opening_mm: float,
+    cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    floor: FloorConfig | None = None,
+    tips_z_m: float | None = None,
+    samples: int = 5,
+) -> bool:
+    """Verify every point along [start_xy, end_xy] clears all 4 bin walls at yaw_deg."""
+    for i in range(max(2, samples)):
+        t = i / max(1, samples - 1)
+        px = start_xy[0] + (end_xy[0] - start_xy[0]) * t
+        py = start_xy[1] + (end_xy[1] - start_xy[1]) * t
+        ok, _, _ = check_yaw_bin_clearance(
+            (px, py), yaw_deg, bin_fp, floor_z_m, opening_mm, cfg, floor=floor, tips_z_m=tips_z_m
+        )
+        if not ok:
+            return False
+    return True
+
+
 def compute_wall_parallel_grasp_yaw(
     xy: tuple[float, float],
     bin_fp: BinFootprint,
     cfg: PileStrategyConfig = PileStrategyConfig(),
     floor_z_m: float | None = None,
+    *,
+    floor: FloorConfig | None = None,
+    opening_mm: float | None = None,
+    block_base_yaw_deg: float | None = None,
 ) -> tuple[bool, float, str]:
-    """Gap (a): check if closing fingers PARALLEL to the nearest wall avoids wall collision.
+    """Gap (a): check if closing fingers PARALLEL to the nearest wall avoids wall collision
+    AND aligns with the block's short/long axis (so open fingertips don't land on top of the block).
 
     Returns (feasible, yaw_deg, nearest_wall_name).
-    Fingers close along tool X at yaw=0 deg (wide 99 mm open reach), while tool Y is only 30 mm:
-      - near y_min / y_max wall -> yaw = 0.0 deg (thin 30 mm side faces wall; 99 mm axis runs parallel)
-      - near x_min / x_max wall -> yaw = 90.0 deg (thin 30 mm side faces wall; 99 mm axis runs parallel)
+    Fingers close along tool X at yaw=0 deg (wide open reach), while tool Y is only ~30 mm:
+      - near y_min / y_max wall -> yaw = 0.0 deg (thin 30 mm side faces wall; closing axis parallel)
+      - near x_min / x_max wall -> yaw = 90.0 deg (thin 30 mm side faces wall; closing axis parallel)
     """
     x, y = xy
     dists = {
@@ -328,8 +469,18 @@ def compute_wall_parallel_grasp_yaw(
     }
     nearest = min(dists, key=dists.__getitem__)
     yaw_deg = 90.0 if nearest in ("x_min", "x_max") else 0.0
-    if floor_z_m is not None:
-        feasible, _, _ = check_yaw_bin_clearance(xy, yaw_deg, bin_fp, floor_z_m, cfg.preopen_width_mm, cfg)
+
+    # If block orientation is known, ensure closing at yaw_deg aligns with its short axis (or long axis
+    # if opening_mm fits it) within wall_parallel_angle_tol_deg so open tips don't hit the block corners.
+    if block_base_yaw_deg is not None:
+        short_yaw = (block_base_yaw_deg + 90.0) % 180.0
+        if _angular_diff_180(yaw_deg, short_yaw) > cfg.wall_parallel_angle_tol_deg:
+            return False, yaw_deg, nearest
+
+    open_mm = cfg.preopen_width_mm if opening_mm is None else float(opening_mm)
+    if floor_z_m is not None or floor is not None:
+        fz = floor_z_at(xy, 0.0 if floor_z_m is None else floor_z_m, floor)
+        feasible, _, _ = check_yaw_bin_clearance(xy, yaw_deg, bin_fp, fz, open_mm, cfg, floor=floor)
         return feasible, yaw_deg, nearest
     d_near = dists[nearest]
     perp_clear = min(dists["y_min"], dists["y_max"]) if nearest in ("x_min", "x_max") else min(dists["x_min"], dists["x_max"])
@@ -343,38 +494,70 @@ def compute_optimal_grasp_yaw(
     bin_fp: BinFootprint,
     other_xys: Sequence[tuple[float, float]] = (),
     cfg: PileStrategyConfig = PileStrategyConfig(),
-) -> float:
-    """Choose the best gripper yaw (deg in [0, 180)) to grasp `det` cleanly.
+    *,
+    floor_z_m: float = 0.0,
+    floor: FloorConfig | None = None,
+    opening_mm: float | None = None,
+    survey_tcp_pose: Sequence[float] | None = None,
+    calib: FisheyeCalibration | None = None,
+    cam_to_base_yaw_offset_deg: float = 0.0,
+) -> tuple[bool, float]:
+    """Choose the best wall-safe base-frame gripper yaw (deg in [0, 180)) to grasp `det` cleanly.
 
-    Evaluates closing across the block's shorter axis (`angle_deg + 90`) vs longer axis (`angle_deg`),
-    scoring finger-tip clearance from bin walls and neighbouring blocks (preferring the short-axis
-    grasp when clearance is comparable).
+    Returns (feasible, best_yaw_deg).
+    Validates every candidate yaw through check_yaw_bin_clearance() (exact tool.py outer-arm reach,
+    not a hardcoded finger span) and scores neighbour clearance + short-axis preference.
     """
     bx, by = xy
-    short_yaw = float((det.angle_deg + 90.0) % 180.0)
-    long_yaw = float(det.angle_deg % 180.0)
-    finger_half_span = 0.048  # open pink tips (~48 mm each side of tool axis)
+    base_angle = image_angle_to_base_yaw_deg(
+        det.angle_deg,
+        survey_tcp_pose=survey_tcp_pose,
+        calib=calib,
+        cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+    )
+    short_yaw = float((base_angle + 90.0) % 180.0)
+    long_yaw = float(base_angle % 180.0)
+    open_mm = preopen_width_mm_for_color(det.color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry) if opening_mm is None else float(opening_mm)
+    fz = floor_z_at(xy, floor_z_m, floor)
+    along_m, _ = gripper_wall_margins_m(bin_fp, fz, open_mm, cfg)
+    tip_half_span = 0.5 * (open_mm / 1000.0) + _tool.PINK_TIP_OUTER_M
     neighbors = [pt for pt in other_xys if math.hypot(pt[0] - bx, pt[1] - by) > 0.012]
 
-    best_yaw = short_yaw
+    # Evaluate short-axis first, then long-axis (if opening accommodates it), plus wall-aligned 0/90 fallbacks
+    # if the block is aligned within tolerance of 0 or 90 deg.
+    candidate_yaws: list[tuple[float, float]] = [(short_yaw, 0.010), (long_yaw, 0.0)]
+    for wall_yaw in (0.0, 90.0):
+        if _angular_diff_180(wall_yaw, short_yaw) <= cfg.wall_parallel_angle_tol_deg:
+            candidate_yaws.append((wall_yaw, 0.005))
+
+    best_yaw: float | None = None
     best_score = -1e9
-    for idx, yaw in enumerate((short_yaw, long_yaw)):
+    for yaw, bonus in candidate_yaws:
+        ok, mx, my = check_yaw_bin_clearance(xy, yaw, bin_fp, fz, open_mm, cfg, floor=floor)
+        if not ok:
+            continue
         rad = math.radians(yaw)
-        fx, fy = math.cos(rad) * finger_half_span, math.sin(rad) * finger_half_span
+        fx, fy = math.cos(rad) * tip_half_span, math.sin(rad) * tip_half_span
         tip1 = (bx + fx, by + fy)
         tip2 = (bx - fx, by - fy)
-        wall_clear = min(nearest_wall_distance_m(tip1, bin_fp), nearest_wall_distance_m(tip2, bin_fp))
+        wall_margin_slack = min(
+            bx - (bin_fp.x_min + mx),
+            (bin_fp.x_max - mx) - bx,
+            by - (bin_fp.y_min + my),
+            (bin_fp.y_max - my) - by,
+        )
         nbr_clear = min(
             (min(math.hypot(tip1[0] - nx, tip1[1] - ny), math.hypot(tip2[0] - nx, tip2[1] - ny)) for nx, ny in neighbors),
             default=0.10,
         )
-        # Prefer short-axis grasp (+0.008 m bonus) unless long-axis has notably better wall/neighbour clearance
-        bonus = 0.008 if idx == 0 else 0.0
-        score = min(wall_clear, 0.05) + min(nbr_clear, 0.06) + bonus
+        score = min(wall_margin_slack, 0.05) + min(nbr_clear, 0.06) + bonus - 0.001 * along_m
         if score > best_score:
             best_score = score
             best_yaw = yaw
-    return round(best_yaw, 1)
+
+    if best_yaw is None:
+        return False, round(short_yaw, 1)
+    return True, round(best_yaw, 1)
 
 
 def check_contact_z_stacked(
@@ -382,28 +565,43 @@ def check_contact_z_stacked(
     floor_z_m: float,
     color: str,
     cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    xy: tuple[float, float] | None = None,
+    floor: FloorConfig | None = None,
+    opening_mm: float | None = None,
+    gripper_calib: GripperCalibration | None = None,
 ) -> ContactZCheck:
     """Gap (b): detect a stacked/tilted block from guarded-descent fz contact TCP Z.
 
-    Compares actual contact TCP Z against expected single flat block on bin floor
-    (floor_z_m + block flat thickness + FINGERTIP_BELOW_TCP_M).
+    Accounts for both tilted floor plane FloorConfig.z_at(x, y) AND GripperCalibration.delta_m(opening_mm)
+    fingertip rise (which is ~9.5-11.9 mm at 55-67 mm flat pre-open in config/gripper.json!).
     """
     geom = geometry_for_color(color, cfg.color_geometry)
-    expected_tcp_z = floor_z_m + geom.width_m + _tool.FINGERTIP_BELOW_TCP_M
+    fz = floor_z_at(xy, floor_z_m, floor) if xy is not None else float(floor_z_m)
+    open_mm = (
+        preopen_width_mm_for_color(color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry)
+        if opening_mm is None
+        else float(opening_mm)
+    )
+    gcal = gripper_calib or GripperCalibration.load()
+    delta_w = gcal.delta_m(open_mm)
+    expected_tcp_z = fz + geom.width_m + _tool.FINGERTIP_BELOW_TCP_M - delta_w
     excess = contact_tcp_z_m - expected_tcp_z
-    thresh = max(cfg.stacked_contact_excess_m, 0.5 * geom.width_m)
+    thresh = max(cfg.stacked_contact_excess_m, geom.width_m)
     is_stacked = excess > thresh
     reason = (
         f"contact TCP z={contact_tcp_z_m:.4f}m is +{excess*1000:.1f}mm above single {color} block "
-        f"(expected {expected_tcp_z:.4f}m) -> stacked/tilted, abort flat grasp"
+        f"(expected {expected_tcp_z:.4f}m with delta_w={delta_w*1000:.1f}mm) -> stacked/tilted, abort flat grasp"
         if is_stacked
-        else f"contact TCP z={contact_tcp_z_m:.4f}m matches single floor {color} block (delta={excess*1000:+.1f}mm)"
+        else f"contact TCP z={contact_tcp_z_m:.4f}m matches single floor {color} block "
+             f"(delta={excess*1000:+.1f}mm, delta_w={delta_w*1000:.1f}mm)"
     )
     return ContactZCheck(
         is_stacked=is_stacked,
         contact_tcp_z_m=round(contact_tcp_z_m, 4),
         expected_tcp_z_m=round(expected_tcp_z, 4),
         excess_m=round(excess, 4),
+        delta_w_m=round(delta_w, 4),
         reason=reason,
     )
 
@@ -411,6 +609,11 @@ def check_contact_z_stacked(
 def detect_on_edge_and_plan_pinch(
     det: BlockDetection,
     cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    gripper_calib: GripperCalibration | None = None,
+    survey_tcp_pose: Sequence[float] | None = None,
+    calib: FisheyeCalibration | None = None,
+    cam_to_base_yaw_offset_deg: float = 0.0,
 ) -> EdgePinchPlan:
     """Gap (c): detect a block standing on its thin edge from bbox aspect and plan a narrow pinch grasp."""
     if det.bbox and len(det.bbox) >= 4 and det.bbox[2] > 0 and det.bbox[3] > 0:
@@ -419,13 +622,21 @@ def detect_on_edge_and_plan_pinch(
     else:
         obs_aspect = 1.0
     is_on_edge = obs_aspect >= cfg.on_edge_aspect_threshold
-    pinch_mm = grasp_width_mm_for_color(det.color, cfg.color_geometry)
+    pinch_mm = edge_pinch_width_mm_for_color(det.color, cfg.color_geometry)
     pre_open_mm = round(min(45.0, pinch_mm + 24.0), 1)
-    # Close fingers perpendicular to the block's long axis
-    grasp_yaw = float((det.angle_deg + 90.0) % 180.0)
+    gcal = gripper_calib or GripperCalibration.load()
+    pre_open_cmd = round(gcal.actual_mm_to_command_m(pre_open_mm), 4)
+    pinch_cmd = round(gcal.actual_mm_to_command_m(pinch_mm), 4)
+    base_angle = image_angle_to_base_yaw_deg(
+        det.angle_deg,
+        survey_tcp_pose=survey_tcp_pose,
+        calib=calib,
+        cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+    )
+    grasp_yaw = float((base_angle + 90.0) % 180.0)
     reason = (
         f"on-edge {det.color} block (aspect={obs_aspect:.1f} >= {cfg.on_edge_aspect_threshold:.1f}): "
-        f"narrow pinch {pre_open_mm:.0f}->{pinch_mm:.1f}mm at yaw={grasp_yaw:.0f} deg"
+        f"narrow pinch {pre_open_mm:.0f}->{pinch_mm:.1f}mm (cmd {pre_open_cmd:.4f}->{pinch_cmd:.4f}m) at yaw={grasp_yaw:.0f} deg"
         if is_on_edge
         else f"flat {det.color} block (aspect={obs_aspect:.1f})"
     )
@@ -434,6 +645,8 @@ def detect_on_edge_and_plan_pinch(
         obs_aspect=round(obs_aspect, 2),
         pinch_width_mm=pinch_mm,
         pre_open_width_mm=pre_open_mm,
+        pre_open_command_m=pre_open_cmd,
+        pinch_command_m=pinch_cmd,
         grasp_yaw_deg=round(grasp_yaw, 1),
         reason=reason,
     )
@@ -443,11 +656,31 @@ def classify_zone(
     xy: tuple[float, float],
     bin_fp: BinFootprint,
     cfg: PileStrategyConfig = PileStrategyConfig(),
+    *,
+    floor_z_m: float | None = None,
+    floor: FloorConfig | None = None,
+    opening_mm: float | None = None,
 ) -> ZoneKind:
-    """Classify a block's base-frame XY as pickable, wall_pushable, wall_corner_tight, or outside."""
+    """Classify a block's base-frame XY as pickable, wall_pushable, wall_corner_tight, or outside.
+
+    Note: on the real 230.9 x 334.4 mm bin, a block near an X wall is pickable at yaw=90 deg
+    (closing along the long Y axis) even when isotropic open_wall_margin_m fails; classify_zone
+    reflects isotropic open clearance (pickable), thin-axis clearance (wall_pushable), or tight corner.
+    """
     x, y = xy
     if not bin_fp.contains(x, y):
         return "outside"
+    if floor_z_m is not None or floor is not None:
+        fz = floor_z_at(xy, 0.0 if floor_z_m is None else floor_z_m, floor)
+        open_mm = cfg.preopen_width_mm if opening_mm is None else float(opening_mm)
+        along_open, across = gripper_wall_margins_m(bin_fp, fz, open_mm, cfg)
+        ok_open, _ = bin_fp.contains_with_margin(x, y, along_open)
+        if ok_open:
+            return "pickable"
+        ok_thin, _ = bin_fp.contains_with_margin(x, y, across)
+        if ok_thin:
+            return "wall_pushable"
+        return "wall_corner_tight"
     ok_open, _ = bin_fp.contains_with_margin(x, y, cfg.open_wall_margin_m)
     if ok_open:
         return "pickable"
@@ -465,7 +698,6 @@ def _bbox_aspect_score(det: BlockDetection, geom: BlockGeometry) -> float:
     if w <= 0 or h <= 0:
         return 0.0
     obs_aspect = max(w, h) / max(min(w, h), 1e-6)
-    # A block lying flat has aspect ~1.0-1.3; on edge ~7-11. Penalize extreme clipped slivers (> 3x flat aspect).
     diff = abs(obs_aspect - geom.flat_aspect)
     return max(0.0, 1.0 - min(diff / 2.5, 1.0))
 
@@ -481,17 +713,10 @@ def assess_pile(
     *,
     cfg: PileStrategyConfig = PileStrategyConfig(),
     floor_px_per_m2: float | None = None,
+    floor_z_m: float | None = None,
+    floor: FloorConfig | None = None,
 ) -> PileAssessment:
-    """Assess whether the bin is in crowded/stacked pile mode and score every block top-down.
-
-    Args:
-        detections: Detected blocks from settled cam2 survey.
-        xy_by_index: Base-frame (x, y) m for each detection (same length/order as detections).
-        bin_fp: Measured source bin footprint from config/floor.json.
-        cfg: Strategy parameters.
-        floor_px_per_m2: Optional calibrated pixels-per-m^2 on the bin floor at survey height.
-            If omitted, estimated robustly from the lower-quartile colour-normalized area in frame.
-    """
+    """Assess whether the bin is in crowded/stacked pile mode and score every block top-down."""
     if len(detections) != len(xy_by_index):
         raise ValueError(f"detections ({len(detections)}) and xy_by_index ({len(xy_by_index)}) must have equal length")
 
@@ -507,7 +732,6 @@ def assess_pile(
             candidates=(),
         )
 
-    # 1. Estimate floor-level px/m^2 normalized by each colour's CAD flat area
     geoms = [geometry_for_color(d.color, cfg.color_geometry) for d in detections]
     if floor_px_per_m2 is None:
         raw_densities = [
@@ -515,12 +739,10 @@ def assess_pile(
             for d, g in zip(detections, geoms)
             if d.area_px > 0
         ]
-        # Median is robust against both occluded fragments (low) and stacked top blocks (high)
         px_per_m2 = float(np.median(raw_densities)) if raw_densities else 1.0
     else:
         px_per_m2 = max(float(floor_px_per_m2), 1.0)
 
-    # 2. Pairwise pixel neighbour distances for overlap detection
     n = len(detections)
     min_nbrs: list[float] = []
     for i, d in enumerate(detections):
@@ -530,12 +752,10 @@ def assess_pile(
     overlapping = sum(1 for dist in min_nbrs if dist < cfg.overlap_neighbor_px)
     overlap_ratio = overlapping / n
 
-    # 3. Bin floor area coverage estimate
     bin_area_m2 = max((bin_fp.x_max - bin_fp.x_min) * (bin_fp.y_max - bin_fp.y_min), 1e-6)
     total_block_area_m2 = sum(g.flat_area_m2 for g in geoms)
     coverage_ratio = total_block_area_m2 / bin_area_m2
 
-    # 4. Pile centroid (weighted toward crowded blocks inside the bin, blended with bin centre)
     in_bin_pts = [xy for xy in xy_by_index if bin_fp.contains(xy[0], xy[1])]
     if in_bin_pts:
         mean_x = float(np.mean([p[0] for p in in_bin_pts]))
@@ -544,7 +764,6 @@ def assess_pile(
     else:
         pile_center = (cx_bin, cy_bin)
 
-    # 5. Pile-mode trigger
     reasons: list[str] = []
     if n > cfg.pile_count_threshold:
         reasons.append(f"count={n} > {cfg.pile_count_threshold}")
@@ -557,7 +776,6 @@ def assess_pile(
     is_pile_mode = bool(reasons)
     reason = "; ".join(reasons) if reasons else f"sparse (count={n}, overlap={overlap_ratio:.2f})"
 
-    # 6. Precompute per-block area_ratio and pairwise bbox occlusion (if B overlaps A and B has higher area_ratio, A is underneath)
     area_ratios: list[float] = []
     for d, geom in zip(detections, geoms):
         expected_floor_px = geom.flat_area_m2 * px_per_m2
@@ -584,23 +802,18 @@ def assess_pile(
             xy_dist = math.hypot(xy_by_index[i][0] - xy_by_index[j][0], xy_by_index[i][1] - xy_by_index[j][1])
             footprint_touch = xy_dist < 0.45 * (geoms[i].length_m + geoms[j].length_m)
             if bbox_ov >= cfg.bbox_overlap_iou_thresh or footprint_touch:
-                # At ~40-55 cm cam2 height, even a single 5.1 mm layer adds ~2% apparent area:
-                # if j overlaps i and j has higher area_ratio (+1.2% margin), or i is clipped (< 0.985) and j >= i, j is on top of i.
                 if area_ratios[j] > area_ratios[i] + 0.012 or (area_ratios[i] < 0.985 and area_ratios[j] >= area_ratios[i]):
                     occluded_flags[i] = True
 
-    # 7. Score each block for top-of-pile priority
     half_diag = 0.5 * math.hypot(bin_fp.x_max - bin_fp.x_min, bin_fp.y_max - bin_fp.y_min)
     scored: list[ScoredCandidate] = []
     for i, (d, xy, geom, min_nbr) in enumerate(zip(detections, xy_by_index, geoms, min_nbrs)):
-        zone = classify_zone(xy, bin_fp, cfg)
+        open_mm = preopen_width_mm_for_color(d.color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry)
+        zone = classify_zone(xy, bin_fp, cfg, floor_z_m=floor_z_m, floor=floor, opening_mm=open_mm)
         area_ratio = area_ratios[i]
         visible_fraction = max(0.0, min(1.0, area_ratio))
         is_occluded = occluded_flags[i]
 
-        # Perspective cue: at ~40-55 cm survey height, off-axis floor blocks near walls can show ~1.04-1.06
-        # area_ratio from their visible 5.1 mm side face. Keep est_layer=0 below 1.08 so wall pushes never
-        # raise tip_z above a 5.1 mm floor block (while pairwise occlusion & area_ratio sorting still rank 1-layer stacks).
         area_cue = max(0.0, min(1.0, (area_ratio - 0.95) / 0.15))
         est_layer = 0 if is_occluded else (2 if area_ratio >= 1.16 else (1 if area_ratio >= 1.08 else 0))
 
@@ -644,7 +857,90 @@ def assess_pile(
 
 
 # ---------------------------------------------------------------------------
-# Wall-to-centre push planner
+# Pick-and-drop spread planner (Yubo's recommended safe spread)
+# ---------------------------------------------------------------------------
+
+def plan_spread_pick_and_drop(
+    candidate: ScoredCandidate,
+    pick_yaw_deg: float,
+    bin_fp: BinFootprint,
+    floor_z_m: float,
+    *,
+    cfg: PileStrategyConfig = PileStrategyConfig(),
+    other_xys: Sequence[tuple[float, float]] = (),
+    floor: FloorConfig | None = None,
+    gripper_calib: GripperCalibration | None = None,
+) -> SpreadAction | None:
+    """Plan a wall-safe pick-and-drop spread move to an open spot near the bin centre.
+
+    Reuses fallback_pick's grasp/place envelope (validated via check_yaw_bin_clearance,
+    FloorConfig.z_at, and GripperCalibration) instead of dragging tips along the bin floor.
+    """
+    gcal = gripper_calib or GripperCalibration.load()
+    grasp_mm = grasp_width_mm_for_color(candidate.detection.color, cfg.color_geometry)
+    preopen_mm = preopen_width_mm_for_color(
+        candidate.detection.color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry
+    )
+    ok_pick, _, _ = check_yaw_bin_clearance(
+        candidate.xy_m, pick_yaw_deg, bin_fp, floor_z_m, preopen_mm, cfg, floor=floor
+    )
+    if not ok_pick:
+        return None
+
+    cx, cy = bin_center_xy(bin_fp)
+    bx, by = candidate.xy_m
+    obstacles = [pt for pt in other_xys if math.hypot(pt[0] - bx, pt[1] - by) > 0.012]
+
+    # Search bin centre and a small ring around it for the most open wall-safe drop spot
+    ring = [(cx, cy)]
+    for r in (0.035, 0.065):
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            ring.append((cx + r * math.cos(rad), cy + r * math.sin(rad)))
+
+    best_drop: tuple[float, float] | None = None
+    best_clear = -1.0
+    for dx, dy in ring:
+        ok_drop, _, _ = check_yaw_bin_clearance(
+            (dx, dy), pick_yaw_deg, bin_fp, floor_z_m, preopen_mm, cfg, floor=floor
+        )
+        if not ok_drop:
+            continue
+        nbr_clear = min((math.hypot(dx - ox, dy - oy) for ox, oy in obstacles), default=0.20)
+        if nbr_clear > best_clear:
+            best_clear = nbr_clear
+            best_drop = (dx, dy)
+
+    if best_drop is None:
+        return None
+
+    drop_fz = floor_z_at(best_drop, floor_z_m, floor)
+    # Release ~30 mm above floor (safe height, clears single blocks, lets block settle cleanly)
+    drop_tips_z = drop_fz + max(0.030, cfg.min_floor_clearance_m)
+    drop_tcp_z = round(drop_tips_z + _tool.FINGERTIP_BELOW_TCP_M, 4)
+    transit_z = effective_transit_tcp_z_m(bin_fp, floor_z_m, floor)
+
+    return SpreadAction(
+        target=candidate,
+        pick_xy_m=(round(bx, 4), round(by, 4)),
+        pick_yaw_deg=round(pick_yaw_deg, 1),
+        drop_xy_m=(round(best_drop[0], 4), round(best_drop[1], 4)),
+        drop_tcp_z_m=drop_tcp_z,
+        transit_tcp_z_m=transit_z,
+        preopen_width_mm=preopen_mm,
+        preopen_command_m=round(gcal.actual_mm_to_command_m(preopen_mm), 4),
+        grasp_width_mm=grasp_mm,
+        grasp_command_m=round(gcal.actual_mm_to_command_m(grasp_mm), 4),
+        needs_resurvey=True,
+        reason=(
+            f"spread pick-and-drop {candidate.detection.color} from ({bx:.3f},{by:.3f}) "
+            f"to open centre ({best_drop[0]:.3f},{best_drop[1]:.3f}) at yaw={pick_yaw_deg:.0f} deg"
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wall-to-centre push planner (strictly wall-clearance & floor-plane gated)
 # ---------------------------------------------------------------------------
 
 def _point_segment_distance_and_t(
@@ -667,75 +963,92 @@ def plan_wall_push(
     *,
     cfg: PileStrategyConfig = PileStrategyConfig(),
     other_xys: Sequence[tuple[float, float]] = (),
-) -> PushAction:
-    """Compute a safe closed-gripper push from near the bin wall/corner toward the bin centre.
+    floor: FloorConfig | None = None,
+) -> PushAction | None:
+    """Compute a strictly wall-safe closed-gripper push toward the bin centre, or None if unsafe.
 
-    Evaluates a fan of inward angles (0, +-20, +-40, +-60 deg) to avoid bulldozing other blocks
-    along the push corridor (which causes friction/jamming), and shortens the push if needed to
-    stop before any obstacle in its lane.
+    Safety invariants (enforced before returning):
+      1) Every point along [start_xy, end_xy] passes check_yaw_bin_clearance(..., opening_mm=0.0)
+         accounting for the 2F-140's 64 mm outer fingers along tool X and 19.6 mm knuckles along Y.
+      2) start_xy clears BOTH the target block AND every neighbour block (never descends onto a block).
+      3) tip_z >= max(FloorConfig.z_at(start), FloorConfig.z_at(end)) + cfg.min_floor_clearance_m (>= 5 mm).
+      4) Returns None (never raises AssertionError) if no wall-safe lane exists.
     """
     cx, cy = bin_center_xy(bin_fp)
     bx, by = candidate.xy_m
 
-    # Base direction from block toward bin centre (naturally bisects corners too)
     dx, dy = cx - bx, cy - by
     norm = math.hypot(dx, dy)
     if norm < 1e-6:
         dx, dy, norm = 1.0, 0.0, 1.0
     base_ux, base_uy = dx / norm, dy / norm
-    m = cfg.closed_wall_margin_m
     needed_inward = max(cfg.push_distance_m, cfg.open_wall_margin_m - candidate.nearest_wall_dist_m + 0.025)
     base_dist = min(needed_inward, max(0.035, norm))
 
-    # Filter out the target block itself from obstacle list
     obstacles = [pt for pt in other_xys if math.hypot(pt[0] - bx, pt[1] - by) > 0.012]
+    geom_target = geometry_for_color(candidate.detection.color, cfg.color_geometry)
+    back_offset = max(0.038, 0.5 * geom_target.length_m + 0.008)
+    min_start_clear_target = 0.5 * geom_target.height_m + 0.008  # ~31 mm RS PRO, ~28 mm beige
+    min_start_clear_nbr = 0.036  # never descend on top of a neighbouring block
 
     best_choice: tuple | None = None
-    geom_target = geometry_for_color(candidate.detection.color, cfg.color_geometry)
-    # Clear the block's half-length + half pusher blade (~5 mm) so the gripper descends onto open floor, NOT on top of the block!
-    back_offset = max(0.038, 0.5 * geom_target.length_m + 0.008)
-    min_start_clear_m = 0.5 * geom_target.height_m + 0.008  # ~31 mm for RS PRO, ~28 mm for beige
     for deg in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -70.0, 70.0, -80.0, 80.0):
         rad = math.radians(deg)
         c, s = math.cos(rad), math.sin(rad)
         ux = base_ux * c - base_uy * s
         uy = base_ux * s + base_uy * c
 
-        # Start behind the block's wall-side edge, clamped inside closed-gripper wall margin
-        sx = min(max(bx - ux * back_offset, bin_fp.x_min + m), bin_fp.x_max - m)
-        sy = min(max(by - uy * back_offset, bin_fp.y_min + m), bin_fp.y_max - m)
-        start_dist_from_block = math.hypot(sx - bx, sy - by)
-        start_clears_block = start_dist_from_block >= min_start_clear_m
+        # Orient closed pink fingers so their flat 20 mm face (along tool X) is perpendicular to push dir
+        push_yaw_deg = round((math.degrees(math.atan2(uy, ux)) + 90.0) % 180.0, 1)
 
-        # Tentative end point along this direction
-        ex = min(max(sx + ux * base_dist, bin_fp.x_min + m), bin_fp.x_max - m)
-        ey = min(max(sy + uy * base_dist, bin_fp.y_min + m), bin_fp.y_max - m)
-        # For wall blocks, reject directions that don't move inward; for interior (trapped) relocates, stay in safe zone
+        # Compute exact yaw-specific wall margins (mx, my) at closed opening (0.0 mm) + 0.5 mm rounding pad
+        fz_here = floor_z_at((bx, by), floor_z_m, floor)
+        _, mx, my = check_yaw_bin_clearance((bx, by), push_yaw_deg, bin_fp, fz_here, 0.0, cfg, floor=floor)
+        mx_pad, my_pad = mx + 0.0005, my + 0.0005
+        if bin_fp.x_min + mx_pad >= bin_fp.x_max - mx_pad or bin_fp.y_min + my_pad >= bin_fp.y_max - my_pad:
+            continue
+
+        sx = min(max(bx - ux * back_offset, bin_fp.x_min + mx_pad), bin_fp.x_max - mx_pad)
+        sy = min(max(by - uy * back_offset, bin_fp.y_min + my_pad), bin_fp.y_max - my_pad)
+
+        # CRITICAL #3: start point MUST NOT land on target block OR on any neighbour block!
+        if math.hypot(sx - bx, sy - by) < min_start_clear_target:
+            continue
+        if any(math.hypot(sx - ox, sy - oy) < min_start_clear_nbr for ox, oy in obstacles):
+            continue
+
+        ex = min(max(sx + ux * base_dist, bin_fp.x_min + mx_pad), bin_fp.x_max - mx_pad)
+        ey = min(max(sy + uy * base_dist, bin_fp.y_min + my_pad), bin_fp.y_max - my_pad)
+
+        # Verify entire segment clears all 4 bin walls at push_yaw_deg
+        if not check_segment_bin_clearance((sx, sy), (ex, ey), push_yaw_deg, bin_fp, floor_z_m, 0.0, cfg, floor=floor):
+            continue
+
         end_wall_clear = nearest_wall_distance_m((ex, ey), bin_fp)
         if candidate.zone != "pickable":
             if end_wall_clear <= candidate.nearest_wall_dist_m + 0.005:
                 continue
         else:
-            if end_wall_clear < cfg.open_wall_margin_m:
+            if math.hypot(ex - sx, ey - sy) < 0.025:
                 continue
 
-        # Check corridor obstacles ahead along [target -> end] (t > 0.05 ignores neighbours we are steering away from)
         blocking_ts: list[float] = []
         for ox, oy in obstacles:
             dist, t = _point_segment_distance_and_t(ox, oy, bx, by, ex, ey)
             if dist < cfg.push_corridor_half_width_m and t > 0.05:
                 blocking_ts.append(t)
 
-        # If blocked far along the lane, try shortening the push to stop safely before the first obstacle
         seg_len = math.hypot(ex - sx, ey - sy)
         if blocking_ts and seg_len > 1e-6:
             first_t = min(blocking_ts)
-            # Stop ~corridor_half_width before the obstacle
             safe_dist = max(0.025, first_t * seg_len - cfg.push_corridor_half_width_m)
             if safe_dist < seg_len:
-                ex_short = min(max(sx + ux * safe_dist, bin_fp.x_min + m), bin_fp.x_max - m)
-                ey_short = min(max(sy + uy * safe_dist, bin_fp.y_min + m), bin_fp.y_max - m)
-                if nearest_wall_distance_m((ex_short, ey_short), bin_fp) > candidate.nearest_wall_dist_m + 0.005:
+                ex_short = min(max(sx + ux * safe_dist, bin_fp.x_min + mx), bin_fp.x_max - mx)
+                ey_short = min(max(sy + uy * safe_dist, bin_fp.y_min + my), bin_fp.y_max - my)
+                if (
+                    nearest_wall_distance_m((ex_short, ey_short), bin_fp) > candidate.nearest_wall_dist_m + 0.005
+                    and check_segment_bin_clearance((sx, sy), (ex_short, ey_short), push_yaw_deg, bin_fp, floor_z_m, 0.0, cfg, floor=floor)
+                ):
                     ex, ey = ex_short, ey_short
                     blocking_ts = [
                         t
@@ -746,29 +1059,28 @@ def plan_wall_push(
 
         n_obs = len(blocking_ts)
         actual_dist = math.hypot(ex - sx, ey - sy)
+        if actual_dist < 0.020:
+            continue
         end_wall_clear = nearest_wall_distance_m((ex, ey), bin_fp)
         reaches_pickable = end_wall_clear >= cfg.open_wall_margin_m
-        # Prefer: start lands on empty floor (not on top of block!) -> 0 corridor obstacles -> reaches pickable zone -> smallest steering angle -> most inward gain
-        score = (0 if start_clears_block else 1, n_obs, 0 if reaches_pickable else 1, abs(deg), -end_wall_clear, -actual_dist)
+        score = (n_obs, 0 if reaches_pickable else 1, abs(deg), -end_wall_clear, -actual_dist)
         if best_choice is None or score < best_choice[0]:
-            best_choice = (score, sx, sy, ex, ey, ux, uy, actual_dist, n_obs, deg)
+            best_choice = (score, sx, sy, ex, ey, ux, uy, actual_dist, n_obs, deg, push_yaw_deg)
 
-    assert best_choice is not None
-    _, sx, sy, ex, ey, ux, uy, actual_dist, n_obs, steer_deg = best_choice
+    if best_choice is None:
+        return None
+    _, sx, sy, ex, ey, ux, uy, actual_dist, n_obs, steer_deg, push_yaw_deg = best_choice
 
-    # Heights: raise tips for stacked wall blocks so we push the TOP block (not the one underneath),
-    # then convert tip target -> TCP z by adding FINGERTIP_BELOW_TCP_M (0.032 m).
-    base_tip_z = floor_z_m + max(cfg.push_tip_height_above_floor_m, cfg.min_floor_clearance_m)
+    # CRITICAL #2: worst-case tilted floor plane across [start, end] + >= 5 mm floor clearance!
+    worst_floor_z = max(floor_z_at((sx, sy), floor_z_m, floor), floor_z_at((ex, ey), floor_z_m, floor))
+    base_tip_z = worst_floor_z + max(cfg.push_tip_height_above_floor_m, cfg.min_floor_clearance_m)
     tip_z = min(
         base_tip_z + candidate.est_layer * cfg.push_layer_height_m,
         bin_fp.wall_top_z_m - 0.010,
     )
     push_tcp_z = tip_z + _tool.FINGERTIP_BELOW_TCP_M
     hover_tcp_z = bin_fp.wall_top_z_m + cfg.push_hover_above_rim_m + _tool.FINGERTIP_BELOW_TCP_M
-    transit_tcp_z = bin_fp.wall_top_z_m + _tool.TRANSIT_TIPS_ABOVE_WALL_M + _tool.FINGERTIP_BELOW_TCP_M
-
-    # Orient closed pink fingers so their flat 20 mm face is perpendicular to the push direction (blade sweep)
-    push_yaw_deg = round((math.degrees(math.atan2(uy, ux)) + 90.0) % 180.0, 1)
+    transit_tcp_z = effective_transit_tcp_z_m(bin_fp, floor_z_m, floor)
 
     may_tumble = candidate.est_layer > 0
     steer_note = f", steered {steer_deg:+.0f} deg" if abs(steer_deg) > 1e-3 else ""
@@ -805,43 +1117,44 @@ def plan_boundary_sweep(
     *,
     cfg: PileStrategyConfig = PileStrategyConfig(),
     target_wall: Literal["x_min", "x_max", "y_min", "y_max"] = "y_min",
+    floor: FloorConfig | None = None,
 ) -> PushAction | None:
-    """Plan a flat-face boundary sweep to corral scattered blocks into an organised graspable cluster.
-
-    Sweeps with the flat 20 mm side of the closed pink fingers perpendicular to the sweep axis,
-    stopping at `open_wall_margin_m` from the target boundary so swept blocks stay cleanly graspable.
-    """
+    """Plan a wall-clearance-verified flat-face boundary sweep using tilted floor Z + >= 5 mm clearance."""
     in_bin = [c for c in candidates if c.zone != "outside"]
     if not in_bin:
         return None
     cx, cy = bin_center_xy(bin_fp)
-    m_stop = cfg.open_wall_margin_m
-    m_start = cfg.closed_wall_margin_m + 0.010
+    fz_mid = floor_z_at((cx, cy), floor_z_m, floor)
+    push_yaw_deg = 0.0 if target_wall in ("y_min", "y_max") else 90.0
+    _, mx, my = check_yaw_bin_clearance((cx, cy), push_yaw_deg, bin_fp, fz_mid, 0.0, cfg, floor=floor)
+    m_stop = max(cfg.open_wall_margin_m, my if target_wall in ("y_min", "y_max") else mx)
 
     if target_wall == "y_min":
-        sx, sy = cx, bin_fp.y_max - m_start
+        sx, sy = cx, bin_fp.y_max - my - 0.005
         ex, ey = cx, bin_fp.y_min + m_stop
     elif target_wall == "y_max":
-        sx, sy = cx, bin_fp.y_min + m_start
+        sx, sy = cx, bin_fp.y_min + my + 0.005
         ex, ey = cx, bin_fp.y_max - m_stop
     elif target_wall == "x_min":
-        sx, sy = bin_fp.x_max - m_start, cy
+        sx, sy = bin_fp.x_max - mx - 0.005, cy
         ex, ey = bin_fp.x_min + m_stop, cy
     else:
-        sx, sy = bin_fp.x_min + m_start, cy
+        sx, sy = bin_fp.x_min + mx + 0.005, cy
         ex, ey = bin_fp.x_max - m_stop, cy
 
     dx, dy = ex - sx, ey - sy
     dist = math.hypot(dx, dy)
     if dist < 0.02:
         return None
-    ux, uy = dx / dist, dy / dist
-    push_yaw_deg = round((math.degrees(math.atan2(uy, ux)) + 90.0) % 180.0, 1)
+    if not check_segment_bin_clearance((sx, sy), (ex, ey), push_yaw_deg, bin_fp, floor_z_m, 0.0, cfg, floor=floor):
+        return None
 
-    tip_z = floor_z_m + max(cfg.push_tip_height_above_floor_m, cfg.min_floor_clearance_m)
+    ux, uy = dx / dist, dy / dist
+    worst_floor_z = max(floor_z_at((sx, sy), floor_z_m, floor), floor_z_at((ex, ey), floor_z_m, floor))
+    tip_z = worst_floor_z + max(cfg.push_tip_height_above_floor_m, cfg.min_floor_clearance_m)
     push_tcp_z = tip_z + _tool.FINGERTIP_BELOW_TCP_M
     hover_tcp_z = bin_fp.wall_top_z_m + cfg.push_hover_above_rim_m + _tool.FINGERTIP_BELOW_TCP_M
-    transit_tcp_z = bin_fp.wall_top_z_m + _tool.TRANSIT_TIPS_ABOVE_WALL_M + _tool.FINGERTIP_BELOW_TCP_M
+    transit_tcp_z = effective_transit_tcp_z_m(bin_fp, floor_z_m, floor)
 
     return PushAction(
         target=in_bin[0],
@@ -860,7 +1173,7 @@ def plan_boundary_sweep(
         target_layer=0,
         may_tumble=False,
         needs_resurvey=True,
-        reason=f"boundary sweep {dist*100:.1f} cm toward {target_wall} (yaw={push_yaw_deg:.0f} deg, stops inside safe grasp zone)",
+        reason=f"boundary sweep {dist*100:.1f} cm toward {target_wall} (yaw={push_yaw_deg:.0f} deg, wall-clearance verified)",
     )
 
 
@@ -870,14 +1183,22 @@ def estimate_grasp_start_tcp_z_m(
     *,
     layer_height_m: float = 0.015,
     approach_margin_m: float = 0.025,
+    is_on_edge: bool = False,
+    floor: FloorConfig | None = None,
+    cfg: PileStrategyConfig = PileStrategyConfig(),
 ) -> float:
-    """Safe TCP z to begin guarded descent above a block (higher for stacked layers)."""
-    est_top_z = floor_z_m + (candidate.est_layer + 1) * layer_height_m
+    """Safe TCP z to begin guarded descent above a block (clears stacked layers AND 46.5 mm on-edge blocks)."""
+    fz = floor_z_at(candidate.xy_m, floor_z_m, floor)
+    if is_on_edge:
+        geom = geometry_for_color(candidate.detection.color, cfg.color_geometry)
+        est_top_z = fz + max(geom.height_m, (candidate.est_layer + 1) * layer_height_m)
+    else:
+        est_top_z = fz + (candidate.est_layer + 1) * layer_height_m
     return round(est_top_z + approach_margin_m + _tool.FINGERTIP_BELOW_TCP_M, 4)
 
 
 # ---------------------------------------------------------------------------
-# Main action selector (top-down + middle-first + wall push)
+# Main action selector (unoccluded top-down + wall-safe pick/spread/push)
 # ---------------------------------------------------------------------------
 
 def plan_next_action(
@@ -891,29 +1212,30 @@ def plan_next_action(
     floor_px_per_m2: float | None = None,
     recent_push_xys: Sequence[tuple[float, float]] = (),
     failed_pick_xys: Sequence[tuple[float, float]] = (),
+    floor: FloorConfig | None = None,
+    gripper_calib: GripperCalibration | None = None,
+    survey_tcp_pose: Sequence[float] | None = None,
+    calib: FisheyeCalibration | None = None,
+    cam_to_base_yaw_offset_deg: float = 0.0,
 ) -> PileAction:
-    """Choose the next action: pick top/middle pickable block, or push a side block inward.
+    """Choose the next wall-safe action: pick, spread_pick_drop, push, or none.
 
-    No colour priority is applied unless `needed_colors` is explicitly provided.
+    Strict invariants:
+      - Never picks an occluded block while any unoccluded wall-safe pick/spread/push exists.
+      - Every pick yaw is verified via check_yaw_bin_clearance() using real config/gripper.json widths.
+      - failed_pick_xys is checked on BOTH middle picks AND wall-parallel picks (never loops).
+      - No colour priority unless needed_colors is explicitly passed.
     """
-    assessment = assess_pile(detections, xy_by_index, bin_fp, cfg=cfg, floor_px_per_m2=floor_px_per_m2)
+    gcal = gripper_calib or GripperCalibration.load()
+    transit_z = effective_transit_tcp_z_m(bin_fp, floor_z_m, floor)
+    assessment = assess_pile(
+        detections, xy_by_index, bin_fp, cfg=cfg, floor_px_per_m2=floor_px_per_m2, floor_z_m=floor_z_m, floor=floor
+    )
     in_bin = [c for c in assessment.candidates if c.zone != "outside"]
     if not in_bin:
-        return PileAction(kind="none", assessment=assessment, reason="no blocks inside source bin")
+        return PileAction(kind="none", assessment=assessment, transit_tcp_z_m=transit_z, reason="no blocks inside source bin")
 
     color_set = set(needed_colors) if needed_colors else None
-    pickable = [c for c in in_bin if c.zone == "pickable"]
-    wall_blocked = [c for c in in_bin if c.zone in ("wall_pushable", "wall_corner_tight")]
-
-    # Optional colour filter if caller requested specific colours (falls back to all if none match)
-    if color_set is not None:
-        pickable_needed = [c for c in pickable if c.detection.color in color_set]
-        if pickable_needed:
-            pickable = pickable_needed
-        wall_needed = [c for c in wall_blocked if c.detection.color in color_set]
-        if wall_needed:
-            wall_blocked = wall_needed
-
     all_in_bin_xys = [c.xy_m for c in in_bin]
 
     def _failed_pick_count(xy: tuple[float, float]) -> int:
@@ -922,110 +1244,174 @@ def plan_next_action(
     def _recent_push_count(xy: tuple[float, float]) -> int:
         return sum(1 for px, py in recent_push_xys if math.hypot(px - xy[0], py - xy[1]) < 0.025)
 
-    # Separate clean pickable blocks from partially-trapped blocks that already failed a grasp attempt,
-    # and strictly separate UNOCCLUDED from OCCLUDED so we NEVER grab underneath a top block
-    # (even if the top block sits just outside the 99 mm green zone in wall_pushable!).
-    clean_pickable = [c for c in pickable if _failed_pick_count(c.xy_m) == 0]
-    unoccluded_pickable = [c for c in clean_pickable if not c.occluded]
-    occluded_pickable = [c for c in clean_pickable if c.occluded]
-    trapped_pickable = [c for c in pickable if _failed_pick_count(c.xy_m) > 0]
-
-    def _make_pick_action(chosen: ScoredCandidate, note_prefix: str) -> PileAction:
-        edge_plan = detect_on_edge_and_plan_pinch(chosen.detection, cfg)
-        best_yaw = (
-            edge_plan.grasp_yaw_deg
+    def _make_pick_action(chosen: ScoredCandidate, yaw_deg: float, note_prefix: str) -> PileAction:
+        edge_plan = detect_on_edge_and_plan_pinch(
+            chosen.detection,
+            cfg,
+            gripper_calib=gcal,
+            survey_tcp_pose=survey_tcp_pose,
+            calib=calib,
+            cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+        )
+        grasp_mm = edge_plan.pinch_width_mm if edge_plan.is_on_edge else chosen.grasp_width_mm
+        preopen_mm = (
+            edge_plan.pre_open_width_mm
             if edge_plan.is_on_edge
-            else compute_optimal_grasp_yaw(chosen.detection, chosen.xy_m, bin_fp, all_in_bin_xys, cfg)
+            else preopen_width_mm_for_color(chosen.detection.color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry)
         )
         return PileAction(
             kind="pick",
             candidate=chosen,
-            grasp_width_mm=edge_plan.pinch_width_mm if edge_plan.is_on_edge else chosen.grasp_width_mm,
-            grasp_yaw_deg=best_yaw,
-            est_grasp_start_tcp_z_m=estimate_grasp_start_tcp_z_m(chosen, floor_z_m),
+            grasp_width_mm=grasp_mm,
+            preopen_width_mm=preopen_mm,
+            preopen_command_m=round(gcal.actual_mm_to_command_m(preopen_mm), 4),
+            grasp_command_m=round(gcal.actual_mm_to_command_m(grasp_mm), 4),
+            grasp_yaw_deg=yaw_deg,
+            est_grasp_start_tcp_z_m=estimate_grasp_start_tcp_z_m(
+                chosen, floor_z_m, is_on_edge=edge_plan.is_on_edge, floor=floor, cfg=cfg
+            ),
+            transit_tcp_z_m=transit_z,
             edge_pinch=edge_plan if edge_plan.is_on_edge else None,
             assessment=assessment,
             reason=(
                 f"{note_prefix} [{edge_plan.reason}]: {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
                 if edge_plan.is_on_edge
-                else f"{note_prefix} (yaw={best_yaw:.0f} deg): {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
+                else f"{note_prefix} (yaw={yaw_deg:.0f} deg): {chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
             ),
         )
 
-    # 1) Priority 1: UNOCCLUDED pickable blocks (highest layer & highest apparent area_ratio first!)
-    if unoccluded_pickable:
-        if assessment.is_pile_mode:
-            unoccluded_pickable.sort(
-                key=lambda c: (
-                    -c.est_layer,
-                    -round(c.area_ratio, 3),
-                    -c.top_score,
-                    c.dist_to_bin_center_m,
-                )
-            )
-            mode_note = (
-                f"pile-mode top/unoccluded pick (layer={unoccluded_pickable[0].est_layer}, "
-                f"vis={unoccluded_pickable[0].visible_fraction:.0%}, ar={unoccluded_pickable[0].area_ratio:.3f})"
-            )
-        else:
-            unoccluded_pickable.sort(
-                key=lambda c: (
-                    -c.est_layer,
-                    -round(c.area_ratio, 3),
-                    -c.top_score,
-                    -c.min_neighbor_px,
-                    c.dist_to_bin_center_m,
-                )
-            )
-            mode_note = f"sparse unoccluded pick (vis={unoccluded_pickable[0].visible_fraction:.0%}, ar={unoccluded_pickable[0].area_ratio:.3f})"
-        return _make_pick_action(unoccluded_pickable[0], mode_note)
+    # Evaluate wall-safe pick yaw for every block inside the bin (handles narrow real 230.9 mm bin cleanly!)
+    candidates_pool = in_bin
+    if color_set is not None:
+        needed_pool = [c for c in in_bin if c.detection.color in color_set]
+        if needed_pool:
+            candidates_pool = needed_pool
 
-    # 2) Priority 2 (Gap a): UNOCCLUDED wall-parallel graspable blocks — grab top blocks near the wall
-    # BEFORE ever touching an occluded middle block underneath them!
-    if cfg.enable_wall_parallel_grasp:
-        wp_candidates: list[tuple[ScoredCandidate, float, str]] = []
-        for c in wall_blocked:
-            if c.occluded:
-                continue
-            ok_wp, wp_yaw, wall_name = compute_wall_parallel_grasp_yaw(c.xy_m, bin_fp, cfg, floor_z_m=floor_z_m)
+    feasible_picks: list[tuple[ScoredCandidate, float]] = []
+    trapped_picks: list[tuple[ScoredCandidate, float]] = []
+    wall_blocked: list[ScoredCandidate] = []
+    for c in candidates_pool:
+        edge_plan = detect_on_edge_and_plan_pinch(
+            c.detection,
+            cfg,
+            gripper_calib=gcal,
+            survey_tcp_pose=survey_tcp_pose,
+            calib=calib,
+            cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+        )
+        open_mm = (
+            edge_plan.pre_open_width_mm
+            if edge_plan.is_on_edge
+            else preopen_width_mm_for_color(c.detection.color, preopen_margin_mm=cfg.preopen_margin_mm, overrides=cfg.color_geometry)
+        )
+        ok_yaw, best_yaw = compute_optimal_grasp_yaw(
+            c.detection,
+            c.xy_m,
+            bin_fp,
+            all_in_bin_xys,
+            cfg,
+            floor_z_m=floor_z_m,
+            floor=floor,
+            opening_mm=open_mm,
+            survey_tcp_pose=survey_tcp_pose,
+            calib=calib,
+            cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+        )
+        # Also try Gap (a) wall-parallel yaw if orientation allows
+        if not ok_yaw and cfg.enable_wall_parallel_grasp:
+            base_angle = image_angle_to_base_yaw_deg(
+                c.detection.angle_deg,
+                survey_tcp_pose=survey_tcp_pose,
+                calib=calib,
+                cam_to_base_yaw_offset_deg=cam_to_base_yaw_offset_deg,
+            )
+            ok_wp, wp_yaw, _ = compute_wall_parallel_grasp_yaw(
+                c.xy_m, bin_fp, cfg, floor_z_m=floor_z_m, floor=floor, opening_mm=open_mm, block_base_yaw_deg=base_angle
+            )
             if ok_wp:
-                wp_candidates.append((c, wp_yaw, wall_name))
-        if wp_candidates:
-            wp_candidates.sort(
+                ok_yaw, best_yaw = True, wp_yaw
+
+        if ok_yaw:
+            if _failed_pick_count(c.xy_m) == 0:
+                feasible_picks.append((c, best_yaw))
+            else:
+                trapped_picks.append((c, best_yaw))
+        else:
+            wall_blocked.append(c)
+
+    # 1) Priority 1: UNOCCLUDED wall-safe picks (both interior AND orientation-aligned wall-parallel!)
+    unoccluded_picks = [(c, y) for c, y in feasible_picks if not c.occluded]
+    if unoccluded_picks:
+        if assessment.is_pile_mode:
+            unoccluded_picks.sort(
                 key=lambda item: (
                     -item[0].est_layer,
                     -round(item[0].area_ratio, 3),
                     -item[0].top_score,
-                    -item[0].nearest_wall_dist_m,
+                    item[0].dist_to_bin_center_m,
                 )
             )
-            chosen, wp_yaw, wall_name = wp_candidates[0]
-            edge_plan = detect_on_edge_and_plan_pinch(chosen.detection, cfg)
+            c0, y0 = unoccluded_picks[0]
+            note = f"pile-mode top/unoccluded pick (layer={c0.est_layer}, vis={c0.visible_fraction:.0%}, ar={c0.area_ratio:.3f})"
+        else:
+            unoccluded_picks.sort(
+                key=lambda item: (
+                    -item[0].est_layer,
+                    -round(item[0].area_ratio, 3),
+                    -item[0].top_score,
+                    -item[0].min_neighbor_px,
+                    item[0].dist_to_bin_center_m,
+                )
+            )
+            c0, y0 = unoccluded_picks[0]
+            note = f"sparse unoccluded pick (vis={c0.visible_fraction:.0%}, ar={c0.area_ratio:.3f})"
+        return _make_pick_action(c0, y0, note)
+
+    # 2) Priority 2: Trapped/failed-pick blocks -> spread via PICK-AND-DROP at bin centre (Yubo's direction)
+    # or wall-safe relocate push if prefer_pick_and_drop_spread is False.
+    if trapped_picks:
+        trapped_picks.sort(key=lambda item: (1 if item[0].occluded else 0, -round(item[0].visible_fraction, 2), -round(item[0].area_ratio, 3)))
+        c_trapped, y_trapped = trapped_picks[0]
+        if cfg.prefer_pick_and_drop_spread:
+            spread = plan_spread_pick_and_drop(
+                c_trapped, y_trapped, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys, floor=floor, gripper_calib=gcal
+            )
+            if spread is not None:
+                return PileAction(
+                    kind="spread_pick_drop",
+                    candidate=c_trapped,
+                    spread=spread,
+                    grasp_width_mm=spread.grasp_width_mm,
+                    preopen_width_mm=spread.preopen_width_mm,
+                    preopen_command_m=spread.preopen_command_m,
+                    grasp_command_m=spread.grasp_command_m,
+                    grasp_yaw_deg=spread.pick_yaw_deg,
+                    transit_tcp_z_m=spread.transit_tcp_z_m,
+                    assessment=assessment,
+                    reason=f"relocate trapped {c_trapped.detection.color} via pick-and-drop: {spread.reason}",
+                )
+        push = plan_wall_push(c_trapped, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys, floor=floor)
+        if push is not None:
             return PileAction(
-                kind="pick",
-                candidate=chosen,
-                grasp_width_mm=chosen.grasp_width_mm,
-                grasp_yaw_deg=wp_yaw,
-                est_grasp_start_tcp_z_m=estimate_grasp_start_tcp_z_m(chosen, floor_z_m),
-                edge_pinch=edge_plan if edge_plan.is_on_edge else None,
+                kind="push",
+                candidate=c_trapped,
+                push=push,
+                transit_tcp_z_m=push.transit_tcp_z_m,
                 assessment=assessment,
-                reason=(
-                    f"wall-parallel grasp (yaw={wp_yaw:.0f} deg parallel to {wall_name}, no push needed): "
-                    f"{chosen.detection.color} at ({chosen.xy_m[0]:.3f}, {chosen.xy_m[1]:.3f})"
-                ),
+                reason=f"relocate partially-trapped {c_trapped.detection.color} block (avoid repeat grasp): {push.reason}",
             )
 
-    # 3) Priority 3: UNOCCLUDED wall-blocked blocks that cannot be wall-parallel grasped (push them inward first
-    # so any top block resting over an occluded middle block is cleared off the top before picking underneath)
+    # 3) Priority 3: Unoccluded wall-blocked blocks (wall-clearance-verified inward push if enabled & safe)
     fresh_unoccluded_wall = [
         c for c in wall_blocked
         if not c.occluded and _recent_push_count(c.xy_m) < cfg.max_pushes_same_spot
     ]
-    if fresh_unoccluded_wall:
-        planned_top_wall = [
-            (c, plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys))
-            for c in fresh_unoccluded_wall
-        ]
+    planned_top_wall: list[tuple[ScoredCandidate, PushAction]] = []
+    for c in fresh_unoccluded_wall:
+        p_act = plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys, floor=floor)
+        if p_act is not None:
+            planned_top_wall.append((c, p_act))
+    if planned_top_wall:
         planned_top_wall.sort(
             key=lambda item: (
                 -item[0].est_layer,
@@ -1042,63 +1428,60 @@ def plan_next_action(
             kind="push",
             candidate=chosen,
             push=push,
+            transit_tcp_z_m=push.transit_tcp_z_m,
             assessment=assessment,
             reason=push.reason,
         )
 
-    # 4) Priority 4: Relocate partially-trapped pickable blocks that already failed a grasp
-    if trapped_pickable:
-        trapped_pickable.sort(key=lambda c: (1 if c.occluded else 0, -round(c.visible_fraction, 2), -round(c.area_ratio, 3)))
-        chosen = trapped_pickable[0]
-        push = plan_wall_push(chosen, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys)
+    # 4) Priority 4: Fallback to occluded wall-safe picks ONLY when no unoccluded pick/push is available
+    occluded_picks = [(c, y) for c, y in feasible_picks if c.occluded]
+    if occluded_picks:
+        occluded_picks.sort(
+            key=lambda item: (
+                -round(item[0].visible_fraction, 2),
+                -round(item[0].area_ratio, 3),
+                -item[0].top_score,
+                item[0].dist_to_bin_center_m,
+            )
+        )
+        c0, y0 = occluded_picks[0]
+        note = f"fallback most-visible pick (vis={c0.visible_fraction:.0%}, ar={c0.area_ratio:.3f})"
+        return _make_pick_action(c0, y0, note)
+
+    # 5) Priority 5: Fallback to any remaining wall-safe push (occluded or previously attempted wall blocks)
+    planned_fallback_pushes: list[tuple[ScoredCandidate, PushAction]] = []
+    for c in wall_blocked:
+        p_act = plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys, floor=floor)
+        if p_act is not None:
+            planned_fallback_pushes.append((c, p_act))
+    if planned_fallback_pushes:
+        planned_fallback_pushes.sort(
+            key=lambda item: (
+                1 if _recent_push_count(item[0].xy_m) >= cfg.max_pushes_same_spot else 0,
+                1 if item[0].occluded else 0,
+                -round(item[0].visible_fraction, 2),
+                -round(item[0].area_ratio, 3),
+                -item[0].est_layer,
+                item[1].corridor_obstacles,
+                abs(item[1].steered_angle_deg),
+                -item[0].top_score,
+            )
+        )
+        chosen, push = planned_fallback_pushes[0]
         return PileAction(
             kind="push",
             candidate=chosen,
             push=push,
+            transit_tcp_z_m=push.transit_tcp_z_m,
             assessment=assessment,
-            reason=f"relocate partially-trapped {chosen.detection.color} block (avoid repeat grasp): {push.reason}",
+            reason=push.reason,
         )
 
-    # 5) Priority 5: Fallback to occluded pickable blocks ONLY when zero unoccluded blocks remain anywhere in bin
-    if occluded_pickable:
-        occluded_pickable.sort(
-            key=lambda c: (
-                -round(c.visible_fraction, 2),
-                -round(c.area_ratio, 3),
-                -c.top_score,
-                c.dist_to_bin_center_m,
-            )
-        )
-        chosen = occluded_pickable[0]
-        mode_note = f"fallback most-visible pick (vis={chosen.visible_fraction:.0%}, ar={chosen.area_ratio:.3f})"
-        return _make_pick_action(chosen, mode_note)
-
-    # 6) Priority 6: Fallback to remaining wall-blocked pushes (occluded or previously pushed corner blocks)
-    planned_pushes = [
-        (c, plan_wall_push(c, bin_fp, floor_z_m, cfg=cfg, other_xys=all_in_bin_xys))
-        for c in wall_blocked
-    ]
-    planned_pushes.sort(
-        key=lambda item: (
-            1 if _recent_push_count(item[0].xy_m) >= cfg.max_pushes_same_spot else 0,
-            1 if item[0].occluded else 0,
-            -round(item[0].visible_fraction, 2),
-            -round(item[0].area_ratio, 3),
-            -item[0].est_layer,
-            item[1].corridor_obstacles,
-            0 if item[0].zone == "wall_pushable" else 1,
-            abs(item[1].steered_angle_deg),
-            -item[0].top_score,
-            -item[0].nearest_wall_dist_m,
-        )
-    )
-    chosen, push = planned_pushes[0]
     return PileAction(
-        kind="push",
-        candidate=chosen,
-        push=push,
+        kind="none",
         assessment=assessment,
-        reason=push.reason,
+        transit_tcp_z_m=transit_z,
+        reason="no wall-safe pick, spread, or push available for remaining tight-corner blocks",
     )
 
 
@@ -1108,60 +1491,28 @@ def plan_next_action(
 
 def execute_push_plan(
     push: PushAction,
+    runner: Any = None,
     *,
-    runner: Any | None = None,
     dry_run: bool = True,
 ) -> list[str]:
-    """Generate (and optionally execute) the motion sequence for a closed-gripper wall push.
+    """Log (dry_run=True) a closed-gripper wall push sequence; live execution stays gated.
 
-    Defaults to dry_run=True so calling this never moves the physical robot unless explicitly enabled.
+    Live execution (dry_run=False) ALWAYS raises NotImplementedError (even when runner is None)
+    until safety-reviewed and explicitly enabled on UR12e_2.
     """
+    if not dry_run:
+        raise NotImplementedError(
+            "Live closed-gripper push execution is intentionally disabled until Yubo's safety review is approved."
+        )
     sx, sy = push.start_xy_m
     ex, ey = push.end_xy_m
     steps = [
-        "gripper_close(width_mm=0.0)",
-        f"move_l(x={sx:.4f}, y={sy:.4f}, z={push.hover_tcp_z_m:.4f}, speed=0.06)",
-        f"guarded_descend(x={sx:.4f}, y={sy:.4f}, z={push.push_tcp_z_m:.4f}, speed=0.015, fz_limit={push.force_limit_n:.1f}N)",
-        f"guarded_push(x={ex:.4f}, y={ey:.4f}, z={push.push_tcp_z_m:.4f}, speed={push.speed_m_s:.3f}, f_limit={push.force_limit_n:.1f}N)",
-        f"lift_straight_up(z={push.transit_tcp_z_m:.4f}, speed=0.05)",
-        "resurvey_cam2()  # verify where block settled (re-push if still in wall zone)",
+        f"dry-run: close_gripper(0.0 mm) for flat-face push (yaw={push.push_yaw_deg:.1f} deg)",
+        f"dry-run: move_l_transit(x={sx:.4f}, y={sy:.4f}, z={push.transit_tcp_z_m:.4f})",
+        f"dry-run: move_l_hover(x={sx:.4f}, y={sy:.4f}, z={push.hover_tcp_z_m:.4f})",
+        f"dry-run: guarded_descend(x={sx:.4f}, y={sy:.4f}, z={push.push_tcp_z_m:.4f}, fz_limit={push.force_limit_n:.1f} N)",
+        f"dry-run: guarded_push(x={ex:.4f}, y={ey:.4f}, z={push.push_tcp_z_m:.4f}, speed={push.speed_m_s:.3f} m/s, f_limit={push.force_limit_n:.1f} N)",
+        f"dry-run: retract(x={ex:.4f}, y={ey:.4f}, z={push.transit_tcp_z_m:.4f})",
+        "dry-run: resurvey_cam2() # verify settled block XY after push (re-push if tumbled/not yet pickable)",
     ]
-    if dry_run or runner is None:
-        return [f"dry-run: {s}" for s in steps]
-    raise NotImplementedError(
-        "Live push execution is intentionally gated until offline/sim validation passes and safety review is complete."
-    )
-
-
-__all__ = [
-    "BlockGeometry",
-    "ContactZCheck",
-    "DEFAULT_BLOCK_COUNTS",
-    "DEFAULT_COLOR_GEOMETRY",
-    "DEFAULT_TOTAL_BLOCKS",
-    "EdgePinchPlan",
-    "PileAction",
-    "PileAssessment",
-    "PileStrategyConfig",
-    "PushAction",
-    "RS_PRO_878_7496",
-    "ScoredCandidate",
-    "WIELAND_WTN_4",
-    "assess_pile",
-    "bin_center_xy",
-    "check_contact_z_stacked",
-    "check_yaw_bin_clearance",
-    "classify_zone",
-    "compute_optimal_grasp_yaw",
-    "compute_wall_parallel_grasp_yaw",
-    "detect_on_edge_and_plan_pinch",
-    "estimate_grasp_start_tcp_z_m",
-    "execute_push_plan",
-    "geometry_for_color",
-    "grasp_width_mm_for_color",
-    "gripper_wall_margins_m",
-    "nearest_wall_distance_m",
-    "plan_boundary_sweep",
-    "plan_next_action",
-    "plan_wall_push",
-]
+    return steps
