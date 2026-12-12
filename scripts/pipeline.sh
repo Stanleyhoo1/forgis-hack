@@ -50,7 +50,7 @@ import re, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 for path in list(root.rglob("*")):
-    if path.is_file() and re.search(sys.argv[2], path.relative_to(root).as_posix()):
+    if path.is_file() and re.match(sys.argv[2], path.relative_to(root).as_posix()):
         path.unlink()
 PYEOF
   [ -n "${SKILLS_SRC:-}" ] && gcloud storage rsync -r "$SKILLS_SRC" "$SKILLS"
