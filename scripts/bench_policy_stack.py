@@ -301,6 +301,7 @@ class MockGrootServer:
         self.port: int = 0
         self.requests_seen: int = 0
         self.jpeg_frames_decoded: int = 0
+        self.last_state_gripper: float | None = None
 
     def start(self) -> int:
         import zmq
@@ -360,6 +361,8 @@ class MockGrootServer:
                 decode_video(obs)
                 if had_jpeg:
                     self.jpeg_frames_decoded += len(video)
+                if "gripper" in obs.get("state", {}):
+                    self.last_state_gripper = float(np.asarray(obs["state"]["gripper"], dtype=np.float64).reshape(-1)[0])
                 state_arm = np.asarray(obs["state"]["single_arm"], dtype=np.float32).reshape(1, 1, -1)
                 base_q = state_arm[0, 0]
                 if self.fault_mode == "bad_shape":
@@ -511,16 +514,20 @@ class MockCell:
         cam_size: tuple[int, int] = (1024, 768),
         servo_delay_s: float = 0.002,
         joints_rad: np.ndarray | None = None,
+        gripper_width_m: float = 0.1384,
     ) -> None:
         self.cam_delay_s = float(cam_delay_s)
         self.servo_delay_s = float(servo_delay_s)
         self.joints_rad = np.asarray(HOME_JOINTS_RAD if joints_rad is None else joints_rad, dtype=np.float64)
+        self.gripper_width_m = float(gripper_width_m)
+        self._mode = "ready"
         w, h = cam_size
         self._frames = {
             "cam1": jpeg(make_synthetic_bgr(w, h, (160, 110, 60))[..., ::-1], quality=90),
             "cam2": jpeg(make_synthetic_bgr(w, h, (190, 95, 45))[..., ::-1], quality=90),
         }
         self.servo_calls: list[tuple[list[float], list[list[float]]]] = []
+        self.servo_events: list[str] = []
         self.servo_stops: int = 0
 
     def image(self, camera: str) -> bytes:
@@ -532,7 +539,7 @@ class MockCell:
 
     def state(self) -> dict[str, Any]:
         return {
-            "mode": "ready",
+            "mode": self._mode,
             "moving": False,
             "stamp": time.time(),
             "position": self.joints_rad.tolist(),
@@ -540,16 +547,26 @@ class MockCell:
         }
 
     def gripper_state(self) -> dict[str, Any]:
-        return {"width": 0.1384, "grip_detected": False}
+        return {"width": self.gripper_width_m, "grip_detected": False}
+
+    def servo_start(self) -> str:
+        self._mode = "servo"
+        self.servo_events.append("servo_start")
+        return "started"
 
     def servo(self, times: list[float], positions: list[list[float]]) -> str:
+        if self._mode != "servo":
+            raise RuntimeError("cell.servo() refused: arm is not in 'servo' mode (call servo_start() first)")
         if self.servo_delay_s > 0:
             time.sleep(self.servo_delay_s)
+        self.servo_events.append("servo")
         self.servo_calls.append((list(times), [list(p) for p in positions]))
         return "ok"
 
     def servo_stop(self) -> str:
+        self._mode = "ready"
         self.servo_stops += 1
+        self.servo_events.append("servo_stop")
         return "stopped"
 
 
@@ -1443,8 +1460,8 @@ def print_replay_safety_summary(report: dict[str, Any]) -> None:
 # Subcommand 3: latency-gate
 # ---------------------------------------------------------------------------
 
-def _connect_live_cells(timeout_control_s: float = 2.0, timeout_cam_s: float = 5.0) -> tuple[Any, dict[str, Any]]:
-    """Create dedicated Cell objects per PLAN.md §4 (control timeout=2s, cam1/cam2 timeout=5s)."""
+def _connect_live_cells(timeout_control_s: float = 2.0, timeout_cam_s: float = 15.0) -> tuple[Any, dict[str, Any]]:
+    """Create dedicated Cell objects per PLAN.md §4 / PR #6 (control timeout=2s, cam1/cam2 timeout=15s)."""
     from forgis.cell import connect
 
     control = connect(timeout_s=timeout_control_s)
@@ -1502,12 +1519,14 @@ def _run_latency_mode(
             t_pre0 = time.monotonic()
             img1 = decode_and_preprocess_frame(raw1, "cam1", policy_size, views, flip_cam1=True)
             img2 = decode_and_preprocess_frame(raw2, "cam2", policy_size, views, flip_cam1=True)
-            obs = {
+            width_m = gs.get("width") if isinstance(gs, dict) else None
+            obs: dict[str, Any] = {
                 "position": np.asarray(st["position"], dtype=np.float64),
-                "gripper": 0.0,
-                "gripper_width": gs.get("width") if isinstance(gs, dict) else None,
+                "gripper_width": width_m,
                 "images": {"cam1": img1, "cam2": img2},
             }
+            if width_m is None:
+                obs["gripper"] = 0.0
             dt_pre = time.monotonic() - t_pre0
 
             # Stage 3: RGB conversion + JPEG encode (via exact forgis.groot_client.observation)
@@ -1569,7 +1588,7 @@ def _run_dry_servo_check(
     fps: float = DEFAULT_FPS,
     horizon: int = DEFAULT_HORIZON,
 ) -> dict[str, Any]:
-    """Send a stationary hold servo batch (FK-checked first!) and immediately servo_stop() in finally."""
+    """Start servo (when ready), send one FK-checked stationary hold batch, and always servo_stop() in finally."""
     st = control_cell.state()
     mode = str(st.get("mode", ""))
     cur_q = [float(v) for v in st["position"]]
@@ -1581,6 +1600,7 @@ def _run_dry_servo_check(
         "arm_mode": mode,
         "fk_ok": fk_ok,
         "fk_reason": fk_reason,
+        "servo_start_ok": False,
         "sent": False,
         "servo_latency_ms": None,
         "servo_stop_ok": False,
@@ -1594,7 +1614,14 @@ def _run_dry_servo_check(
         result["error"] = f"arm mode is {mode!r}, expected 'ready' or 'servo'"
         return result
 
+    started_here = False
     try:
+        if mode == "ready":
+            control_cell.servo_start()
+            started_here = True
+            result["servo_start_ok"] = True
+        else:
+            result["servo_start_ok"] = True
         t0 = time.monotonic()
         control_cell.servo(times, positions)
         result["servo_latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
@@ -1603,14 +1630,15 @@ def _run_dry_servo_check(
     except Exception as exc:
         result["error"] = f"cell.servo failed: {exc}"
     finally:
-        try:
-            control_cell.servo_stop()
-            result["servo_stop_ok"] = True
-        except Exception as exc:
-            result["servo_stop_ok"] = False
-            if result["error"] is None:
-                result["error"] = f"cell.servo_stop failed: {exc}"
-            result["passed"] = False
+        if started_here or mode == "servo":
+            try:
+                control_cell.servo_stop()
+                result["servo_stop_ok"] = True
+            except Exception as exc:
+                result["servo_stop_ok"] = False
+                if result["error"] is None:
+                    result["error"] = f"cell.servo_stop failed: {exc}"
+                result["passed"] = False
     return result
 
 
@@ -1630,7 +1658,10 @@ def run_latency_gate(args: argparse.Namespace) -> dict[str, Any]:
         control_cell: Any = mock_cell
         cam_cells: dict[str, Any] = {"cam1": mock_cell, "cam2": mock_cell}
     else:
-        control_cell, cam_cells = _connect_live_cells()
+        control_cell, cam_cells = _connect_live_cells(
+            timeout_control_s=args.cell_timeout_control_s,
+            timeout_cam_s=args.cell_timeout_cam_s,
+        )
 
     modes = ["sequential", "parallel"] if args.mode == "both" else [args.mode]
     results_by_mode: dict[str, Any] = {}
@@ -1660,6 +1691,8 @@ def run_latency_gate(args: argparse.Namespace) -> dict[str, Any]:
             port=port,
             timeout_ms=args.timeout_ms,
             api_token=groot_token,
+            open_m=0.140,
+            closed_m=0.0,
             jpeg_quality=jpeg_q,
         )
         try:
@@ -1762,7 +1795,8 @@ def print_latency_gate_summary(report: dict[str, Any]) -> None:
         ds = report["dry_servo"]
         print(
             f"Dry-servo stationary hold: {'PASS' if ds['passed'] else 'FAIL'} "
-            f"(fk_ok={ds['fk_ok']}, latency={ds['servo_latency_ms']} ms, servo_stop={ds['servo_stop_ok']})"
+            f"(fk_ok={ds['fk_ok']}, servo_start={ds['servo_start_ok']}, "
+            f"latency={ds['servo_latency_ms']} ms, servo_stop={ds['servo_stop_ok']})"
         )
     g = report["gates"]
     print(
@@ -1878,6 +1912,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lat.add_argument("--dry-servo", action="store_true", help="Send one FK-checked stationary hold servo batch and immediately servo_stop()")
     p_lat.add_argument("--floor", default=None, help="Path to floor.json for --dry-servo FK check")
     p_lat.add_argument("--table-z", type=float, default=None, help="Synthetic flat table plane z (m) for --dry-servo FK check")
+    p_lat.add_argument("--cell-timeout-control-s", type=float, default=2.0, help="Live control Cell timeout in seconds (default 2.0)")
+    p_lat.add_argument("--cell-timeout-cam-s", type=float, default=15.0, help="Live camera Cell timeout in seconds (default 15.0, PR #6)")
     p_lat.add_argument("--mock-cell", action="store_true", help="Use offline mock 2-camera cell")
     p_lat.add_argument("--mock-cam-delay-ms", type=float, default=40.0, help="Simulated per-camera image() delay (ms) for --mock-cell")
     p_lat.add_argument("--mock-cam-size", type=int, nargs=2, default=[1024, 768], metavar=("W", "H"), help="Simulated raw camera resolution")

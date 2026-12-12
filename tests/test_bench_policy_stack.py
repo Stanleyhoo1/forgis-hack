@@ -436,6 +436,7 @@ def test_latency_gate_sequential_vs_parallel_speedup_and_pass(tmp_path: Path, ca
     assert data["gates"]["horizon_pass"] is True
     assert data["dry_servo"]["passed"] is True
     assert data["dry_servo"]["fk_ok"] is True
+    assert data["dry_servo"]["servo_start_ok"] is True
     assert data["dry_servo"]["servo_stop_ok"] is True
 
     seq_cap = data["modes"]["sequential"]["stages"]["capture"]["p50_ms"]
@@ -507,3 +508,67 @@ def test_latency_gate_nan_action_and_uncalibrated_dry_servo_fail(tmp_path: Path)
     assert d_dry["passed"] is False
     assert d_dry["dry_servo"]["fk_ok"] is False
     assert d_dry["dry_servo"]["sent"] is False
+
+
+def test_dry_servo_enforces_servo_start_before_servo_and_stop_ordering():
+    cell = bps.MockCell(cam_delay_s=0.0, servo_delay_s=0.0)
+    # Calling servo() before servo_start() must raise (matching live UR12e cell_api behavior).
+    with pytest.raises(RuntimeError, match="servo_start"):
+        cell.servo([0.1], [cell.joints_rad.tolist()])
+
+    floor = {"table_plane_abc": [0.0, 0.0, TABLE_Z], "table_z_m": TABLE_Z}
+    res = bps._run_dry_servo_check(cell, floor=floor)
+    assert res["passed"] is True
+    assert res["fk_ok"] is True
+    assert res["servo_start_ok"] is True
+    assert res["sent"] is True
+    assert res["servo_stop_ok"] is True
+    assert cell.servo_events == ["servo_start", "servo", "servo_stop"]
+    assert cell.state()["mode"] == "ready"
+
+
+def test_latency_gate_forwards_live_gripper_width():
+    # width = 0.035 m with open_m=0.140, closed_m=0.0 -> (0.140 - 0.035) / 0.140 = 0.75 (not 0.0!)
+    cell = bps.MockCell(cam_delay_s=0.002, gripper_width_m=0.035)
+    views = bps.load_views()
+    with bps.MockGrootServer(delay_s=0.001) as srv:
+        policy = bps.GrootPolicy(
+            host="127.0.0.1",
+            port=srv.port,
+            timeout_ms=3000,
+            open_m=0.140,
+            closed_m=0.0,
+            jpeg_quality=90,
+        )
+        try:
+            res = bps._run_latency_mode(
+                mode="parallel",
+                control_cell=cell,
+                cam_cells={"cam1": cell, "cam2": cell},
+                policy=policy,
+                views=views,
+                policy_size=bps.DEFAULT_POLICY_SIZE,
+                jpeg_quality=90,
+                task=bps.DEFAULT_TASK,
+                runs=2,
+                warmup=0,
+                expected_horizon=16,
+                expected_dof=6,
+            )
+        finally:
+            policy.close()
+        assert res["errors"] == []
+        assert srv.last_state_gripper is not None
+        assert abs(srv.last_state_gripper - 0.75) < 1e-5
+
+
+def test_latency_gate_live_cell_timeout_defaults_and_overrides():
+    parser = bps.build_parser()
+    defaults = parser.parse_args(["latency-gate"])
+    assert defaults.cell_timeout_cam_s == 15.0
+    assert defaults.cell_timeout_control_s == 2.0
+
+    custom = parser.parse_args(["latency-gate", "--cell-timeout-cam-s", "20.5", "--cell-timeout-control-s", "3.5"])
+    assert custom.cell_timeout_cam_s == 20.5
+    assert custom.cell_timeout_control_s == 3.5
+
