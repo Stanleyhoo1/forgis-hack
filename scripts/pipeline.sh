@@ -117,7 +117,8 @@ if ! skip 6; then
     --color-jitter-params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
     "$@"
 fi
-CKPT=$(ls -d "$RUN"/checkpoint-* 2>/dev/null | sort -t- -k2 -n | tail -1)
+# the newest checkpoint, also under $RUN/<experiment name> when --experiment-name is given
+CKPT=$(find "$RUN" -maxdepth 2 -type d -name 'checkpoint-*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
 note checkpoint="${CKPT:-none}"
 
 CURRENT=7; if ! skip 7 && [ -n "$CKPT" ] && [ -s "$WORK/heldout.txt" ]; then
