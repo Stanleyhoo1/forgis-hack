@@ -70,8 +70,11 @@ CURRENT=3; if ! skip 3 && [ -n "${FLORA_DIR:-}" ]; then
   step 3 flora
   "$PY" "$REPO/scripts/flora_steps.py" jobs "$WORK/whole" "$FLORA"
   if [ -s "$FLORA/rewarder_jobs.jsonl" ]; then
+    # --overwrite: a crashed run leaves a partial new_rewards.jsonl (never appended), which the Rewarder otherwise
+    # refuses to replace, so every rerun would stop here; its episodes are still in rewarder_jobs.jsonl.
     (cd "$FLORA_DIR" && "$FLORA_DIR/.venv-rewarder/bin/python" -m rewarder.batch_utils.terminal_reward \
-      --model nvidia/Flora-Rewarder --jobs "$FLORA/rewarder_jobs.jsonl" --with-rationale --output "$FLORA/new_rewards.jsonl")
+      --model nvidia/Flora-Rewarder --jobs "$FLORA/rewarder_jobs.jsonl" --with-rationale --output "$FLORA/new_rewards.jsonl" \
+      --overwrite)
     cat "$FLORA/new_rewards.jsonl" >> "$FLORA/rewards.jsonl" && rm "$FLORA/new_rewards.jsonl"
   fi
   if [ -s "$FLORA/captioner_jobs.jsonl" ] && [ -z "${NO_CAPTIONS:-}" ]; then

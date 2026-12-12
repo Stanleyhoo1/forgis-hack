@@ -419,6 +419,13 @@ class TestSetupBrev(unittest.TestCase):
         for token in required_contract_tokens:
             self.assertIn(token, text, f"setup_brev.sh missing PR #1/#3/official contract token: {token!r}")
 
+    def test_pipeline_rewarder_rerun_after_a_crash(self) -> None:
+        """Flora's Rewarder refuses an existing --output without --overwrite; a crash would block every rerun."""
+        pipeline = (REPO / "scripts" / "pipeline.sh").read_text(encoding="utf-8")
+        command = pipeline.split("-m rewarder.batch_utils.terminal_reward", 1)[1].split(")", 1)[0]
+        self.assertIn('--output "$FLORA/new_rewards.jsonl"', command)
+        self.assertIn("--overwrite", command)
+
     def test_check_mode_reports_cleanly_and_never_leaks_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_hf = "hf_SUPERSECRET_SHOULD_NEVER_PRINT_12345"
