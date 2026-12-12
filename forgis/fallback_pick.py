@@ -671,7 +671,7 @@ class FallbackPolicyRunner:
         workspace: WorkspaceBox | None = None,
         bin_floor_z_m: float | None = None,
         h_c_m: float = 0.0012,
-        min_floor_clearance_m: float = 0.002,
+        min_floor_clearance_m: float = 0.005,   # closed tips over the floor: the tip length's +-3 mm + 2 mm
         block_grasp_width_mm: float = 6.0,
         preopen_margin_mm: float = 14.0,
         finger_pad_margin_m: float = 0.020,
@@ -875,7 +875,10 @@ class FallbackPolicyRunner:
             my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
         return sb.contains_with_margin(x, y, mx, my)
 
-    MAX_WALL_TILT_DEG = 20.0   # the tool's tilt from straight down when any of it is under the source bin's rim
+    MAX_WALL_TILT_DEG = 10.0   # the tool's tilt from straight down when any of it is under the source bin's rim.
+                               # Not 20: the tilt margin shifts the parts sideways but doesn't count parts that
+                               # dip under the rim; above ~13 deg accepted poses put the 2F-140's outer fingers
+                               # past the wall (final safety check of d7dade1). touch_off.py pose saves <= 10 deg.
 
     def safe_grasp_z_m(self, x: float = 0.0, y: float = 0.0, width_mm: float | None = None) -> float:
         """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032, guarded against floor contact.
