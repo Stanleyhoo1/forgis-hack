@@ -172,6 +172,7 @@ class Settings:
     timeout_s: float | None = None
     cosmos_dir: Path | None = None
     cosmos_cmd: list[str] | None = None  # replaces [".venv/bin/python", "examples/inference.py"]
+    cosmos_args: list[str] = field(default_factory=list)  # appended, e.g. ["--compile-tokenizer", "MODERATE"]
 
     @property
     def distilled(self) -> bool:
@@ -377,6 +378,7 @@ def cosmos_command(s: Settings, specs: Path, out: Path) -> tuple[list[str], Path
         cmd.append("--disable-guardrails")
     elif s.offload_guardrails:
         cmd.append("--offload-guardrail-models")
+    cmd += s.cosmos_args
     cwd = s.cosmos_dir if s.cosmos_dir and s.cosmos_dir.is_dir() else Path.cwd()
     return cmd, cwd
 
@@ -722,6 +724,7 @@ def settings_from(args) -> Settings:
         timeout_s=float(args.timeout_s or env("TRANSFER_TIMEOUT_S", "0")) or None,
         cosmos_dir=Path(cosmos_dir).expanduser() if cosmos_dir else None,
         cosmos_cmd=shlex.split(cosmos_cmd) if cosmos_cmd else None,
+        cosmos_args=shlex.split(args.cosmos_args or env("TRANSFER_COSMOS_ARGS") or ""),
     )
     if not s.guardrails:
         print(f"transfer: WARNING guardrails disabled. {LICENCE_NOTE}", file=sys.stderr)
@@ -1017,6 +1020,8 @@ def main(argv=None) -> int:
     common.add_argument("--timeout-s", type=float, help="stop Cosmos after this long, keep what came back (env TRANSFER_TIMEOUT_S)")
     common.add_argument("--cosmos-dir", help="cosmos-transfer2.5 checkout with its .venv (env COSMOS_DIR)")
     common.add_argument("--cosmos-cmd", help="instead of '.venv/bin/python examples/inference.py' (env TRANSFER_COSMOS_CMD)")
+    common.add_argument("--cosmos-args", help="more examples/inference.py options, e.g. '--compile-tokenizer MODERATE' "
+                        "(env TRANSFER_COSMOS_ARGS)")
     common.add_argument("--cache", help="generated clip cache (default <work or out parent>/transfer_cache)")
     common.add_argument("--dry-run", action="store_true", help="cut clips and write specs, print the Cosmos command, run nothing")
 

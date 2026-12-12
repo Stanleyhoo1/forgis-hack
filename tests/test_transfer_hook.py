@@ -219,6 +219,9 @@ def test_dry_run_and_cosmos_command(env, capsys):
     s = t.Settings(guardrails=False, model="edge", cosmos_dir=cosmos)
     cmd, cwd = t.cosmos_command(s, Path("s.jsonl"), Path("o"))
     assert cmd[-2:] == ["--model=edge", "--disable-guardrails"] and cwd == cosmos
+    s.cosmos_args = ["--compile-tokenizer", "MODERATE"]
+    assert t.cosmos_command(s, Path("s.jsonl"), Path("o"))[0][-3:] == ["--disable-guardrails", "--compile-tokenizer",
+                                                                      "MODERATE"]
     assert "COSMOS_EXPERIMENTAL_CHECKPOINTS" not in t.cosmos_env(s, None)
     assert t.spec(t.make_job(t.windows(t.load_dataset(src))[0], "cam2", t.load_prompts(t.PROMPTS), s),
                   Path("c.mp4"), s)["guidance"] == 3
