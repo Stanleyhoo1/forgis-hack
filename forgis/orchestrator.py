@@ -498,6 +498,7 @@ class LiveCellPolicyRunner:
         gripper_closed_m: float = DEFAULT_EPISODE_CLOSED_M,
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
+        camera_views: dict[str, Any] | None = None,
     ) -> None:
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -522,6 +523,13 @@ class LiveCellPolicyRunner:
         self.gripper_closed_m = float(gripper_closed_m)
         self.gripper_force_n = float(gripper_force_n)
         self.policy_image_size = policy_image_size
+        # The crop the training data was made with (config/cameras.json, forgis/camera_view.py), applied to the
+        # upright, as-recorded frame exactly as scripts/mcap_to_lerobot.py does: train and serve see the same pixels.
+        if camera_views is None:
+            from forgis.camera_view import load_views
+
+            camera_views = load_views()
+        self.camera_views: dict[str, Any] = dict(camera_views)
         self._caps: dict[str, Any] | None = None
         self._last_telemetry = RobotTelemetry(connected=True, mode="connecting")
         self._cell_lock = threading.Lock()
@@ -648,6 +656,15 @@ class LiveCellPolicyRunner:
             res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
         return f"moved to home ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
+    def _policy_image(self, camera: str, recorded: np.ndarray) -> np.ndarray:
+        """An upright, as-recorded frame as the policy was trained on it: cropped to the camera's view, if it has one."""
+        view = self.camera_views.get(camera)
+        if view is None:
+            return recorded
+        from forgis.camera_view import apply_view
+
+        return apply_view(recorded, view)
+
     def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
         import cv2
 
@@ -687,7 +704,7 @@ class LiveCellPolicyRunner:
             if bgr is not None:
                 if do_flip:
                     bgr = cv2.rotate(bgr, cv2.ROTATE_180)
-                imgs[cam] = _as_recorded(bgr, w, h)
+                imgs[cam] = self._policy_image(cam, _as_recorded(bgr, w, h))
         obs = {
             "at": at,
             "stamp": st.get("stamp"),
