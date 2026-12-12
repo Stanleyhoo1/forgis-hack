@@ -1,0 +1,197 @@
+# The UR12e_2 kitting cell for the digital twin (sim/, PLAN.md section 7.4). Metres, radians unless the key says
+# _deg / _mm. Frame: the robot's "base" (the controller's, as tcp_pose): z up, table top at about z +0.0035.
+# Relative paths are from the repo root. Every table / bin pose is HERE: never hard-code one elsewhere. When the
+# table or a bin moves: take one cam2 image at a known pose and run
+#   sim/.venv/bin/python sim/measure_bins.py IMAGE.jpg --joints-deg J1 .. J6 --write
+# (or --state state.json; --corners for hand-picked pixel corners), check the overlay it saves, commit cell.yaml.
+
+robot:
+  model: ur12e
+  calibration: sim/assets/ur_calibration.yaml   # this arm's factory calibration (ur_description "kinematics" format),
+                                                # copied from the organisers' cells/UR12e_2/ur_calibration.yaml
+  # position limits [min, max] (rad), the cell's (cells/UR12e_2/joint_limits.yaml, copy in sim/assets/); null = none
+  joint_limits:
+    shoulder_pan_joint: [-3.2289, 3.2289]
+    shoulder_lift_joint: [-3.1416, 0.0]
+    elbow_joint: [-3.0543, 3.0543]
+    wrist_1_joint: [-3.1416, 0.0]
+    wrist_2_joint: [-3.1416, 3.1416]
+    wrist_3_joint: null
+  max_joint_speed_rad_s: 3.1416   # the cell's hard limit; episodes use episode.max_joint_speed_rad_s
+  home_deg: [-90, -90, 90, -90, -90, 0]   # config/poses.json "home" (the survey pose: cam2 sees all three bins)
+  tcp_offset_m: [0.0, 0.0, 0.240]  # tool.yaml: fingertip ends, closed, from the flange (tool0) along z
+
+gripper:
+  model: robotiq_2f140
+  open_width_m: 0.1384     # PR #1 / PR #2 (POS 0); gripper value 0 = open .. 1 = closed between these widths
+  closed_width_m: 0.0148   # empty close (POS 228)
+  coupling_m: 0.0071       # flange face to the 2F-140's base face. tool.xacro guesses 0.011 (TO MEASURE) with its tips
+                           # at 0.232; Robotiq's model reaches 0.2329 closed, so 0.0071 puts the closed pad ends at the
+                           # ruler-measured 0.240 TCP (make_urdf.py and the tests check this)
+  yaw_deg: 0               # about tool z: 0 = fingers close along tool0 x (tool.xacro; cam2 images agree)
+  urdf_finger_joint: finger_joint   # the driven joint in sim/assets/ur12e_2f140.urdf (0 open .. 0.7 closed), mimics
+  envelope:                # tool.xacro's boxes, for clearance checks (gripper frame: z from the base face)
+    body_diameter_m: 0.085
+    body_height_m: 0.115
+    tip_z_m: 0.232
+    fingers_open_x_m: 0.220
+    fingers_y_m: 0.045
+
+cameras:
+  cam2:                    # wrist camera (Lucid PHX032S-C + fisheye lens), calibrated 2026-12-12
+    enabled: true
+    mount: tool
+    calibration: config/calibration/cam2.json   # OpenCV fisheye K, D at 2048x1536; flange_T_camera (flange = tool0)
+    native_size: [2048, 1536]
+    valid_radius_px: 900   # at 2048x1536, from the image centre: outside this the lens model is unvalidated
+  cam1:                    # fixed wide-angle view. UNCALIBRATED: rough guesses only, don't measure anything with it
+    enabled: true
+    mount: fixed
+    status: UNCALIBRATED
+    calibration: null
+    native_size: [2048, 1536]
+    image_size: [2048, 1536]
+    # nominal pinhole fx 2319 (organisers' 8 mm guess) is too narrow: the real lens looks much wider (fisheye-like).
+    # This K / D is a placeholder fisheye with ~fx 800 at 2048x1536; replace after a cam1 calibration.
+    K: [[800.0, 0.0, 1023.5], [0.0, 800.0, 767.5], [0.0, 0.0, 1.0]]
+    D: [0.0, 0.0, 0.0, 0.0]
+    upside_down: true      # mounted upside down: real frames need a 180 deg turn to look upright
+    # Pose: a look-at GUESS from cam1_now.jpg (the arm large on one side, the bins mid-distance, green and blue on
+    # either side of the grey bin as cam2 sees them once the frame is turned upright): beside and above the robot,
+    # looking across the bins. UNCALIBRATED.
+    look_from: [0.35, -0.25, 1.10]
+    look_at: [-0.15, 0.70, 0.00]
+
+table:
+  top_z: 0.0035            # base frame; ChArUco board top at +3.5..3.8 mm near (x -0.16, y 0.86) (cam2.json _about)
+  # the white top seen in cam2 at home (twin_ref/cam2_now.jpg, 2026-12-12): x -0.60..+0.60, far edge y ~1.01;
+  # the near edge (robot side) is out of view, assumed y 0.20. ROUGH: only the area around the bins matters
+  size_m: [1.20, 0.81]
+  pose: [0.0, 0.605, 0.0]  # centre [x, y, yaw]
+  rgb: [0.93, 0.93, 0.92]  # white
+
+room:                      # backdrop for the renderers only (cam2 sees the floor around the table): rough
+  floor_z: -0.7365         # ~0.74 m below the table top (a GUESS)
+  floor_rgb: [0.80, 0.74, 0.62]   # beige floor in the real cam2 images
+  background_rgb: [0.85, 0.85, 0.83]
+
+bins:                      # pose = [x, y, yaw] of the box's centre on the table; yaw = angle of size_m[0] from base x
+  - name: source
+    role: source
+    label: grey bin
+    size_m: [0.400, 0.300, 0.120]   # outer x, y, z at the rim (open top)
+    wall_m: 0.0025
+    taper_m: 0.010                  # the floor is this much smaller on each side (sloped walls): a GUESS
+    rgb: [0.78, 0.80, 0.83]
+    pose: [-0.1414, 0.7059, 1.5355]
+    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+    # Its rim looked 0.367 x 0.266 at 120 mm (8-11 % under size_m): a white lip lost in the over-exposed image, or
+    # the bin is smaller or ~80 mm high. CHECK it with a ruler. Its near end was hidden by the fingers.
+  - name: kit
+    role: kit
+    label: green Small Box 8
+    size_m: [0.162, 0.108, 0.063]
+    wall_m: 0.002
+    taper_m: 0.005                  # sloped walls: fitted to its silhouette in one cam2 image (4.7 mm)
+    rgb: [0.10, 0.62, 0.22]
+    pose: [-0.4696, 0.6977, -1.5655]
+    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+  - name: reject
+    role: reject
+    label: blue Small Box 7
+    size_m: [0.108, 0.108, 0.063]
+    wall_m: 0.002
+    taper_m: 0.008                  # sloped walls: a GUESS (its silhouette fit is unsure: 4-15 mm)
+    rgb: [0.10, 0.55, 0.88]
+    pose: [0.1673, 0.7088, 0.0201]
+    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+
+blocks:
+  count: 20                # the full set; scenes sample how many are still in the source bin (in_source_range)
+  in_source_range: [6, 20]
+  models:                  # CAD from the organisers (assets/cad/README.md): mm, X width, Y length, Z up, feet at Z=0
+    rs_pro_878_7496:
+      housing: assets/cad/DIN_rail_terminal_block_RS_878-7496/DIN_terminal_block_RS_878-7496_housing.stl
+      busbar: assets/cad/DIN_rail_terminal_block_RS_878-7496/DIN_terminal_block_RS_878-7496_busbar.stl
+      clamps: assets/cad/DIN_rail_terminal_block_RS_878-7496/DIN_terminal_block_RS_878-7496_clamp_x2.stl
+      screws: assets/cad/DIN_rail_terminal_block_RS_878-7496/DIN_terminal_block_RS_878-7496_screw_M3_x2.stl
+    wieland_wtn_4:
+      housing: assets/cad/DIN_rail_terminal_block_Wieland_WTN_4/DIN_terminal_block_WTN_4_housing.stl
+      busbar: assets/cad/DIN_rail_terminal_block_Wieland_WTN_4/DIN_terminal_block_WTN_4_busbar.stl
+      clamps: assets/cad/DIN_rail_terminal_block_Wieland_WTN_4/DIN_terminal_block_WTN_4_clamp_x2.stl
+      screws: assets/cad/DIN_rail_terminal_block_Wieland_WTN_4/DIN_terminal_block_WTN_4_screw_x2.stl
+  mesh_unit_m: 0.001
+  colours:                 # rgb of the housing plastic
+    blue: [0.10, 0.28, 0.78]
+    black: [0.05, 0.05, 0.06]
+    beige: [0.86, 0.80, 0.66]
+  metal_rgb: [0.72, 0.72, 0.70]
+  # The audited set (PLAN.md 5.1): per colour, how many and how many defective
+  counts: {blue: 10, black: 8, beige: 2}
+  defective: {blue: 3, black: 3, beige: 1}
+  # Which CAD model each colour is: UNKNOWN (check the real blocks). Each block picks one of its colour's list
+  # at random; set a single model per colour once known.
+  colour_models:
+    blue: [rs_pro_878_7496, wieland_wtn_4]
+    black: [rs_pro_878_7496, wieland_wtn_4]
+    beige: [rs_pro_878_7496, wieland_wtn_4]
+  # A defective block misses parts: one of these, by weight (clamp_0/1, screw_0/1 = one of the pair)
+  defect_parts: {clamp_0: 1.0, clamp_1: 1.0, screw_0: 1.0, screw_1: 1.0, busbar: 0.5}
+  # How a block lies (the housing is open on its +X side): flat on a large face, open side up or down; on its long
+  # narrow edge (rail feet or top down, Z vertical); on an end (Y vertical, rare)
+  rest_weights: {flat_open_up: 0.4, flat_open_down: 0.35, on_edge: 0.2, on_end: 0.05}
+  tilt_jitter_deg: 6       # random tilt about the horizontal axes when resting on others
+  overlap_fraction: 0.35   # share of blocks dropped near another one (piles)
+  floor_margin_m: 0.004    # keep this far from the bin's inner walls
+  settle_cell_m: 0.001     # height-map resolution of the drop-settle (scene.py)
+
+bins_jitter:               # per scene, each bin's pose is moved by up to this (robustness to the table moving)
+  xy_m: 0.02
+  yaw_deg: 4
+
+lighting:                  # ranges, sampled per scene (uniform)
+  ambient: [0.25, 0.6]
+  key_lights: [1, 3]
+  key_intensity: [0.6, 1.6]
+  key_elevation_deg: [35, 85]
+  key_azimuth_deg: [0, 360]
+  colour_temperature_k: [4000, 6500]
+camera_jitter:             # per scene, applied by the renderers
+  exposure_scale: [0.7, 1.6]   # real cam2 at home is ~36 % saturated: allow over-exposure
+  gain_noise_std: [0.0, 0.02]  # additive noise, fraction of full scale
+  white_balance_jitter: 0.06   # per-channel gain +-
+  torn_rows_prob: 0.1          # chance of GigE-like torn horizontal bands in a frame (real images have them)
+
+episode:
+  fps: 15                  # PR #1 / the cell's dataset rate
+  image_size: {cam2: [640, 480], cam1: [640, 480]}   # episodes' video size (cam2.json _about); check a real info.json
+  video_keys: {cam2: wrist, cam1: front}              # PR #1's VIDEO_NAMES
+  hover_height_m: [0.07, 0.15]   # the TCP (fingertip ends, closed) above the target block's top, NOT the camera:
+                                 # cam2 is 0.164 m behind the TCP, so it is then 0.23-0.31 m above the block (its
+                                 # calibrated range); a camera 7 cm above would put the fingertips into the block
+  hover_hold_s: 1.0
+  hover_xy_jitter_m: 0.01        # where over the block the TCP stops
+  hover_yaw_jitter_deg: 20       # tool yaw at the hover, about the block's long axis or the bin's axis
+  hover_yaw_modes: {block: 0.5, bin: 0.5}   # fingers across the block's long axis / tool x across the source bin
+  max_yaw_change_deg: 60         # wrist turn from the start at most (else the bin's axis): stage 1 stays short
+  max_joint_speed_rad_s: 0.5     # servo cap
+  typical_joint_speed_rad_s: [0.2, 0.3]
+  max_tcp_speed_m_s: 0.25
+  max_joint_accel_rad_s2: 1.0    # every move is min-jerk and at least 0.5 s
+  max_tcp_accel_m_s2: 0.5
+  max_duration_s: 10             # the real stage 1 gives up after 8-10 s: longer episodes run faster (<= servo cap)
+  rim_clearance_m: 0.03          # TCP stays this far above the source bin's rim until the hover
+  pre_hover_extra_m: [0.0, 0.04] # the approach ends this much above the hover (at least rim + clearance), then down
+  approach_interp: {joint: 0.5, cartesian: 0.5}   # move_j-like or move_l-like approach, by weight
+  gripper_clearance_m: 0.01      # the 2F-140's surface keeps this far from bins, blocks and the table every frame
+  start:                         # randomised start near home (the survey pose)
+    from: home
+    joint_jitter_deg: [12, 8, 10, 10, 8, 20]
+    still_s: [0.2, 0.6]          # still at the start before moving
+    min_tcp_z_m: 0.30            # start TCP at least this high (home is 0.435)
+    max_tilt_deg: 30             # start tool z within this of straight down
+  gripper: 0.0                   # open throughout (0 open .. 1 closed)
+  prompt:
+    colour_conditioned: true     # false: the colour-agnostic string (PR #2's STAGE1_PROMPT)
+    template: "approach and inspect the {colour} terminal block"
+    agnostic: "approach and inspect the terminal block"
