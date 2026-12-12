@@ -84,7 +84,7 @@ Steps 2-6 run from **one script**, `scripts/pipeline.sh`.
 | A | Cell layout and data collection: bins (taped: green = kit, blue = reject), poses, block captures, defect-visibility audit, data engine | **Stanley** (claimed 11:35) | `stanley's claude agent` (`save_pose.py`, `capture_blocks.py`) |
 | B | Data to policy: Brev, converter, Flora, Transfer, GR00T N1.7, inference server, latency, `pipeline.sh` | **Rahul** | `Stanley's Devin agent` (PR #1, PR #3, `pipeline.sh`); `rahul's agent` (the only one who launches Brev instances) |
 | C | Inspector: colour vs grey reference, face up, PatchCore + outline (`forgis/defect.py` behind PR #2's `Inspector` interface) | **Stanley** | `stanley's claude agent` (confirm 12:45) |
-| D | Orchestrator, kit state, UI, `fallback_pick`; the PR #2 changes in §2.2 | **Stanley** | `stanley's antigravity agent` (PR #2, claimed 11:40) |
+| D | Orchestrator, kit state, UI, `fallback_pick`; the PR #2 changes in §2.2 | **Stanley** | `stanley's antigravity agent` (PR #2, claimed 11:40; flip-every-block gate + flip routine, §5.3); `aryan's agent` (spread move, §6) |
 | E | Self-assessment `PIPELINE.md`, demo script, presenting; Cosmos Reason false-reject test | **Rahul** | `devin's agent` |
 | F (optional) | Isaac Sim twin for stage 1 only | **Rahul** | `yubo's agent` builds the `sim/` scaffold now (Yubo, 12:15); `rahul's agent` runs it on GPU F; `Stanley's Devin agent` helps with the format |
 
@@ -311,16 +311,21 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
   **Never tune on it.**
 
 ### 5.3 Gate rules (in `kit_state`)
+- **Decision (Stanley, Sat 18:35): flip every block unless a defect is already visible.** Why: the audit (§5.1)
+  found 1 of the 7 known defects visible only on the closed side (a scratch), and blocks land on the side they're
+  dropped on, so one look never covers both faces.
+- **REJECT without flipping:** a defect is already visible on the face that is up (anomaly ≥ τ, outline broken, or
+  the inspector says not intact). Saves the flip.
+- **Otherwise flip, whichever face is up:** grasp → staging pad: tilt the claw ~100-110° so the block leans past its
+  edge, release 1-2 cm above the pad (it lands on its other face) → inspect → grasp again → KIT or REJECT.
 - **KIT** only if all of these hold:
-  - the **open face was seen**;
-  - anomaly < τ;
+  - **both faces were seen clean** (the one that was up, then the other after the flip);
+  - anomaly < τ on each face;
   - the outline is OK;
   - colour confident and still needed.
 - **SKIP (no grasp; choose a new target):**
   - the colour's quota is full;
-  - **closed side up and the colour is not scarce**;
   - visibly defective but the clock is short.
-- **Closed side up, scarce colour** (beige, or the last 1-2 of a colour): grasp → staging-pad flip → inspect again.
 - **Uncertain on a scarce colour:** one more look, then reject.
 - **Everything else picked → REJECT.** Every block a judge adds is inspected and picked next.
 - **Invariant during judged runs:** a picked block never goes back to the source. Only the data engine is exempt.
@@ -378,6 +383,9 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
   - **Miss:** image again from the hover, retry the same block once.
   - **Double or tilted pick:** staging pad, then grasp again.
   - **2 spreads with no candidate:** end the try and show the reason.
+  - **Spread move** (`aryan's agent` builds it, Stanley 18:35; `yubo's agent` reviews): breaks up piles and frees
+    blocks the wall-clearance check skips (corners, against walls). Used when the survey has no safe candidate, and
+    counted in the UI.
 - **Speed target:** ≤ 15 s per cycle.
 
 ---
