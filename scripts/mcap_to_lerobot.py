@@ -456,7 +456,8 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         begin = int(np.searchsorted(steps["t"], skip_s))  # the first second or so: cameras settling
         if stage2 and clock is not None:
             first2 = min(stage2, key=lambda entry: entry["start"])
-            cut = int(np.searchsorted(clock + steps["t"], first2["start"]))
+            # stage 1 ends with the last row whose action (the next step) is still before stage 2 starts
+            cut = int(np.searchsorted(clock + steps["t"] + 1.0 / steps["fps"], first2["start"]))
             stage1 = [entry for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
             first_task = stage1[0]["prompt"] if stage1 else first_task
             cuts = [(begin, cut, first_task), (max(begin, cut), len(state), stage2_task or first2.get("prompt") or task)]
