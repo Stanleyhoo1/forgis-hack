@@ -978,6 +978,169 @@ printf '%s\\n' "$DATASETS"
         with self.assertRaises(ValueError):
             hook.run_transfer(self._base_cfg(src, src / "nested"))
 
+    def test_staging_stays_under_output_parent_never_tmp(self) -> None:
+        """Staging tempdir lives under output_dataset.parent (same volume on Brev, never /tmp)."""
+        src = self.tmp / "vol_in" / "dataset"
+        out_parent = self.tmp / "big_data_volume"
+        dst = out_parent / "transfer_dataset"
+        create_pr1_lerobot_dataset(src, [("approach and inspect the blue terminal block", 16, "ep_0[0:16]")])
+
+        observed_dirs: list[str | None] = []
+        real_tempdir = tempfile.TemporaryDirectory
+
+        def spy_tempdir(*args, **kwargs):
+            observed_dirs.append(kwargs.get("dir"))
+            return real_tempdir(*args, **kwargs)
+
+        cfg = self._base_cfg(src, dst, cameras=("wrist",), copies=1)
+        with mock.patch.object(tempfile, "TemporaryDirectory", side_effect=spy_tempdir):
+            hook.run_transfer(cfg)
+
+        self.assertEqual(len(observed_dirs), 1)
+        self.assertIsNotNone(observed_dirs[0])
+        self.assertEqual(Path(observed_dirs[0]).resolve(), out_parent.resolve())
+        # Verify staging dir was cleaned up
+        leftovers = [p for p in out_parent.iterdir() if p.name.startswith(".cosmos_transfer_stage_")]
+        self.assertEqual(leftovers, [])
+
+        # Also verify benchmark_one_clip without work_dir/benchmark_dir stages under output_dataset.parent
+        bench_parent = self.tmp / "bench_big_volume"
+        bench_dst = bench_parent / "transfer_dataset"
+        observed_mkdtemp: list[str | None] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def spy_mkdtemp(*args, **kwargs):
+            observed_mkdtemp.append(kwargs.get("dir"))
+            return real_mkdtemp(*args, **kwargs)
+
+        cfg_bench = self._base_cfg(src, bench_dst, cameras=("wrist",), benchmark_one_clip=True)
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=spy_mkdtemp):
+            hook.run_transfer(cfg_bench)
+        self.assertEqual(len(observed_mkdtemp), 1)
+        self.assertEqual(Path(observed_mkdtemp[0]).resolve(), bench_parent.resolve())
+
+    def test_crash_safe_replacement_of_existing_output_dataset(self) -> None:
+        """Existing output_dataset is swapped cleanly on success and rolled back on mid-swap rename error."""
+        src = self.tmp / "swap_src"
+        dst = self.tmp / "swap_parent" / "transfer_dataset"
+        create_pr1_lerobot_dataset(src, [("approach and inspect the beige terminal block", 18, "ep_0[0:18]")])
+
+        # Seed a pre-existing output dataset with a sentinel
+        dst.mkdir(parents=True)
+        sentinel = dst / "OLD_SENTINEL.txt"
+        sentinel.write_text("previous-good-dataset", encoding="utf-8")
+
+        # 1) Simulate failure during out_staging.rename(cfg.output_dataset) -> old dataset must be restored intact
+        real_rename = Path.rename
+        rename_calls = 0
+
+        def fail_second_rename(self_path: Path, target):
+            nonlocal rename_calls
+            if self_path.name == "dataset_out" and Path(target) == dst:
+                rename_calls += 1
+                raise OSError("simulated mid-swap crash")
+            return real_rename(self_path, target)
+
+        cfg_fail = self._base_cfg(src, dst, cameras=("wrist",), copies=1)
+        with mock.patch.object(Path, "rename", autospec=True, side_effect=fail_second_rename):
+            with self.assertRaises(OSError):
+                hook.run_transfer(cfg_fail)
+        self.assertEqual(rename_calls, 1)
+        self.assertTrue(sentinel.is_file(), "Pre-existing output_dataset must be rolled back on swap failure")
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "previous-good-dataset")
+
+        # 2) Clean run succeeds, removes old sentinel, and leaves zero backup dirs behind
+        rep = hook.run_transfer(self._base_cfg(src, dst, cameras=("wrist",), copies=1))
+        self.assertEqual(rep["written_episodes"], 1)
+        self.assertFalse(sentinel.exists())
+        self.assertTrue((dst / "meta/info.json").is_file())
+        leftovers = [p for p in dst.parent.iterdir() if p.name.startswith(".cosmos_transfer_stage_")]
+        self.assertEqual(leftovers, [])
+
+    def test_locate_cosmos_output_flat_and_nested_layouts(self) -> None:
+        """locate_cosmos_output resolves flat, nested exact, and nested single-mp4 outputs in transfer & benchmark."""
+        raw = self.tmp / "raw_out"
+        raw.mkdir()
+
+        # 1) Flat layout
+        flat = raw / "s_flat.mp4"
+        flat.write_bytes(b"flat")
+        self.assertEqual(hook.locate_cosmos_output(raw, "s_flat"), flat)
+
+        # 2) Nested exact layout
+        nested_dir = raw / "s_nested"
+        nested_dir.mkdir()
+        nested_exact = nested_dir / "s_nested.mp4"
+        nested_exact.write_bytes(b"nested")
+        self.assertEqual(hook.locate_cosmos_output(raw, "s_nested"), nested_exact)
+
+        # 3) Nested single primary MP4 alongside _control_edge sidecar
+        nested_alt_dir = raw / "s_alt"
+        nested_alt_dir.mkdir()
+        (nested_alt_dir / "video_control_edge.mp4").write_bytes(b"ctrl")
+        alt_primary = nested_alt_dir / "generated_video.mp4"
+        alt_primary.write_bytes(b"primary")
+        self.assertEqual(hook.locate_cosmos_output(raw, "s_alt"), alt_primary)
+
+        # 4) End-to-end --backend cosmos with nested outputs (both run_transfer + cache & benchmark_one_clip)
+        src = self.tmp / "nested_src"
+        dst = self.tmp / "nested_dst"
+        create_pr1_lerobot_dataset(src, [("approach and inspect the beige terminal block", 18, "ep_0[0:18]")])
+
+        fake_repo = self.tmp / "fake_cosmos_nested"
+        (fake_repo / "examples").mkdir(parents=True)
+        (fake_repo / "examples" / "inference.py").write_text(
+            """import json, shutil, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+in_path = Path(args[args.index("-i") + 1])
+out_dir = Path(args[args.index("-o") + 1])
+specs = [json.loads(l) for l in in_path.read_text().splitlines() if l.strip()] if in_path.suffix == ".jsonl" else [json.loads(in_path.read_text())]
+for s in specs:
+    sub = out_dir / s["name"]
+    sub.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(s["video_path"], sub / f"{s['name']}_control_edge.mp4")
+    shutil.copy2(s["video_path"], sub / "render.mp4")
+""",
+            encoding="utf-8",
+        )
+
+        cfg = self._base_cfg(
+            src,
+            dst,
+            backend="cosmos",
+            model="edge/distilled",
+            transfer_dir=fake_repo,
+            runner_cmd=(sys.executable,),
+            cameras=("wrist",),
+            copies=1,
+        )
+        rep1 = hook.run_transfer(cfg)
+        self.assertEqual(rep1["written_episodes"], 1)
+        self.assertEqual(rep1["chunks_generated"], 1)
+        # Verify cache populated from the nested output!
+        rep2 = hook.run_transfer(cfg)
+        self.assertEqual(rep2["chunks_cached"], 1)
+        self.assertEqual(rep2["chunks_generated"], 0)
+
+        # Verify benchmark_one_clip also resolves nested output cleanly
+        bench_rep = hook.run_transfer(
+            self._base_cfg(
+                src,
+                self.tmp / "nested_bench_unused",
+                backend="cosmos",
+                model="edge/distilled",
+                transfer_dir=fake_repo,
+                runner_cmd=(sys.executable,),
+                cameras=("wrist",),
+                benchmark_one_clip=True,
+                benchmark_dir=self.tmp / "nested_bench_dir",
+            )
+        )
+        self.assertEqual(bench_rep["clip"]["output_frames"], 18)
+        self.assertTrue(bench_rep["clip"]["output_path"].endswith("render.mp4"))
+
     def test_wrapper_syntax_and_no_hardcoded_secrets(self) -> None:
         wrapper = REPO / "scripts" / "transfer_hook.sh"
         py_script = REPO / "scripts" / "cosmos_transfer_hook.py"

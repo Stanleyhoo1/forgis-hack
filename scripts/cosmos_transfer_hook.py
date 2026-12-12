@@ -1148,6 +1148,33 @@ def _dataset_chunk_totals(episodes: list[dict[str, Any]], chunk_frames: int) -> 
     return total_frames, chunks_1cam, chunks_1cam * 2
 
 
+def locate_cosmos_output(raw_out_dir: Path, sample_name: str) -> Path:
+    """Locate the generated MP4 for `sample_name` under `raw_out_dir`.
+
+    Prefers the official `raw_out_dir / f"{sample_name}.mp4"` layout, with fallback
+    to `raw_out_dir / sample_name / f"{sample_name}.mp4"` or a single non-control
+    `.mp4` inside `raw_out_dir / sample_name/` in case a cosmos-transfer2.5 revision
+    nests per-sample outputs in a subdirectory.
+    """
+    direct = raw_out_dir / f"{sample_name}.mp4"
+    if direct.is_file():
+        return direct
+
+    nested_dir = raw_out_dir / sample_name
+    if nested_dir.is_dir():
+        nested_exact = nested_dir / f"{sample_name}.mp4"
+        if nested_exact.is_file():
+            return nested_exact
+        mp4s = sorted(p for p in nested_dir.glob("*.mp4") if p.is_file())
+        primary = [p for p in mp4s if "_control_" not in p.stem and "_mask_" not in p.stem]
+        if len(primary) == 1:
+            return primary[0]
+        if len(mp4s) == 1:
+            return mp4s[0]
+
+    return direct
+
+
 def run_benchmark_one_clip(cfg: TransferConfig) -> dict[str, Any]:
     """Extract a single <=93-frame clip, run Transfer once, and report exact timing & extrapolation."""
     cfg.validate()
@@ -1169,9 +1196,16 @@ def run_benchmark_one_clip(cfg: TransferConfig) -> dict[str, Any]:
         sel_unique_eps[p.source_episode_index] = p.length
     sel_chunks_1cam = sum(int(math.ceil(L / float(cfg.chunk_frames))) for L in sel_unique_eps.values())
 
-    bench_dir = cfg.benchmark_dir or (
-        (cfg.work_dir / "transfer_benchmark") if cfg.work_dir else Path(tempfile.mkdtemp(prefix="transfer_bench_"))
-    )
+    if cfg.benchmark_dir:
+        bench_dir = cfg.benchmark_dir
+    elif cfg.work_dir is not None:
+        bench_dir = cfg.work_dir / "transfer_benchmark"
+    elif cfg.dry_run:
+        bench_dir = cfg.output_dataset.parent / "transfer_benchmark"
+    else:
+        bench_parent = cfg.output_dataset.parent
+        bench_parent.mkdir(parents=True, exist_ok=True)
+        bench_dir = Path(tempfile.mkdtemp(prefix=".transfer_bench_", dir=str(bench_parent)))
     clip_input_path = bench_dir / "clips" / f"{clip_chunk.name}.mp4"
     spec_path = bench_dir / "specs" / f"{clip_chunk.name}.json"
     raw_out_dir = bench_dir / "outputs"
@@ -1223,12 +1257,11 @@ def run_benchmark_one_clip(cfg: TransferConfig) -> dict[str, Any]:
     )
     spec_path.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
 
-    expected_out = raw_out_dir / f"{clip_chunk.name}.mp4"
     t0 = time.perf_counter()
     if cfg.backend == "mock":
         run_mock_chunk_transform(
             clip_input_path,
-            expected_out,
+            raw_out_dir / f"{clip_chunk.name}.mp4",
             clip_chunk.seed,
             clip_chunk.fps,
             ffmpeg_bin=cfg.ffmpeg_bin,
@@ -1237,6 +1270,7 @@ def run_benchmark_one_clip(cfg: TransferConfig) -> dict[str, Any]:
         run_cosmos_batch(cfg, [spec_path], [spec], bench_dir, raw_out_dir)
     elapsed_s = time.perf_counter() - t0
 
+    expected_out = locate_cosmos_output(raw_out_dir, clip_chunk.name)
     if not expected_out.is_file() or expected_out.stat().st_size == 0:
         raise TransferError(f"Benchmark output video missing or empty: {expected_out}")
 
@@ -1421,7 +1455,9 @@ def run_transfer(cfg: TransferConfig) -> dict[str, Any]:
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="cosmos_transfer_stage_") as tmp_str:
+    staging_parent = cfg.output_dataset.parent
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cosmos_transfer_stage_", dir=str(staging_parent)) as tmp_str:
         staging_dir = Path(tmp_str)
         chunks_dir = staging_dir / "chunks"
         specs_dir = staging_dir / "specs"
@@ -1500,9 +1536,10 @@ def run_transfer(cfg: TransferConfig) -> dict[str, Any]:
                 executed_cmds = run_cosmos_batch(cfg, uncached_spec_paths, uncached_specs, staging_dir, raw_out_dir)
         infer_elapsed_s = time.perf_counter() - t_infer_start
 
-        # Populate cache for valid newly-generated chunks
+        # Locate produced files (handling flat or nested per-sample layouts) & populate cache
         for ch, _slice_mp4, cache_file in uncached_chunks:
-            out_mp4 = raw_out_dir / f"{ch.name}.mp4"
+            out_mp4 = locate_cosmos_output(raw_out_dir, ch.name)
+            chunk_target_map[ch.name] = (ch, out_mp4, cache_file)
             if cache_file is not None and out_mp4.is_file() and out_mp4.stat().st_size > 0:
                 try:
                     if count_video_frames(out_mp4, ffmpeg_bin=cfg.ffmpeg_bin, ffprobe_bin=cfg.ffprobe_bin) == ch.expected_frames:
@@ -1702,11 +1739,19 @@ def run_transfer(cfg: TransferConfig) -> dict[str, Any]:
         out_info["splits"] = {"train": f"0:{out_ep_idx}"}
         (out_meta / "info.json").write_text(json.dumps(out_info, indent=2) + "\n", encoding="utf-8")
 
-        # Atomically replace target output directory once everything is verified
+        # Crash-safe same-filesystem swap (out_staging lives under output_dataset.parent):
+        # move any pre-existing output_dataset into staging_dir as a backup, rename out_staging
+        # into place, and roll back if the rename fails; TemporaryDirectory cleans up the backup.
+        backup_old: Path | None = None
         if cfg.output_dataset.exists():
-            shutil.rmtree(cfg.output_dataset)
-        cfg.output_dataset.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(out_staging), str(cfg.output_dataset))
+            backup_old = staging_dir / "old_output_backup"
+            cfg.output_dataset.rename(backup_old)
+        try:
+            out_staging.rename(cfg.output_dataset)
+        except Exception:
+            if backup_old is not None and backup_old.exists() and not cfg.output_dataset.exists():
+                backup_old.rename(cfg.output_dataset)
+            raise
 
     report = {
         "mode": "transfer",
