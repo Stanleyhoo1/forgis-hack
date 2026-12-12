@@ -31,9 +31,13 @@ from forgis.fallback_pick import (
     FisheyeCalibration,
     FloorConfig,
     GripperCalibration,
+    TiltFlipWaypoint,
     WorkspaceBox,
+    _min_tool_z_offset_from_tcp,
     detect_blocks,
+    quat_xyzw_to_rotmat,
     rank_candidates,
+    rotmat_to_quat_xyzw,
 )
 from forgis.inspector import (
     CompositeInspector,
@@ -46,6 +50,7 @@ from forgis.inspector import (
 )
 from forgis.kit_state import (
     STAGE1_PROMPT,
+    BlockInspectionState,
     InspectionVerdict,
     KitStateManager,
     RouteDecision,
@@ -104,34 +109,53 @@ class TestKitStateGateAndGrasp(unittest.TestCase):
     def test_section_5_3_gate_rules(self) -> None:
         km = KitStateManager("2 blue, 2 black, 1 beige", min_confidence=0.85, require_open_face=True)
 
-        # Open face intact needed -> KIT
-        v_good = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.9, anomaly_threshold=2.4, outline_ok=True)
-        self.assertEqual(km.decide(v_good).decision, RouteDecision.KIT)
+        # PLAN.md §5.3 (PR #27): flip EVERY clean block until BOTH faces are seen clean!
+        v_open_blue = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.9, anomaly_threshold=2.4, outline_ok=True)
+        v_closed_blue = InspectionVerdict("blue", True, 0.95, face="closed", anomaly_score=0.8, anomaly_threshold=2.4, outline_ok=True)
+        # Pass 1 clean open -> FLIP; Pass 2 clean closed -> KIT
+        self.assertEqual(km.decide(v_open_blue).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_blue, faces_seen={"open"}, flip_attempts=1).decision, RouteDecision.KIT)
 
-        # Closed face on non-scarce blue -> SKIP (no grasp)
-        v_closed_blue = InspectionVerdict("blue", True, 0.95, face="closed", outline_ok=True)
-        self.assertEqual(km.decide(v_closed_blue).decision, RouteDecision.SKIP)
+        # Old 'closed side up and non-scarce -> SKIP' rule is REMOVED: clean closed blue -> FLIP, then open -> KIT!
+        self.assertEqual(km.decide(v_closed_blue).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_open_blue, faces_seen={"closed"}, flip_attempts=1).decision, RouteDecision.KIT)
 
-        # Closed face on scarce beige -> FLIP (up to 3 tries, then REJECT)
+        # Failed flip (same known face stays up): retries up to max_flip_attempts=2, then REJECT (never KIT!)
         v_closed_beige = InspectionVerdict("beige", True, 0.95, face="closed", outline_ok=True)
-        self.assertEqual(km.decide(v_closed_beige, flip_count=0).decision, RouteDecision.FLIP)
-        self.assertEqual(km.decide(v_closed_beige, flip_count=3).decision, RouteDecision.REJECT)
+        self.assertEqual(km.decide(v_closed_beige, flip_attempts=0).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=1).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=2).decision, RouteDecision.REJECT)
 
-        # Uncertain scarce beige -> SECOND_LOOK on attempt 1, then REJECT on attempt 2
+        # Unknown face detector: side_1 -> FLIP -> side_2 -> KIT
+        v_unk = InspectionVerdict("blue", True, 0.95, face="unknown", outline_ok=True)
+        self.assertEqual(km.decide(v_unk, flip_attempts=0).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_unk, faces_seen={"side_1"}, flip_attempts=1).decision, RouteDecision.KIT)
+
+        # Uncertain scarce beige -> SECOND_LOOK (REINSPECT) on attempt 1, then REJECT on attempt 2
         v_uncertain_beige = InspectionVerdict("beige", True, 0.72, face="open", outline_ok=True)
         self.assertEqual(km.decide(v_uncertain_beige, attempt=1).decision, RouteDecision.SECOND_LOOK)
+        self.assertEqual(km.decide(v_uncertain_beige, attempt=1).decision, RouteDecision.REINSPECT)
         self.assertEqual(km.decide(v_uncertain_beige, attempt=2).decision, RouteDecision.REJECT)
 
-        # Anomaly >= tau -> REJECT; outline_ok=False -> REJECT
+        # Defect visible on face that is up -> immediate REJECT without flipping (anomaly >= tau, outline broken, not intact)
         v_anom = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=2.8, anomaly_threshold=2.4, outline_ok=True)
         self.assertEqual(km.decide(v_anom).decision, RouteDecision.REJECT)
-        v_out = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.5, anomaly_threshold=2.4, outline_ok=False)
+        v_out = InspectionVerdict("blue", True, 0.95, face="closed", anomaly_score=0.5, anomaly_threshold=2.4, outline_ok=False)
         self.assertEqual(km.decide(v_out).decision, RouteDecision.REJECT)
 
-        # Short clock visibly defective -> SKIP without grasp (unless judge dropped)
+        # Short clock visibly defective -> SKIP without grasp when unpicked (unless judge dropped OR already picked!)
         v_def = InspectionVerdict("black", False, 0.95, "missing screw", face="open")
-        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=False).decision, RouteDecision.SKIP)
-        self.assertEqual(km.decide(v_def, short_clock=True, judge_dropped=True).decision, RouteDecision.REJECT)
+        self.assertEqual(km.decide(v_def, short_on_time=True, judge_dropped=False).decision, RouteDecision.SKIP)
+        self.assertEqual(km.decide(v_def, short_on_time=True, judge_dropped=True).decision, RouteDecision.REJECT)
+        self.assertEqual(km.decide(v_def, short_on_time=True, picked=True).decision, RouteDecision.REJECT)
+
+        # Colour quota full -> SKIP when unpicked, REJECT if already picked (never return to source!)
+        km.placed["beige"] = 1
+        self.assertEqual(km.decide(InspectionVerdict("beige", True, 0.95, face="open")).decision, RouteDecision.SKIP)
+        self.assertEqual(
+            km.decide(InspectionVerdict("beige", True, 0.95, face="closed"), faces_seen={"open"}, flip_attempts=1).decision,
+            RouteDecision.REJECT,
+        )
 
     def test_per_grasp_type_width_bands(self) -> None:
         self.assertFalse(check_grasp_width(0.0148, grasp_type="pinch")[0])   # empty
@@ -232,15 +256,19 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         learned_runner = DryRunPolicyRunner(step_delay_s=0.01, fail_stage1_indices={0})
         scripted_runner = DryRunPolicyRunner(step_delay_s=0.01, miss_grasp_indices={0})
         script = [
-            InspectionVerdict("blue", True, 0.96, face="open"),   # miss grasp -> retry
-            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 1/2
-            InspectionVerdict("blue", True, 0.96, face="closed"), # non-scarce closed -> SKIP
-            InspectionVerdict("beige", True, 0.95, face="closed"),# scarce closed -> FLIP
-            InspectionVerdict("beige", True, 0.95, face="open"),  # beige 1/1
-            InspectionVerdict("blue", True, 0.96, face="open"),   # blue 2/2
-            InspectionVerdict("black", False, 0.92, "crack", face="open"), # REJECT
-            InspectionVerdict("black", True, 0.95, face="open"),  # black 1/2
-            InspectionVerdict("black", True, 0.95, face="open"),  # black 2/2 -> COMPLETE
+            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 1: FLIP -> miss grasp on pick 0 -> retry
+            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 2 pass 1 -> FLIP
+            InspectionVerdict("blue", True, 0.96, face="closed"),  # cycle 2 pass 2 -> KIT blue 1/2
+            InspectionVerdict("beige", True, 0.95, face="closed"), # cycle 3 pass 1 -> FLIP
+            InspectionVerdict("beige", True, 0.95, face="open"),   # cycle 3 pass 2 -> KIT beige 1/1
+            InspectionVerdict("beige", True, 0.95, face="open"),   # cycle 4: beige quota full -> SKIP (no grasp)
+            InspectionVerdict("blue", True, 0.96, face="closed"),  # cycle 5 pass 1 -> FLIP
+            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 5 pass 2 -> KIT blue 2/2
+            InspectionVerdict("black", False, 0.92, "crack", face="open"), # cycle 6: immediate REJECT (no flip!)
+            InspectionVerdict("black", True, 0.95, face="open"),   # cycle 7 pass 1 -> FLIP
+            InspectionVerdict("black", True, 0.95, face="closed"), # cycle 7 pass 2 -> KIT black 1/2
+            InspectionVerdict("black", True, 0.95, face="closed"), # cycle 8 pass 1 -> FLIP
+            InspectionVerdict("black", True, 0.95, face="open"),   # cycle 8 pass 2 -> KIT black 2/2 -> COMPLETE
         ]
         with tempfile.TemporaryDirectory() as td:
             recorder = DataEngineRecorder(cell=None, skill_log_dir=td)
@@ -259,7 +287,7 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             self.assertEqual(snap["stage"], Stage.COMPLETE.value)
             self.assertEqual(snap["kit"]["placed"], {"blue": 2, "black": 2, "beige": 1})
             self.assertEqual(snap["kit"]["skipped"], 1)
-            self.assertEqual(snap["kit"]["flipped"], 1)
+            self.assertEqual(snap["kit"]["flipped"], 5)
             self.assertEqual(snap["kit"]["rejected"], 1)
             self.assertGreaterEqual(snap["recoveries"], 2)  # stage1_fallback + missed_grasp
 
@@ -316,9 +344,21 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
                 "checkpoint": "runs/run1/checkpoint-5000", "eval_mse": 0.0012, "eval_mae": 0.021,
                 "served": "yes", "updated": "2026-12-12T23:45:00Z",
             }), encoding="utf-8")
+            two_face_script = [
+                InspectionVerdict("blue", True, 0.96, face="open"),
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+                InspectionVerdict("blue", True, 0.96, face="closed"),
+                InspectionVerdict("blue", True, 0.96, face="open"),
+                InspectionVerdict("black", True, 0.95, face="open"),
+                InspectionVerdict("black", True, 0.95, face="closed"),
+                InspectionVerdict("black", True, 0.95, face="closed"),
+                InspectionVerdict("black", True, 0.95, face="open"),
+                InspectionVerdict("beige", True, 0.95, face="open"),
+                InspectionVerdict("beige", True, 0.95, face="closed"),
+            ]
             orch = KittingOrchestrator(
                 runner=DryRunPolicyRunner(step_delay_s=0.01),
-                inspector=MockInspector(delay_s=0.0),
+                inspector=MockInspector(script=two_face_script, delay_s=0.0),
                 pipeline_status_path=pstatus,
             )
             server, _ = start_server(orch, host="127.0.0.1", port=0)
@@ -1155,7 +1195,7 @@ class TestReleaseDescentAndFloorSafety(unittest.TestCase):
         self.assertTrue(res_hi.ok, res_hi.reason)
         self.assertAlmostEqual(cell_hi.events[-1][1][2], expected_transit, places=6)
 
-        # 3. RouteDecision.FLIP does NOT perform the KIT/REJECT release descent.
+        # 3. RouteDecision.FLIP runs the 4-waypoint 105-deg tilt-release sequence and restores vertical orientation.
         cell_flip = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
         runner_flip = FallbackPolicyRunner(
             cell=cell_flip,
@@ -1170,7 +1210,13 @@ class TestReleaseDescentAndFloorSafety(unittest.TestCase):
             res_flip = runner_flip.run_stage2("flip block", RouteDecision.FLIP, threading.Event())
         self.assertTrue(res_flip.ok, res_flip.reason)
         pose_idx = next(i for i, e in enumerate(cell_flip.events) if e == ("move_pose", "staging_above"))
-        self.assertEqual([e[0] for e in cell_flip.events[pose_idx + 1 :]], ["gripper_open"])
+        # tilt_above_pad -> release_tilted -> gripper_open -> retreat_tilted -> restore_vertical
+        self.assertEqual(
+            [e[0] for e in cell_flip.events[pose_idx + 1 :]],
+            ["move_l", "move_l", "gripper_open", "move_l", "move_l"],
+        )
+        # Final orientation restored back to staging_above vertical pose ready for post-flip cam2 inspection
+        np.testing.assert_allclose(cell_flip.events[-1][1][3:7], dest_poses["staging_above"][3:7], atol=1e-6)
 
         # 4. Workspace guard on release descent refuses BEFORE opening gripper if dest_tcp is outside workspace.
         cell_oob = _Stage2Cell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
@@ -1715,8 +1761,13 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 )
 
         class _OneBlueInspector:
+            def __init__(self) -> None:
+                self._n = 0
+
             def inspect(self, _jpeg: bytes) -> InspectionVerdict:
-                return InspectionVerdict("blue", True, 0.96, face="open")
+                face = "open" if (self._n % 2 == 0) else "closed"
+                self._n += 1
+                return InspectionVerdict("blue", True, 0.96, face=face)
 
         runner = _CalibratedStage2Runner()
         orch = KittingOrchestrator(
@@ -1730,6 +1781,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         orch.wait(timeout=5.0)
         st = orch.snapshot()
         self.assertEqual(st["stage"], "complete")
+        self.assertEqual(st["kit"]["flipped"], 5)
         self.assertTrue(st["kit"]["history"][0]["grasp_ok"])
         self.assertIn("single_flat", st["kit"]["history"][0]["grasp_note"])
 
@@ -2248,6 +2300,771 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             fdets = detect_blocks(fimg)
             self.assertEqual(len(fdets), 1, f"failed area scaling at {fw}x{fh}: {fdets}")
             self.assertEqual(fdets[0].color, "black")
+
+
+class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
+    """Tests for PLAN.md §5.3 (PR #27): flip-every-block gate, two-face orchestrator loop,
+    100-110 deg staging-pad tilt-release kinematics, staging re-pick -> place, PR #26 hover logging,
+    calibrated flat widths, and IK fallback wiring."""
+
+    @staticmethod
+    def _calibrated_floor(*, table_z: float = -0.0198, bin_z: float = -0.0165, wall_top_z: float = 0.110) -> FloorConfig:
+        return FloorConfig(
+            plane_abc=(0.0, 0.0, bin_z),
+            table_z_m=table_z,
+            source_bin=BinFootprint(
+                x_min=0.05,
+                x_max=0.35,
+                y_min=0.45,
+                y_max=0.75,
+                wall_top_z_m=wall_top_z,
+                has_wall_top_z=True,
+                fingertip_from_tool0_m=FINGERTIP_FROM_TOOL0_M,
+                measured="2026-12-12 14:10:00 GMT",
+                bin_floor_measured="2026-12-12 13:51:59 GMT",
+            ),
+            source="config/floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=bin_z,
+            table_points=((-0.20, 0.35, table_z), (0.65, 0.70, table_z)),
+            bin_points=((0.20, 0.60, bin_z),),
+            table_measured="2026-12-12 13:45:38 GMT",
+            bin_floor_measured="2026-12-12 13:51:59 GMT",
+        )
+
+    def test_orchestrator_two_face_flip_scenarios(self) -> None:
+        # Scenario 1: "open" clean -> FLIP -> "closed" clean -> KIT (from_staging=True)
+        dry1 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch1 = KittingOrchestrator(
+            runner=dry1,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.95, face="closed"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="1 blue, 2 black, 2 beige",
+            max_cycles=1,
+        )
+        orch1.start()
+        orch1.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry1.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
+        )
+        snap1 = orch1.snapshot()
+        self.assertEqual(snap1["kit"]["placed"]["blue"], 1)
+        self.assertEqual(snap1["kit"]["flipped"], 1)
+        ev1 = snap1["kit"]["history"][0]
+        self.assertEqual(ev1["decision"], "kit")
+        self.assertEqual(ev1["faces_seen"], ["closed", "open"])
+        self.assertTrue(ev1["flipped"])
+        self.assertEqual(ev1["flip_attempts"], 1)
+
+        # Scenario 2: "closed" clean (non-scarce blue!) -> FLIP -> "open" clean -> KIT
+        dry2 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch2 = KittingOrchestrator(
+            runner=dry2,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.95, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+        )
+        orch2.start()
+        orch2.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry2.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
+        )
+        self.assertEqual(orch2.snapshot()["kit"]["placed"]["blue"], 1)
+        self.assertEqual(orch2.snapshot()["kit"]["skipped"], 0)
+
+        # Scenario 3: "open" clean -> FLIP -> "closed" DEFECTIVE -> REJECT (from_staging=True, never returns to source)
+        dry3 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch3 = KittingOrchestrator(
+            runner=dry3,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", False, 0.94, "closed-side scratch", face="closed"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+        )
+        orch3.start()
+        orch3.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry3.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.REJECT, True)],
+        )
+        snap3 = orch3.snapshot()
+        self.assertEqual(snap3["kit"]["placed"]["blue"], 0)
+        self.assertEqual(snap3["kit"]["rejected"], 1)
+        self.assertEqual(snap3["kit"]["flipped"], 1)
+        self.assertEqual(snap3["kit"]["history"][0]["faces_seen"], ["open"])
+        self.assertTrue(snap3["kit"]["history"][0]["flipped"])
+
+        # Scenario 4: "open" DEFECTIVE on Pass 1 -> immediate REJECT (NO flip!)
+        dry4 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch4 = KittingOrchestrator(
+            runner=dry4,
+            inspector=MockInspector(
+                script=[InspectionVerdict("black", False, 0.95, "missing screw", face="open")],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+        )
+        orch4.start()
+        orch4.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry4.stage2_calls],
+            [(RouteDecision.REJECT, False)],
+        )
+        snap4 = orch4.snapshot()
+        self.assertEqual(snap4["kit"]["flipped"], 0)
+        self.assertEqual(snap4["kit"]["rejected"], 1)
+        self.assertFalse(snap4["kit"]["history"][0]["flipped"])
+        self.assertEqual(snap4["kit"]["history"][0]["flip_attempts"], 0)
+
+        # Scenario 5: Failed flip ("open" -> "open" -> "open") retries up to max_flip_attempts=2, then REJECT (never KIT!)
+        dry5 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch5 = KittingOrchestrator(
+            runner=dry5,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_flip_attempts=2,
+            max_cycles=1,
+        )
+        orch5.start()
+        orch5.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry5.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.FLIP, True), (RouteDecision.REJECT, True)],
+        )
+        snap5 = orch5.snapshot()
+        self.assertEqual(snap5["kit"]["placed"]["blue"], 0)
+        self.assertEqual(snap5["kit"]["rejected"], 1)
+        self.assertEqual(snap5["kit"]["flipped"], 2)
+        self.assertEqual(snap5["kit"]["history"][0]["flip_attempts"], 2)
+
+        # Scenario 6: Failed first flip succeeds on retry 2 ("open" -> "open" -> "closed" -> KIT)
+        dry6 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch6 = KittingOrchestrator(
+            runner=dry6,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("beige", True, 0.96, face="open"),
+                    InspectionVerdict("beige", True, 0.96, face="open"),
+                    InspectionVerdict("beige", True, 0.96, face="closed"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_flip_attempts=2,
+            max_cycles=1,
+        )
+        orch6.start()
+        orch6.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry6.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.FLIP, True), (RouteDecision.KIT, True)],
+        )
+        self.assertEqual(orch6.snapshot()["kit"]["placed"]["beige"], 1)
+        self.assertEqual(orch6.snapshot()["kit"]["history"][0]["faces_seen"], ["closed", "open"])
+
+        # Scenario 7: Face detector returns "unknown" -> side_1 -> FLIP -> side_2 -> KIT
+        dry7 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch7 = KittingOrchestrator(
+            runner=dry7,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("black", True, 0.96, face="unknown"),
+                    InspectionVerdict("black", True, 0.95, face="unknown"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+        )
+        orch7.start()
+        orch7.wait(timeout=2.0)
+        self.assertEqual(orch7.snapshot()["kit"]["placed"]["black"], 1)
+        self.assertEqual(orch7.snapshot()["kit"]["history"][0]["faces_seen"], ["side_1", "side_2"])
+
+        # Scenario 8: Colour disagreement across flip -> REJECT (never KIT!)
+        dry8 = DryRunPolicyRunner(step_delay_s=0.0)
+        orch8 = KittingOrchestrator(
+            runner=dry8,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("black", True, 0.95, face="closed"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="2 blue, 2 black, 1 beige",
+            max_cycles=1,
+        )
+        orch8.start()
+        orch8.wait(timeout=2.0)
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry8.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.REJECT, True)],
+        )
+        self.assertEqual(orch8.snapshot()["kit"]["rejected"], 1)
+        self.assertEqual(orch8.snapshot()["kit"]["placed"]["blue"], 0)
+        self.assertEqual(orch8.snapshot()["kit"]["placed"]["black"], 0)
+
+    def test_tilt_release_flip_geometry_bounds_and_clearances(self) -> None:
+        # Quaternion round-trip including diag(1, -1, -1) where trace == -1 and tilted orientations
+        for yaw_deg in (0.0, 37.0, 90.0, -135.0):
+            yw = np.radians(yaw_deg)
+            R_yaw = np.array([[np.cos(yw), -np.sin(yw), 0.0], [np.sin(yw), np.cos(yw), 0.0], [0.0, 0.0, 1.0]])
+            for tilt_deg in (0.0, 45.0, 100.0, 105.0, 110.0, 180.0):
+                th = np.radians(tilt_deg)
+                R = R_yaw @ np.array([[1.0, 0.0, 0.0], [0.0, -np.cos(th), np.sin(th)], [0.0, -np.sin(th), -np.cos(th)]])
+                q = rotmat_to_quat_xyzw(R)
+                np.testing.assert_allclose(quat_xyzw_to_rotmat(*q), R, atol=1e-9)
+
+        fc = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165)
+        runner = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=True,
+        )
+        staging_tcp = [0.05, 0.40, 0.2972, 1.0, 0.0, 0.0, 0.0]
+
+        # Tilt angle strictly validated in [95, 115] deg
+        for bad_tilt in (85.0, 94.9, 115.1, 130.0, float("nan")):
+            with self.assertRaises(ValueError):
+                runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=bad_tilt)
+            with self.assertRaises(ValueError):
+                FallbackPolicyRunner(cell=None, floor=fc, dry_run_motions=True, flip_tilt_deg=bad_tilt)
+
+        # Valid 105 deg plan on flush pad (check_gripper_body=True keeps 2F-140 body clear of table!)
+        wps = runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=105.0, release_height_m=0.015)
+        self.assertEqual([w.name for w in wps], ["tilt_above_pad", "release_tilted", "retreat_tilted", "restore_vertical"])
+        self.assertEqual(wps[1].gripper_action, "open")
+        for wp in wps:
+            self.assertTrue(runner.workspace.contains(wp.xyz))
+            R_wp = quat_xyzw_to_rotmat(*wp.quat)
+            # Jaws stay horizontal (tool_x has zero vertical component) at every waypoint!
+            self.assertAlmostEqual(float(R_wp[2, 0]), 0.0, places=6)
+            tips_check = np.array(wp.xyz) + R_wp @ np.array([0.0, 0.0, FINGERTIP_BELOW_TCP_M])
+            np.testing.assert_allclose(tips_check, wp.tips_xyz, atol=1e-9)
+            self.assertGreaterEqual(wp.tips_xyz[2], fc.table_z_m + runner.min_floor_clearance_m - 1e-9)
+            self.assertGreaterEqual(wp.xyz[2], fc.table_z_m + runner.min_floor_clearance_m - 1e-9)
+        # Final waypoint restores exact staging_above orientation
+        np.testing.assert_allclose(wps[-1].quat, staging_tcp[3:7], atol=1e-9)
+
+        # With a raised staging pad (staging_pad_height_m=0.025 -> pad_z=+0.0052 m), check_gripper_body=True keeps
+        # the lowest 2F-140 gripper-body point >= pad_z + min_floor_clearance_m at EVERY waypoint (never below pad!).
+        raised_runner = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=True,
+            staging_pad_height_m=0.025,
+        )
+        pad_z_raised = raised_runner.staging_pad_z_m()
+        min_safe_pad = pad_z_raised + raised_runner.min_floor_clearance_m
+        wps_raised = raised_runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=105.0, release_height_m=0.015)
+        for wp in wps_raised:
+            R_wp = quat_xyzw_to_rotmat(*wp.quat)
+            lowest_body_z = wp.xyz[2] + _min_tool_z_offset_from_tcp(R_wp, check_gripper_body=True)
+            self.assertGreaterEqual(lowest_body_z, min_safe_pad - 1e-9)
+            self.assertGreaterEqual(wp.tips_xyz[2], min_safe_pad - 1e-9)
+            self.assertGreaterEqual(wp.xyz[2], min_safe_pad - 1e-9)
+
+        # With explicit check_gripper_body=False (narrow pedestal ledge), fingertips sit at exact 1.5 cm above pad
+        # while both fingertips and TCP still stay >= pad_z + min_floor_clearance_m.
+        wps_tips_only = raised_runner.plan_tilt_release_flip(
+            staging_tcp, flip_tilt_deg=105.0, release_height_m=0.015, check_gripper_body=False
+        )
+        self.assertAlmostEqual(wps_tips_only[1].tips_above_pad_m, 0.015, places=6)
+        self.assertGreaterEqual(wps_tips_only[1].tcp_above_pad_m, raised_runner.min_floor_clearance_m)
+
+        # Out-of-workspace staging_tcp refused fail-closed
+        with self.assertRaises(ValueError):
+            runner.plan_tilt_release_flip([2.50, 0.40, 0.2972, 1.0, 0.0, 0.0, 0.0])
+
+    def test_flip_refuses_missing_staging_pose_and_supports_dry_run_stop_and_staging_repick(self) -> None:
+        from forgis import cell as cellmod
+
+        fc = self._calibrated_floor(table_z=-0.0198, bin_z=-0.0165)
+
+        class _RecordingCell:
+            def __init__(self, tcp: list[float], *, on_move=None) -> None:
+                self.tcp = list(tcp)
+                self.width = 0.1384
+                self.events: list[tuple[str, Any]] = []
+                self._on_move = on_move
+
+            def state(self):
+                return {"tcp_pose": list(self.tcp), "mode": "ready", "moving": False}
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0):
+                self.tcp = list(pose)
+                self.events.append(("move_l", list(pose)))
+                if self._on_move is not None:
+                    self._on_move(pose)
+                return "ok"
+
+            def gripper_move(self, width, force):
+                self.width = 0.0205 if width <= 0.016 else width
+                self.events.append(("gripper_move", width))
+                return {"width": self.width}
+
+            def gripper_open(self):
+                self.width = 0.1384
+                self.events.append(("gripper_open", None))
+                return {"width": self.width}
+
+            def gripper_state(self):
+                return {"width": self.width}
+
+            def stop(self):
+                return "stopped"
+
+            def gripper_stop(self):
+                return "stopped"
+
+        # 1. Fail-closed if staging_above is missing from config/poses.json in live mode (ZERO motions!)
+        cell_missing = _RecordingCell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0])
+        fb_missing = FallbackPolicyRunner(
+            cell=cell_missing,
+            estop_cell=cell_missing,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=False,
+        )
+        fb_missing._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + fb_missing.h_c_m])
+        with mock.patch.object(cellmod, "load_pose", side_effect=KeyError("no pose 'staging_above' in config/poses.json")):
+            res_miss = fb_missing.run_stage2("flip", RouteDecision.FLIP, threading.Event())
+        self.assertFalse(res_miss.ok)
+        self.assertEqual(res_miss.error_kind, "missing_pose")
+        self.assertIn("staging_above", res_miss.reason)
+        self.assertEqual(cell_missing.events, [])
+
+        # 2. Dry-run FLIP logs all 4 tilt-release waypoints cleanly with ZERO cell motions
+        cell_dry = _RecordingCell([0.05, 0.40, 0.2972, 1.0, 0.0, 0.0, 0.0])
+        fb_dry = FallbackPolicyRunner(
+            cell=cell_dry,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=True,
+        )
+        fb_dry._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + fb_dry.h_c_m])
+        res_dry = fb_dry.run_stage2("flip", RouteDecision.FLIP, threading.Event())
+        self.assertTrue(res_dry.ok, res_dry.reason)
+        self.assertEqual(cell_dry.events, [])
+        joined = "\n".join(fb_dry._planned_motions)
+        for token in (
+            "pose=staging_above",
+            "flip:tilt_above_pad",
+            "flip:release_tilted",
+            "dry-run: gripper_open() (flip release)",
+            "flip:retreat_tilted",
+            "flip:restore_vertical",
+        ):
+            self.assertIn(token, joined)
+
+        # 3. should_stop mid-flip aborts immediately before gripper_open / retreat
+        stop_flag = {"hit": False}
+        poses_map = {
+            "staging_above": [0.05, 0.40, 0.2972, 1.0, 0.0, 0.0, 0.0],
+            "kit_above": [-0.0807, 0.5736, 0.2972, 1.0, 0.0, 0.0, 0.0],
+            "reject_above": [0.5433, 0.5781, 0.2972, 1.0, 0.0, 0.0, 0.0],
+        }
+
+        def _stop_after_tilt(_pose):
+            # Trigger stop once the first tilted move after move_pose("staging_above") finishes
+            if any(e == ("move_pose", "staging_above") for e in cell_mid.events):
+                stop_flag["hit"] = True
+
+        cell_mid = _RecordingCell([0.20, 0.60, 0.30, 1.0, 0.0, 0.0, 0.0], on_move=_stop_after_tilt)
+        fb_mid = FallbackPolicyRunner(
+            cell=cell_mid,
+            estop_cell=cell_mid,
+            floor=fc,
+            gripper_calib=GripperCalibration(source="config/gripper.json"),
+            dry_run_motions=False,
+        )
+        fb_mid._target_xyz = np.array([0.20, 0.60, fc.bin_floor_z_m + fb_mid.h_c_m])
+
+        def _fake_go_home(cell_obj):
+            def _fn(_c, *, pose="home", **_kw):
+                cell_obj.tcp = list(poses_map[pose])
+                cell_obj.events.append(("move_pose", pose))
+                return {"final_deg": [0.0] * 6}
+            return _fn
+
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home(cell_mid)):
+            res_mid = fb_mid.run_stage2(
+                "flip", RouteDecision.FLIP, threading.Event(), should_stop=lambda: stop_flag["hit"]
+            )
+        self.assertFalse(res_mid.ok)
+        self.assertEqual(res_mid.error_kind, "stopped")
+        self.assertFalse(any(e[0] == "gripper_open" for e in cell_mid.events))
+
+        # 4. pick_from_staging_and_place(KIT & REJECT): picks from staging (check_walls=False, outside source_bin!),
+        # lifts to transit_z, transits to kit_above/reject_above, descends to safe_release_z_m, opens, and lifts back!
+        for decision, dest_name, expected_tips_above in (
+            (RouteDecision.KIT, "kit_above", 0.050),
+            (RouteDecision.REJECT, "reject_above", 0.080),
+        ):
+            with self.subTest(staging_repick=decision.value):
+                cell_st = _RecordingCell(poses_map["staging_above"])
+                fb_st = FallbackPolicyRunner(
+                    cell=cell_st,
+                    estop_cell=cell_st,
+                    floor=fc,
+                    gripper_calib=GripperCalibration(source="config/gripper.json"),
+                    dry_run_motions=False,
+                )
+                with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home(cell_st)):
+                    res_st = fb_st.pick_from_staging_and_place(decision, threading.Event(), expected_color="blue")
+                self.assertTrue(res_st.ok, res_st.reason)
+                # Picked over staging pad (0.05, 0.40 — outside source_bin y_min=0.45!) then moved to dest_name
+                pose_idx = next(i for i, e in enumerate(cell_st.events) if e == ("move_pose", dest_name))
+                pick_moves = [e[1] for e in cell_st.events[:pose_idx] if e[0] == "move_l"]
+                self.assertGreaterEqual(len(pick_moves), 3)
+                self.assertAlmostEqual(pick_moves[0][0], 0.05, places=4)
+                self.assertAlmostEqual(pick_moves[0][1], 0.40, places=4)
+                # Controlled release descent -> open -> post-release lift
+                after_pose = cell_st.events[pose_idx + 1 :]
+                self.assertEqual([e[0] for e in after_pose], ["move_l", "gripper_open", "move_l"])
+                self.assertAlmostEqual(
+                    after_pose[0][1][2] - FINGERTIP_BELOW_TCP_M,
+                    fc.table_z_m + expected_tips_above,
+                    places=6,
+                )
+                self.assertAlmostEqual(
+                    after_pose[2][1][2],
+                    max(poses_map[dest_name][2], fb_st._effective_transit_z_m()),
+                    places=6,
+                )
+
+    def test_live_hover_image_log_saves_both_preflip_and_postflip_images(self) -> None:
+        from forgis.orchestrator import RobotTelemetry, StageResult
+
+        gc = GripperCalibration.load()
+
+        class _LiveLikeTwoFaceRunner:
+            """Non-DryRunPolicyRunner with dry_run_motions=False so PR #26's _save_inspect_image logs both passes."""
+
+            dry_run_motions = False
+
+            def __init__(self) -> None:
+                self.gripper_calib = gc
+                self._target_candidate = BlockDetection(
+                    color="blue", u=420.0, v=310.0, area_px=1800.0, angle_deg=0.0, bbox=(400, 290, 40, 40)
+                )
+                self._hover_idx = 0
+                self.stage2_calls: list[tuple[RouteDecision, bool]] = []
+
+            def telemetry(self) -> RobotTelemetry:
+                return RobotTelemetry(connected=True, mode="live-test")
+
+            def capture_frame(self, camera: str, flip_180: bool = False) -> bytes | None:
+                return b"\xff\xd8live"
+
+            def go_home(self) -> str:
+                return "homed"
+
+            def clear_target(self) -> None:
+                self._target_candidate = BlockDetection(
+                    color="blue", u=420.0, v=310.0, area_px=1800.0, angle_deg=0.0, bbox=(400, 290, 40, 40)
+                )
+
+            def run_stage1(self, prompt: str, stop_event: threading.Event, **_: Any) -> StageResult:
+                self._target_candidate = BlockDetection(
+                    color="blue", u=420.0, v=310.0, area_px=1800.0, angle_deg=0.0, bbox=(400, 290, 40, 40)
+                )
+                return StageResult(ok=True, reason="hovered")
+
+            def hold_and_inspect(self, stop_event: threading.Event, inspect_fn) -> tuple[InspectionVerdict, bytes | None]:
+                self._hover_idx += 1
+                jpg = f"\xff\xd8frame-{self._hover_idx}".encode("latin1")
+                return inspect_fn(jpg), jpg
+
+            def run_stage2(
+                self,
+                prompt: str,
+                decision: RouteDecision,
+                stop_event: threading.Event,
+                *,
+                expected_color: str | None = None,
+                from_staging: bool = False,
+            ) -> StageResult:
+                self.stage2_calls.append((decision, bool(from_staging)))
+                # Mirror real FallbackPolicyRunner.run_stage2 finally: clearing _target_candidate after FLIP
+                self._target_candidate = None
+                return StageResult(
+                    ok=True,
+                    reason=f"done {decision.value}",
+                    min_gripper_width_m=0.0692,
+                    last_gripper_width_m=0.0906,
+                )
+
+            def emergency_stop(self) -> str:
+                return "stopped"
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            (log_dir / "label.txt").write_text("good\n", encoding="utf-8")
+            live_runner = _LiveLikeTwoFaceRunner()
+            orch = KittingOrchestrator(
+                runner=live_runner,
+                fallback_runner=live_runner,
+                inspector=MockInspector(
+                    script=[
+                        InspectionVerdict("blue", True, 0.96, face="open"),
+                        InspectionVerdict("blue", True, 0.95, face="closed"),
+                    ],
+                    delay_s=0.0,
+                ),
+                instruction="1 blue, 2 black, 2 beige",
+                max_cycles=1,
+                inspect_log_dir=log_dir,
+            )
+            orch.start()
+            orch.wait(timeout=3.0)
+            self.assertEqual(
+                live_runner.stage2_calls,
+                [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
+            )
+            day_dirs = [p for p in log_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(day_dirs), 1)
+            index_lines = (day_dirs[0] / "index.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(index_lines), 2)
+            recs = [json.loads(line) for line in index_lines]
+            self.assertEqual([r["pass"] for r in recs], ["initial", "flip1"])
+            self.assertEqual([r["verdict"]["face"] for r in recs], ["open", "closed"])
+            self.assertEqual([r["label"] for r in recs], ["good", "good"])
+            self.assertEqual([r["target_color"] for r in recs], ["blue", "blue"])
+            # Both distinct JPEG files exist on disk with their respective close-up payloads
+            self.assertNotEqual(recs[0]["file"], recs[1]["file"])
+            self.assertEqual((day_dirs[0] / recs[0]["file"]).read_bytes(), b"\xff\xd8frame-1")
+            self.assertEqual((day_dirs[0] / recs[1]["file"]).read_bytes(), b"\xff\xd8frame-2")
+
+    def test_flip_and_staging_repick_calibrated_flat_widths_and_ik_fallback(self) -> None:
+        from cell_api import CellError
+        from forgis import cell as cellmod, fk
+        from forgis.orchestrator import StageResult
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        q_kit = np.radians(poses["kit_above"]["joints_deg"])
+        q_refused = np.radians([-130.7, -90.2, 125.1, -125.2, -89.9, -40.5])
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+
+        # 1. Staging re-pick uses calibrated flat pre-open widths (0.0835 m blue, 0.0779 m grey) and
+        #    safe_staging_grasp_z_m(width_mm=grasp_width_mm_for_color(color)).
+        for color, exp_cmd_m, exp_held_m in (("blue", 0.0835, 0.0692), ("grey", 0.0779, 0.0630)):
+            with self.subTest(staging_calibrated_color=color):
+                class _StagingCalCell:
+                    def __init__(self) -> None:
+                        self.q = q_kit.copy()
+                        self.tcp = TestFallbackPickReadyUnified._pose_from_q(self.q)
+                        self.width = gc.open_width_m
+                        self.gripper_cmds: list[float] = []
+                        self.move_l_zs: list[float] = []
+
+                    def state(self) -> dict:
+                        return {
+                            "mode": "ready",
+                            "position": self.q.tolist(),
+                            "tcp_pose": list(self.tcp),
+                            "moving": False,
+                        }
+
+                    def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                        self.tcp = list(pose)
+                        self.move_l_zs.append(float(pose[2]))
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        self.gripper_cmds.append(float(width))
+                        self.width = exp_held_m if width <= gc.empty_close_m + 1e-4 else float(width)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        self.width = gc.open_width_m
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                cell_sc = _StagingCalCell()
+                fb_sc = FallbackPolicyRunner(cell=cell_sc, estop_cell=cell_sc, floor=fc, gripper_calib=gc, dry_run_motions=False)
+
+                def _fake_go_home_kit(_cell, *, pose="home", **_kw):
+                    cell_sc.q = q_kit.copy()
+                    cell_sc.tcp = TestFallbackPickReadyUnified._pose_from_q(q_kit)
+                    return {"final_deg": np.degrees(q_kit).tolist()}
+
+                with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_kit):
+                    res_sc = fb_sc.pick_from_staging_and_place(
+                        RouteDecision.KIT, threading.Event(), expected_color=color
+                    )
+                self.assertTrue(res_sc.ok, res_sc.reason)
+                self.assertAlmostEqual(cell_sc.gripper_cmds[0], exp_cmd_m, places=4)
+                self.assertAlmostEqual(cell_sc.gripper_cmds[0], fb_sc.preopen_command_m(color), places=6)
+                ok_w, note_w = fb_sc.check_grasp_width(res_sc.min_gripper_width_m, color=color)
+                self.assertTrue(ok_w, note_w)
+                self.assertIn("single_flat", note_w)
+
+        # 2. RouteDecision.FLIP waypoints run through _safe_move_l -> move_l_with_ik_fallback on UR pose refusal!
+        class _FlipIKCell:
+            def __init__(self) -> None:
+                self.q = q_refused.copy()
+                self.at_staging = False
+                self.width = gc.open_width_m
+                self.flip_move_l_attempts = 0
+                self.flip_move_j_calls: list[list[float]] = []
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "position": self.q.tolist(),
+                    "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                    "moving": False,
+                }
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                if self.at_staging:
+                    self.flip_move_l_attempts += 1
+                    raise CellError(ur_refusal)
+                return "ok"
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                self.q = np.asarray(joints, dtype=float).copy()
+                if self.at_staging:
+                    self.flip_move_j_calls.append(list(joints))
+                return "move_j ok"
+
+            def gripper_move(self, width, force) -> dict:
+                self.width = 0.0692 if width <= gc.empty_close_m + 1e-4 else float(width)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.width = gc.open_width_m
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        cell_fik = _FlipIKCell()
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        fb_fik = FallbackPolicyRunner(cell=cell_fik, estop_cell=cell_fik, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        fb_fik._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_fik.h_c_m])
+
+        def _fake_go_home_staging(_cell, *, pose="home", **_kw):
+            self.assertEqual(pose, "staging_above")
+            cell_fik.q = q_kit.copy()
+            cell_fik.at_staging = True
+            return {"final_deg": np.degrees(q_kit).tolist()}
+
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_staging):
+            res_fik = fb_fik.run_stage2("flip blue", RouteDecision.FLIP, threading.Event(), expected_color="blue")
+        self.assertTrue(res_fik.ok, res_fik.reason)
+        # All 4 flip waypoints attempted move_l and fell back cleanly to FK-verified segmented IK move_j!
+        self.assertEqual(cell_fik.flip_move_l_attempts, 4)
+        self.assertGreaterEqual(len(cell_fik.flip_move_j_calls), 8)
+        # Final TCP restored above staging_above height with vertical orientation
+        T_final = fk.fk(cell_fik.q)
+        self.assertGreaterEqual(float(T_final[2, 3]), float(fk.fk(q_kit)[2, 3]) - 1e-3)
+        self.assertLess(float(T_final[2, 2]), -0.98)
+        # Every single move_j joint state during the 105-deg flip kept wrist_2 & cam2 strictly clear of the table!
+        for q_step in cell_fik.flip_move_j_calls:
+            pts = fk.link_points(np.asarray(q_step, dtype=float))
+            self.assertGreaterEqual(
+                float(pts["wrist_2"][2]) - fk.ARM_LINK_RADIUS_M, fc.table_z_m + fk.ARM_FLOOR_MARGIN_M - 1e-4
+            )
+            self.assertGreaterEqual(
+                float(pts["camera"][2]) - fk.CAMERA_RADIUS_M, fc.table_z_m + fk.CAMERA_FLOOR_MARGIN_M - 1e-4
+            )
+
+        # 3. Orchestrator calibrated check_grasp_width catches empty/double grasp DURING FLIP (does not count as flipped!)
+        class _FlipWidthRunner(DryRunPolicyRunner):
+            def __init__(self, widths: list[float]) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.gripper_calib = gc
+                self._widths = list(widths)
+                self._i = 0
+
+            def run_stage2(self, prompt, decision, stop_event, *, expected_color=None, from_staging=False) -> StageResult:
+                w = self._widths[min(self._i, len(self._widths) - 1)]
+                self._i += 1
+                return StageResult(ok=True, reason="ok", min_gripper_width_m=w, last_gripper_width_m=0.0906)
+
+        # Pick 0 (FLIP) gets double-grasp 80 mm -> refused as missed grasp (flipped stays 0!);
+        # Pick 1 (FLIP) gets calibrated 69.2 mm -> passes; Pick 2 (KIT from staging) gets 69.2 mm -> passes!
+        runner_fw = _FlipWidthRunner([0.0800, 0.0692, 0.0692])
+        orch_fw = KittingOrchestrator(
+            runner=runner_fw,
+            fallback_runner=runner_fw,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.95, face="closed"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="1 blue, 2 black, 2 beige",
+            max_cycles=2,
+            inspect_log_dir=None,
+        )
+        orch_fw.start()
+        orch_fw.wait(timeout=3.0)
+        snap_fw = orch_fw.snapshot()
+        self.assertEqual(snap_fw["kit"]["placed"]["blue"], 1)
+        self.assertEqual(snap_fw["kit"]["flipped"], 1)
+        self.assertEqual(snap_fw["kit"]["missed_grasps"], 1)
+        self.assertFalse(snap_fw["kit"]["history"][0]["grasp_ok"])
+        self.assertIn("double", snap_fw["kit"]["history"][0]["grasp_note"])
+        self.assertTrue(snap_fw["kit"]["history"][1]["grasp_ok"])
+        self.assertIn("single_flat", snap_fw["kit"]["history"][1]["grasp_note"])
 
 
 if __name__ == "__main__":

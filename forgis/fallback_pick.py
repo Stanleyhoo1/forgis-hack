@@ -65,6 +65,12 @@ DEFAULT_LINEAR_ACCEL = 0.8   # m/s^2
 DEFAULT_JOINT_ACCEL = 1.2    # rad/s^2
 DEFAULT_SETTLE_S = 0.4
 
+# PLAN.md §5.3 staging-pad tilt-release flip defaults & hard bounds
+FLIP_TILT_MIN_DEG = 95.0
+FLIP_TILT_MAX_DEG = 115.0
+DEFAULT_FLIP_TILT_DEG = 105.0
+DEFAULT_FLIP_RELEASE_HEIGHT_M = 0.015  # 1.5 cm above staging pad (within 1-2 cm spec)
+
 # Flat-lying terminal block widths (mm, measured on real RS PRO 878-7496 & Wieland WTN 4 blocks).
 FLAT_GRASP_WIDTH_RS_PRO_MM = 46.5   # RS PRO 878-7496 (blue, black)
 FLAT_GRASP_WIDTH_WTN4_MM = 40.9     # Wieland WTN 4 (grey, gray)
@@ -758,6 +764,58 @@ def quat_xyzw_to_rotmat(qx: float, qy: float, qz: float, qw: float) -> np.ndarra
     )
 
 
+def rotmat_to_quat_xyzw(R: np.ndarray) -> list[float]:
+    """Convert a 3x3 rotation matrix to unit quaternion [qx, qy, qz, qw] (Shepperd's method)."""
+    m = np.asarray(R, dtype=np.float64)
+    q = _R_to_quat_xyzw(m)
+    if not np.all(np.isfinite(q)) or float(np.linalg.norm(q)) < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    return [float(q[0]), float(q[1]), float(q[2]), float(q[3])]
+
+
+def _min_tool_z_offset_from_tcp(R: np.ndarray, *, check_gripper_body: bool = True) -> float:
+    """Lowest z offset relative to TCP across pink fingertips and (when check_gripper_body) upper gripper hardware."""
+    tool_x = R[:, 0]
+    tool_y = R[:, 1]
+    tool_z = R[:, 2]
+    tips_z_off = FINGERTIP_BELOW_TCP_M * float(tool_z[2])
+    tip_side_drop = (
+        (_tool.PINK_DEPTH_M / 2.0) * abs(float(tool_y[2]))
+        + _tool.PINK_TIP_OUTER_M * abs(float(tool_x[2]))
+    )
+    lowest = min(0.0, tips_z_off, tips_z_off - tip_side_drop)
+    if check_gripper_body:
+        block_along_z = _tool.FINGER_BLOCK_BOTTOM_FROM_TOOL0_M - _tool.TCP_FROM_TOOL0_M
+        block_z_off = block_along_z * float(tool_z[2])
+        block_drop = (
+            _tool.FINGERS_HALF_WIDTH_M * abs(float(tool_y[2]))
+            + _tool.FINGER_BLOCK_OUTER_M * abs(float(tool_x[2]))
+        )
+        lowest = min(lowest, block_z_off - block_drop)
+
+        body_bottom_from_tool0 = _tool.FINGERTIP_FROM_TOOL0_M - _tool.TOOL_PARTS[-1][0]
+        body_radius = _tool.TOOL_PARTS[-1][1]
+        body_along_z = body_bottom_from_tool0 - _tool.TCP_FROM_TOOL0_M
+        body_z_off = body_along_z * float(tool_z[2])
+        body_ring_drop = body_radius * math.hypot(float(tool_x[2]), float(tool_y[2]))
+        lowest = min(lowest, body_z_off - body_ring_drop)
+    return lowest
+
+
+@dataclass(frozen=True)
+class TiltFlipWaypoint:
+    """One validated Cartesian waypoint in a staging-pad 100-110 deg tilt-release flip."""
+
+    name: str
+    xyz: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    tips_xyz: tuple[float, float, float]
+    tilt_deg: float
+    tips_above_pad_m: float
+    tcp_above_pad_m: float
+    gripper_action: str | None = None
+
+
 def pose_to_matrix(tcp_pose: list[float] | np.ndarray) -> np.ndarray:
     T = np.eye(4, dtype=np.float64)
     T[:3, :3] = quat_xyzw_to_rotmat(tcp_pose[3], tcp_pose[4], tcp_pose[5], tcp_pose[6])
@@ -1062,6 +1120,10 @@ class FallbackPolicyRunner:
         allow_uncalibrated_floor: bool = False,
         release_tips_above_table_m: float = 0.050,
         reject_release_tips_above_table_m: float = 0.080,
+        flip_tilt_deg: float = DEFAULT_FLIP_TILT_DEG,
+        flip_release_height_m: float = DEFAULT_FLIP_RELEASE_HEIGHT_M,
+        staging_pad_height_m: float = 0.0,
+        flip_check_gripper_body: bool = True,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -1110,6 +1172,15 @@ class FallbackPolicyRunner:
         self.allow_uncalibrated_floor = bool(allow_uncalibrated_floor)
         self.release_tips_above_table_m = float(release_tips_above_table_m)
         self.reject_release_tips_above_table_m = float(reject_release_tips_above_table_m)
+        ft = float(flip_tilt_deg)
+        if not (math.isfinite(ft) and FLIP_TILT_MIN_DEG <= ft <= FLIP_TILT_MAX_DEG):
+            raise ValueError(
+                f"flip_tilt_deg must be in [{FLIP_TILT_MIN_DEG:g}, {FLIP_TILT_MAX_DEG:g}] deg, got {flip_tilt_deg!r}"
+            )
+        self.flip_tilt_deg = ft
+        self.flip_release_height_m = float(flip_release_height_m)
+        self.staging_pad_height_m = max(0.0, float(staging_pad_height_m))
+        self.flip_check_gripper_body = bool(flip_check_gripper_body)
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
@@ -1256,11 +1327,16 @@ class FallbackPolicyRunner:
         """Floor calibration dict passed to `forgis.ik_move` -> `forgis.fk.check_batch` (fail-closed)."""
         return self.floor.to_fk_floor_dict()
 
-    def _stop_predicate(self, stop_event: threading.Event | None = None) -> Callable[[], bool]:
+    def _stop_predicate(
+        self,
+        stop_event: threading.Event | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> Callable[[], bool]:
         return lambda: (
             self._estop_latched.is_set()
             or self._soft_stopped.is_set()
             or (stop_event is not None and stop_event.is_set())
+            or (should_stop is not None and bool(should_stop()))
         )
 
     def gripper_wall_clearance_m(self, opening_mm: float | None = None,
@@ -1533,6 +1609,275 @@ class FallbackPolicyRunner:
         min_safe_closed = _tool.tcp_z_for_tips(self.floor_under_m(x, y) + self.min_floor_clearance_m)
         return max(self.workspace.z_min, tcp_from_table, min_safe_closed)
 
+    def staging_pad_z_m(self) -> float:
+        """Top surface z (m) of the staging pad in robot base frame."""
+        return float(self.floor.table_z_m) + self.staging_pad_height_m
+
+    def safe_staging_grasp_z_m(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        width_mm: float | None = None,
+        *,
+        color: str | None = None,
+    ) -> float:
+        """Safe grasp TCP z over the open staging pad (analogous to safe_grasp_z_m over the bin floor)."""
+        w_mm = self.grasp_width_mm_for_color(color) if width_mm is None else float(width_mm)
+        pad_z = max(self.staging_pad_z_m(), self.floor_under_m(x, y))
+        delta_w = self.gripper_calib.delta_m(w_mm)
+        tcp_from_formula = pad_z + self.h_c_m - delta_w + FINGERTIP_BELOW_TCP_M
+        min_safe_closed = pad_z + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
+        return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
+
+    def plan_tilt_release_flip(
+        self,
+        staging_tcp: Sequence[float],
+        *,
+        flip_tilt_deg: float | None = None,
+        release_height_m: float | None = None,
+        pad_z_m: float | None = None,
+        check_gripper_body: bool | None = None,
+        q_start: Sequence[float] | None = None,
+        tilt_sign: int | None = None,
+    ) -> list[TiltFlipWaypoint]:
+        """Plan validated 100-110 deg tilt-release flip waypoints over `staging_tcp` (PLAN.md §5.3).
+
+        Tilts the wrist around gripper `tool_x` (jaws stay horizontal so opening releases sideways rather than
+        driving a finger into the pad), lowers over the staging pad, opens to tip the block onto its opposite
+        face, retracts straight up, and restores vertical hover orientation for cam2 post-flip inspection.
+
+        Strictly validates:
+          - `flip_tilt_deg` in [95.0, 115.0] deg
+          - BOTH closed pink fingertips (`TCP + R @ [0, 0, FINGERTIP_BELOW_TCP_M]`) AND TCP >= `pad_z + min_floor_clearance_m`
+          - When `check_gripper_body=True` (default): pink finger sides, aluminium blocks, and 2F-140 body stay
+            >= `max(pad_z, floor_under) + min_floor_clearance_m` (never collides with staging pad or table)
+          - When `q_start` (real 6-joint state matching `staging_tcp`) is provided and `check_gripper_body=True`,
+            automatically selects a UR12e IK-reachable tilt direction (`tilt_sign` in {-1, +1}) and enforces exact
+            `forgis.fk` wrist/elbow/camera floor clearances so `wrist_2` and `cam2` never collide with the table/pad
+          - Every waypoint stays inside `self.workspace`
+        """
+        tcp_arr = [float(v) for v in staging_tcp]
+        if len(tcp_arr) != 7 or not all(math.isfinite(v) for v in tcp_arr):
+            raise ValueError(f"staging_tcp must have 7 finite values [x,y,z,qx,qy,qz,qw], got {staging_tcp!r}")
+        tilt = self.flip_tilt_deg if flip_tilt_deg is None else float(flip_tilt_deg)
+        if not (math.isfinite(tilt) and FLIP_TILT_MIN_DEG <= tilt <= FLIP_TILT_MAX_DEG):
+            raise ValueError(
+                f"flip_tilt_deg must be in [{FLIP_TILT_MIN_DEG:g}, {FLIP_TILT_MAX_DEG:g}] deg, got {tilt!r}"
+            )
+        rel_h = self.flip_release_height_m if release_height_m is None else float(release_height_m)
+        if not (math.isfinite(rel_h) and rel_h >= self.min_floor_clearance_m):
+            raise ValueError(
+                f"release_height_m must be finite and >= min_floor_clearance_m ({self.min_floor_clearance_m}), "
+                f"got {rel_h!r}"
+            )
+        pad_z = self.staging_pad_z_m() if pad_z_m is None else float(pad_z_m)
+        if not math.isfinite(pad_z):
+            raise ValueError(f"pad_z_m must be finite, got {pad_z!r}")
+        check_body = self.flip_check_gripper_body if check_gripper_body is None else bool(check_gripper_body)
+        if tilt_sign is not None and int(tilt_sign) not in (-1, 1):
+            raise ValueError(f"tilt_sign must be -1, +1, or None, got {tilt_sign!r}")
+
+        sx, sy, sz = tcp_arr[0], tcp_arr[1], tcp_arr[2]
+        floor_here = self.floor_under_m(sx, sy)
+        surface_z = max(pad_z, floor_here)
+        min_pad_z = surface_z + self.min_floor_clearance_m
+        desired_tips_z = surface_z + rel_h
+
+        R_vert = quat_xyzw_to_rotmat(*tcp_arr[3:7])
+        q_vert = tuple(tcp_arr[3:7])
+
+        def _geom_plan_for_sign(sign: int) -> tuple[np.ndarray, tuple[float, float, float, float], float, float]:
+            th = math.radians(float(sign) * tilt)
+            Rx = np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [0.0, math.cos(th), -math.sin(th)],
+                    [0.0, math.sin(th), math.cos(th)],
+                ],
+                dtype=np.float64,
+            )
+            R_tilted_s = R_vert @ Rx
+            q_tilted_s = tuple(rotmat_to_quat_xyzw(R_tilted_s))
+
+            tips_z_off_tilted = FINGERTIP_BELOW_TCP_M * float(R_tilted_s[2, 2])
+            min_body_off_tilted = _min_tool_z_offset_from_tcp(R_tilted_s, check_gripper_body=check_body)
+
+            rel_z = max(
+                self.workspace.z_min,
+                desired_tips_z - tips_z_off_tilted,
+                min_pad_z,
+                min_pad_z - tips_z_off_tilted,
+                min_pad_z - min_body_off_tilted,
+            )
+
+            # Ensure transit/tilt height clears the entire 0 -> sign*tilt_deg wrist sweep.
+            worst_sweep_off = 0.0
+            for frac in np.linspace(0.0, 1.0, 19):
+                a = th * float(frac)
+                Rx_mid = np.array(
+                    [[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]],
+                    dtype=np.float64,
+                )
+                worst_sweep_off = min(
+                    worst_sweep_off,
+                    _min_tool_z_offset_from_tcp(R_vert @ Rx_mid, check_gripper_body=check_body),
+                )
+            tr_z = max(
+                sz,
+                self._effective_transit_z_m(),
+                rel_z + 0.03,
+                min_pad_z - worst_sweep_off + 0.02,
+            )
+            return R_tilted_s, q_tilted_s, rel_z, tr_z
+
+        chosen_sign = -1 if tilt_sign is None else int(tilt_sign)
+        R_tilted, q_tilted, release_tcp_z, staging_transit_z = _geom_plan_for_sign(chosen_sign)
+
+        # When real 6-DOF joint state matching `staging_tcp` is available (live UR12e_2), verify IK reachability
+        # and exact UR12e FK arm/wrist/camera clearances so wrist_1 never hits -180 deg and wrist_2/cam2 never hit table.
+        if (
+            check_body
+            and q_start is not None
+            and self.floor.has_table_z
+            and len(q_start) == 6
+            and all(math.isfinite(float(v)) for v in q_start)
+        ):
+            from forgis import fk
+            from forgis.ik_move import plan_segmented_ik_path
+
+            q0_arr = np.asarray([float(v) for v in q_start], dtype=np.float64)
+            T0_fk = fk.fk(q0_arr)
+            if float(np.linalg.norm(T0_fk[:3, 3] - np.array([sx, sy, sz], dtype=np.float64))) < 0.05:
+                fk_floor = self._fk_floor_arg()
+                eff_tip_floor = max(0.005, self.min_floor_clearance_m)
+                ws_x = (self.workspace.x_min, self.workspace.x_max)
+                signs_to_try = (int(tilt_sign),) if tilt_sign is not None else (-1, 1)
+                fk_ok = False
+                last_fk_err: Exception | None = None
+                for cand_sign in signs_to_try:
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for_sign(cand_sign)
+                    try:
+                        p_tilt = plan_segmented_ik_path(
+                            q0_arr,
+                            [sx, sy, tr_c, *q_c],
+                            floor=fk_floor,
+                            min_fingertip_floor_m=eff_tip_floor,
+                            workspace_x_m=ws_x,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        last_fk_err = exc
+                        continue
+
+                    q_tilted_tr = np.asarray(p_tilt.joint_waypoints[-1], dtype=np.float64)
+                    pts_tr = fk.link_points(q_tilted_tr)
+                    tcp_z_tr = float(pts_tr["tcp"][2])
+                    req_above_surface = 0.0
+                    for link_name in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
+                        drop = tcp_z_tr - float(pts_tr[link_name][2]) + fk.ARM_LINK_RADIUS_M + fk.ARM_FLOOR_MARGIN_M
+                        req_above_surface = max(req_above_surface, drop)
+                    cam_drop = tcp_z_tr - float(pts_tr["camera"][2]) + fk.CAMERA_RADIUS_M + fk.CAMERA_FLOOR_MARGIN_M
+                    req_above_surface = max(req_above_surface, cam_drop)
+                    rel_fk_base = max(rel_c, surface_z + req_above_surface + 0.005)
+
+                    for bump in range(6):
+                        rel_try = rel_fk_base + 0.01 * bump
+                        tr_try = max(tr_c, rel_try + 0.03)
+                        if not self.workspace.contains((sx, sy, tr_try)):
+                            break
+                        try:
+                            p1 = (
+                                p_tilt
+                                if abs(tr_try - tr_c) < 1e-9
+                                else plan_segmented_ik_path(
+                                    q0_arr,
+                                    [sx, sy, tr_try, *q_c],
+                                    floor=fk_floor,
+                                    min_fingertip_floor_m=eff_tip_floor,
+                                    workspace_x_m=ws_x,
+                                )
+                            )
+                            p2 = plan_segmented_ik_path(
+                                p1.joint_waypoints[-1],
+                                [sx, sy, rel_try, *q_c],
+                                floor=fk_floor,
+                                monotonic_z_dir="down",
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                            p3 = plan_segmented_ik_path(
+                                p2.joint_waypoints[-1],
+                                [sx, sy, tr_try, *q_c],
+                                floor=fk_floor,
+                                monotonic_z_dir="up",
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                            plan_segmented_ik_path(
+                                p3.joint_waypoints[-1],
+                                [sx, sy, tr_try, *q_vert],
+                                floor=fk_floor,
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                            R_tilted, q_tilted, release_tcp_z, staging_transit_z = R_c, q_c, rel_try, tr_try
+                            fk_ok = True
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            last_fk_err = exc
+                    if fk_ok:
+                        break
+                if not fk_ok:
+                    raise ValueError(
+                        f"no IK/FK-safe {tilt:g} deg flip path from staging_above ({last_fk_err})"
+                    )
+
+        def _make_wp(
+            name: str,
+            tcp_z: float,
+            R: np.ndarray,
+            quat: tuple[float, float, float, float],
+            angle_deg: float,
+            gripper_action: str | None = None,
+        ) -> TiltFlipWaypoint:
+            xyz = (sx, sy, float(tcp_z))
+            if not self.workspace.contains(xyz):
+                raise ValueError(
+                    f"flip waypoint {name!r} target {[round(v, 4) for v in xyz]} outside safe workspace {self.workspace}"
+                )
+            tips_vec = np.array(xyz, dtype=np.float64) + R @ np.array([0.0, 0.0, FINGERTIP_BELOW_TCP_M], dtype=np.float64)
+            tips_xyz = (float(tips_vec[0]), float(tips_vec[1]), float(tips_vec[2]))
+            if tips_xyz[2] < min_pad_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts fingertips at z={tips_xyz[2]:.4f} m, below safe pad floor {min_pad_z:.4f} m"
+                )
+            if xyz[2] < min_pad_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts TCP at z={xyz[2]:.4f} m, below safe pad floor {min_pad_z:.4f} m"
+                )
+            lowest_tool_z = xyz[2] + _min_tool_z_offset_from_tcp(R, check_gripper_body=check_body)
+            if lowest_tool_z < min_pad_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts lowest tool part at z={lowest_tool_z:.4f} m, "
+                    f"below safe pad floor {min_pad_z:.4f} m"
+                )
+            return TiltFlipWaypoint(
+                name=name,
+                xyz=xyz,
+                quat=quat,
+                tips_xyz=tips_xyz,
+                tilt_deg=float(angle_deg),
+                tips_above_pad_m=tips_xyz[2] - surface_z,
+                tcp_above_pad_m=xyz[2] - surface_z,
+                gripper_action=gripper_action,
+            )
+
+        return [
+            _make_wp("tilt_above_pad", staging_transit_z, R_tilted, q_tilted, tilt),
+            _make_wp("release_tilted", release_tcp_z, R_tilted, q_tilted, tilt, gripper_action="open"),
+            _make_wp("retreat_tilted", staging_transit_z, R_tilted, q_tilted, tilt),
+            _make_wp("restore_vertical", staging_transit_z, R_vert, q_vert, 0.0),
+        ]
+
     def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
         self._check_not_stopped(stop_event)
         cmd_m = self.gripper_calib.actual_mm_to_command_m(actual_mm)
@@ -1746,8 +2091,11 @@ class FallbackPolicyRunner:
         opening_mm: float | None = None,
         color: str | None = None,
         monotonic_z_dir: str | int | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
         self._check_not_stopped(stop_event)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
         tips_z = float(xyz[2]) + FINGERTIP_BELOW_TCP_M * float(quat_xyzw_to_rotmat(*[float(v) for v in quat])[2, 2])
@@ -1771,13 +2119,15 @@ class FallbackPolicyRunner:
         # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
         # Falls back to FK-verified segmented seeded-IK move_j ONLY on UR pose/safety-limit refusal.
         self._check_not_stopped(stop_event)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
         move_l_with_ik_fallback(
             self.cell,
             pose,
             speed=spd,
             acceleration=self.move_l_accel,
             floor=self._fk_floor_arg(),
-            should_stop=self._stop_predicate(stop_event),
+            should_stop=self._stop_predicate(stop_event, should_stop),
             monotonic_z_dir=monotonic_z_dir,
             ik_speed=self.move_j_speed,
             dry_run=False,
@@ -1793,6 +2143,8 @@ class FallbackPolicyRunner:
         *,
         opening_mm: float | None = None,
         color: str | None = None,
+        check_walls: bool = True,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
         """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available."""
         pre_z = grasp_xyz[2] + self.guarded_step_m
@@ -1801,10 +2153,12 @@ class FallbackPolicyRunner:
             quat,
             stop_event,
             speed=self.move_l_speed,
+            check_walls=check_walls,
             opening_mm=opening_mm,
             color=color,
             monotonic_z_dir="down",
             label="pre-descent",
+            should_stop=should_stop,
         )
         if self.dry_run_motions:
             self._safe_move_l(
@@ -1812,10 +2166,12 @@ class FallbackPolicyRunner:
                 quat,
                 stop_event,
                 speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
                 opening_mm=opening_mm,
                 color=color,
                 monotonic_z_dir="down",
                 label="guarded descent",
+                should_stop=should_stop,
             )
             return
         # Sample fz baseline if tcp_wrench is reported by cell.state()
@@ -1828,10 +2184,12 @@ class FallbackPolicyRunner:
                 quat,
                 stop_event,
                 speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
                 opening_mm=opening_mm,
                 color=color,
                 monotonic_z_dir="down",
                 label="guarded descent",
+                should_stop=should_stop,
             )
             return
         fz0 = float(wrench0[2])
@@ -1844,10 +2202,12 @@ class FallbackPolicyRunner:
                 quat,
                 stop_event,
                 speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
                 opening_mm=opening_mm,
                 color=color,
                 monotonic_z_dir="down",
                 label=f"guarded step {k}/{steps}",
+                should_stop=should_stop,
             )
             with self._cell_lock:
                 stk = self.cell.state()
@@ -1859,10 +2219,12 @@ class FallbackPolicyRunner:
                     quat,
                     stop_event,
                     speed=self.guarded_speed_m_s,
+                    check_walls=check_walls,
                     opening_mm=opening_mm,
                     color=color,
                     monotonic_z_dir="up",
                     label="guarded backoff",
+                    should_stop=should_stop,
                 )
                 break
 
@@ -2076,18 +2438,97 @@ class FallbackPolicyRunner:
                 best = proj
         return best
 
+    def _acquire_staging_target(
+        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.08
+    ) -> np.ndarray | None:
+        """Locate the flipped block under `staging_above` (cam2 detection on pad plane, or staging center fallback)."""
+        if self.cell is None:
+            return None
+        pad_z = self.staging_pad_z_m()
+        st = self.cell.state()
+        tcp = st.get("tcp_pose")
+        if not tcp or len(tcp) < 7:
+            return None
+        if hasattr(self.cell, "image") or "cam2" in self.cam_cells:
+            try:
+                bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
+            except Exception:
+                bgr_h, st_h = None, st
+            if bgr_h is not None and "tcp_pose" in st_h:
+                dets_h = detect_blocks(bgr_h, calib=self.calib)
+                if expected_color:
+                    filtered = [d for d in dets_h if d.color == expected_color]
+                    if filtered:
+                        dets_h = filtered
+                cam_center = self.calib.pixel_to_plane_base(
+                    bgr_h.shape[1] / 2.0, bgr_h.shape[0] / 2.0, bgr_h.shape[1], bgr_h.shape[0],
+                    st_h["tcp_pose"], plane_z_m=pad_z, z_offset_m=self.h_c_m,
+                )
+                ref_xy = (
+                    (float(cam_center[0]), float(cam_center[1]))
+                    if cam_center is not None
+                    else (float(st_h["tcp_pose"][0]), float(st_h["tcp_pose"][1]))
+                )
+                best: np.ndarray | None = None
+                best_dist = float("inf")
+                for det in dets_h:
+                    proj = self.calib.pixel_to_plane_base(
+                        det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
+                        st_h["tcp_pose"], plane_z_m=pad_z, z_offset_m=self.h_c_m,
+                    )
+                    if proj is None or not self.workspace.contains(proj):
+                        continue
+                    dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
+                    if dist <= max_offset_m and dist < best_dist:
+                        best_dist = dist
+                        best = proj
+                if best is not None:
+                    return best
+        center = np.array([float(tcp[0]), float(tcp[1]), pad_z + self.h_c_m], dtype=np.float64)
+        return center if self.workspace.contains(center) else None
+
+    def pick_from_staging_and_place(
+        self,
+        decision: RouteDecision,
+        stop_event: threading.Event,
+        prompt: str = "",
+        expected_color: str | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> StageResult:
+        """Grasp a flipped block from the staging pad and route it to kit_above / reject_above (or retry flip)."""
+        return self.run_stage2(
+            prompt or f"pick flipped block from staging pad -> {decision.value}",
+            decision,
+            stop_event,
+            expected_color=expected_color,
+            from_staging=True,
+            should_stop=should_stop,
+        )
+
     def run_stage2(
         self,
         prompt: str,
         decision: RouteDecision,
         stop_event: threading.Event,
         expected_color: str | None = None,
+        from_staging: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> StageResult:
         """Pre-open via width map, guarded descent, grasp, lift above rim before transit, place/flip."""
         t0 = time.monotonic()
+
+        def _stopped() -> bool:
+            return (
+                self._estop_latched.is_set()
+                or self._soft_stopped.is_set()
+                or stop_event.is_set()
+                or (should_stop is not None and bool(should_stop()))
+            )
+
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
-        if self._soft_stopped.is_set() or stop_event.is_set():
+        if _stopped():
             return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
         calib_err = self._require_live_calibration()
         if calib_err:
@@ -2099,23 +2540,47 @@ class FallbackPolicyRunner:
         else:
             dest_pose = self.reject_pose
         try:
-            hit = self._target_xyz
-            if hit is None:
-                # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
-                hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+            from forgis.cell import load_pose
+
+            # Fail closed BEFORE any motion if required named pose (including staging_above for FLIP!) is missing.
+            if not self.dry_run_motions:
+                try:
+                    load_pose(dest_pose)
+                except KeyError as exc:
+                    return StageResult(
+                        ok=False,
+                        reason=f"refused stage 2 ({decision.value}): {exc.args[0] if exc.args else exc}",
+                        error_kind="missing_pose",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
+            if from_staging:
+                hit = self._acquire_staging_target(stop_event, expected_color=expected_color)
                 if hit is None:
                     self.lift_straight_up(0.25)
                     return StageResult(
                         ok=False,
-                        reason="no fresh target under hover inside source_bin for scripted stage 2",
+                        reason="no valid target under staging_above inside workspace for staging re-pick",
                         error_kind="no_target",
                         elapsed_s=time.monotonic() - t0,
                     )
+            else:
+                hit = self._target_xyz
+                if hit is None:
+                    # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
+                    hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+                    if hit is None:
+                        self.lift_straight_up(0.25)
+                        return StageResult(
+                            ok=False,
+                            reason="no fresh target under hover inside source_bin for scripted stage 2",
+                            error_kind="no_target",
+                            elapsed_s=time.monotonic() - t0,
+                        )
 
-            from forgis.cell import load_pose
-
-            if not self.dry_run_motions:
-                load_pose(dest_pose)
+            if _stopped():
+                return StageResult(ok=False, reason="stopped before grasp", error_kind="stopped",
+                                   elapsed_s=time.monotonic() - t0)
             self._check_not_stopped(stop_event)
             st = self.cell.state()
             if not self.dry_run_motions and st.get("mode") != "ready":
@@ -2139,30 +2604,62 @@ class FallbackPolicyRunner:
             grasp_w_mm = self.grasp_width_mm_for_color(target_color)
             preopen_mm = self.preopen_actual_mm(target_color)
 
-            grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
+            pick_check_walls = not from_staging
+            grasp_z = (
+                self.safe_staging_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
+                if from_staging
+                else self.safe_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
+            )
             transit_z = self._effective_transit_z_m()
             above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
-            # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg
-            # and keeps wrist_3 nearest to home within ±180 deg to avoid cable wind-up).
-            block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
-            grasp_quat, _, _ = self.select_grasp_quat(
-                float(hit[0]),
-                float(hit[1]),
-                grasp_z,
-                quat,
-                opening_mm=preopen_mm,
-                block_angle_deg=block_angle,
-                current_wrist3_rad=cur_w3_s2,
-            )
+            if from_staging:
+                grasp_quat = quat
+            else:
+                # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg
+                # and keeps wrist_3 nearest to home within ±180 deg to avoid cable wind-up).
+                block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
+                grasp_quat, _, _ = self.select_grasp_quat(
+                    float(hit[0]),
+                    float(hit[1]),
+                    grasp_z,
+                    quat,
+                    opening_mm=preopen_mm,
+                    block_angle_deg=block_angle,
+                    current_wrist3_rad=cur_w3_s2,
+                )
 
             # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6)
             self._command_gripper_mm(preopen_mm, stop_event=stop_event)
-            self._safe_move_l(above, grasp_quat, stop_event, opening_mm=preopen_mm, label="approach")
-            self._guarded_descend(grasp, grasp_quat, stop_event, opening_mm=preopen_mm)
+            if _stopped():
+                return StageResult(ok=False, reason="stopped before approach", error_kind="stopped",
+                                   elapsed_s=time.monotonic() - t0)
+            self._safe_move_l(
+                above,
+                grasp_quat,
+                stop_event,
+                check_walls=pick_check_walls,
+                opening_mm=preopen_mm,
+                label="approach",
+                should_stop=should_stop,
+            )
+            if _stopped():
+                return StageResult(ok=False, reason="stopped before descent", error_kind="stopped",
+                                   elapsed_s=time.monotonic() - t0)
+            self._guarded_descend(
+                grasp,
+                grasp_quat,
+                stop_event,
+                opening_mm=preopen_mm,
+                check_walls=pick_check_walls,
+                should_stop=should_stop,
+            )
 
+            if _stopped():
+                return StageResult(ok=False, reason="stopped before close", error_kind="stopped",
+                                   elapsed_s=time.monotonic() - t0)
             self._check_not_stopped(stop_event)
             if self.dry_run_motions:
                 self._planned_motions.append(f"dry-run: gripper_move(close, force={self.gripper_force_n})")
@@ -2174,19 +2671,98 @@ class FallbackPolicyRunner:
                 held_width = gs.get("width") if isinstance(gs, dict) else None
 
             # Always lift clear above bin rim before moving sideways (§6)
+            if _stopped():
+                return StageResult(ok=False, reason="stopped before lift", error_kind="stopped",
+                                   min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
             self._safe_move_l(
                 lift,
                 grasp_quat,
                 stop_event,
+                check_walls=pick_check_walls,
                 opening_mm=preopen_mm,
                 monotonic_z_dir="up",
                 label="post-grasp lift",
+                should_stop=should_stop,
             )
 
             self._move_pose(dest_pose, stop_event=stop_event)
-            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+            if _stopped():
                 return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
                                    min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
+
+            if decision == RouteDecision.FLIP:
+                self._check_not_stopped(stop_event)
+                st_stage = self.cell.state()
+                if not self.dry_run_motions and st_stage.get("mode") != "ready":
+                    err_kind = "protective_stop" if "protective" in str(st_stage.get("mode", "")).lower() else "not_ready"
+                    return StageResult(
+                        ok=False,
+                        reason=f"arm not ready before flip ({st_stage.get('mode')})",
+                        error_kind=err_kind,
+                        min_gripper_width_m=held_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                staging_tcp = list(st_stage["tcp_pose"])
+                q_stage = st_stage.get("position")
+                flip_wps = self.plan_tilt_release_flip(
+                    staging_tcp,
+                    q_start=q_stage if isinstance(q_stage, (list, tuple, np.ndarray)) else None,
+                )
+                after_width: float | None = None
+                for wp in flip_wps:
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason=f"stopped before flip step {wp.name}",
+                            error_kind="stopped",
+                            min_gripper_width_m=held_width,
+                            last_gripper_width_m=after_width,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    mono_dir = (
+                        "down"
+                        if wp.name == "release_tilted"
+                        else ("up" if wp.name == "retreat_tilted" else None)
+                    )
+                    self._safe_move_l(
+                        list(wp.xyz),
+                        list(wp.quat),
+                        stop_event,
+                        check_walls=False,
+                        monotonic_z_dir=mono_dir,
+                        label=f"flip:{wp.name}",
+                        should_stop=should_stop,
+                    )
+                    if wp.gripper_action == "open":
+                        if _stopped():
+                            return StageResult(
+                                ok=False,
+                                reason="stopped before flip release open",
+                                error_kind="stopped",
+                                min_gripper_width_m=held_width,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+                        self._check_not_stopped(stop_event)
+                        if self.dry_run_motions:
+                            self._planned_motions.append("dry-run: gripper_open() (flip release)")
+                            after_width = self.gripper_calib.open_width_m
+                        else:
+                            self.cell.gripper_open()
+                            gs_after = self.cell.gripper_state()
+                            after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
+                reopened = after_width is not None and after_width >= 0.08
+                return StageResult(
+                    ok=reopened,
+                    reason=(
+                        f"flipped on {dest_pose} (tilt {self.flip_tilt_deg:g} deg)"
+                        if reopened
+                        else f"gripper did not reopen on flip ({after_width})"
+                    ),
+                    min_gripper_width_m=held_width,
+                    last_gripper_width_m=after_width,
+                    steps=5 + len(flip_wps),
+                    elapsed_s=time.monotonic() - t0,
+                )
 
             dest_tcp: list[float] | None = None
             dest_quat: list[float] | None = None
@@ -2216,9 +2792,10 @@ class FallbackPolicyRunner:
                         check_walls=False,
                         monotonic_z_dir="down",
                         label="release descent",
+                        should_stop=should_stop,
                     )
                     descended_for_release = True
-                if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                if _stopped():
                     return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
                                        min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
 
@@ -2239,7 +2816,7 @@ class FallbackPolicyRunner:
                 and lift_back_z is not None
                 and (descended_for_release or float(dest_tcp[2]) < lift_back_z)
             ):
-                if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                if _stopped():
                     return StageResult(
                         ok=False,
                         reason="stopped before post-release lift",
@@ -2255,6 +2832,7 @@ class FallbackPolicyRunner:
                     check_walls=False,
                     monotonic_z_dir="up",
                     label="post-release lift",
+                    should_stop=should_stop,
                 )
 
             return StageResult(
