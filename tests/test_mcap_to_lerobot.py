@@ -296,3 +296,15 @@ def test_no_split_ignores_malformed_skill_log(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "read", lambda folder, fps=None: s)
     report = m.convert([tmp_path / "ep"], tmp_path / "ds", split=False)
     assert report["stage1_only"] == 1 and report["written"] == 1
+
+
+def test_split_skips_episode_with_malformed_skill_log(tmp_path, monkeypatch):
+    s = synthetic()
+    for name in ("bad", "good"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "episode.json").write_text("{}")
+    (tmp_path / "bad" / "skills.jsonl").write_text("{not json\n")
+    monkeypatch.setattr(m, "read", lambda folder, fps=None: s)
+    report = m.convert([tmp_path / "bad", tmp_path / "good"], tmp_path / "ds")
+    assert len(report["skipped"]) == 1 and report["skipped"][0].startswith("bad: skill log")
+    assert report["written"] >= 1

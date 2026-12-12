@@ -499,9 +499,10 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         stage1_prompt, stage2_prompt = task_prompts(info.get("task"))
         try:
             log = skill_log(folder, info, skill_logs)
-        except ValueError:
+        except ValueError as e:
             if split:
-                raise
+                report["skipped"].append(f"{folder.name}: skill log: {e}")
+                continue
             log = []  # only consulted for a stage-1-only check here; the task JSON still applies
         stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
         logged1 = [entry["prompt"] for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
