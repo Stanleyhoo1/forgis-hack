@@ -35,6 +35,14 @@ def test_hover_target_centred():
     assert hover_target_centred(frame(), "approach and inspect the terminal block")[0]
 
 
+
+def test_hover_target_centred_finds_a_small_block_like_the_inspector():
+    # 26x24 px is 0.2 % of 640x480 (under find_block's 0.3 %) but 0.48 % of the inspector's CROP_FRAC centre crop
+    img = np.full((480, 640, 3), 170, np.uint8)
+    cv2.rectangle(img, (307, 228), (332, 251), (200, 90, 20), -1)
+    assert hover_target_centred(img, "approach and inspect the Blue terminal block")[0]
+
+
 class _Cell:
     """Moves 0.1 rad on joint 0 over its first states, then holds still at TCP z `z`."""
 

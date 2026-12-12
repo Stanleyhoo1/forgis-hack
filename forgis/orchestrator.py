@@ -486,13 +486,17 @@ def hover_target_centred(bgr: np.ndarray, prompt: str, max_center_frac: float = 
     """(done, why): cam2 shows a block of the prompt's colour (any colour for a colour-agnostic prompt) centred."""
     import re
 
-    from forgis.defect import find_block
+    from forgis.defect import CROP_FRAC, find_block
     from forgis.kit_state import VALID_COLORS
 
-    block = find_block(bgr, max_center_dist_frac=max_center_frac)
+    # find_block's area limits are for the inspector's CROP_FRAC centre crop, not the full frame
+    h, w = bgr.shape[:2]
+    ch, cw = round(h * CROP_FRAC), round(w * CROP_FRAC)
+    crop = bgr[(h - ch) // 2 : (h - ch) // 2 + ch, (w - cw) // 2 : (w - cw) // 2 + cw]
+    block = find_block(crop, max_center_dist_frac=max_center_frac / CROP_FRAC)
     if block is None:
         return False, "no block centred in cam2"
-    m = re.search(r"the (\w+) terminal block", prompt)
+    m = re.search(r"the (\w+) terminal block", prompt.lower())
     want = m.group(1) if m and m.group(1) in VALID_COLORS else None
     if want and block.color != want:
         return False, f"{block.color} block centred in cam2, want {want}"
