@@ -98,12 +98,18 @@ def captions(flora: Path, dataset: Path) -> int:
 
 def status(path: Path, pairs: list[str]) -> None:
     data = json.loads(path.read_text()) if path.is_file() else {}
+    updated_keys: set[str] = set()
     for pair in pairs:
         key, _, value = pair.partition("=")
+        updated_keys.add(key)
         try:
             data[key] = json.loads(value)
         except ValueError:
             data[key] = value
+    if data.get("state") in ("running", "done") and "failed_step" not in updated_keys:
+        data.pop("failed_step", None)
+    if data.get("state") == "running" and "started" in updated_keys and "finished" not in updated_keys:
+        data.pop("finished", None)
     data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))

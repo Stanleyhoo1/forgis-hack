@@ -37,6 +37,7 @@ def run_setup(args: list[str], env_overrides: dict[str, str | None] | None = Non
         "HF_TOKEN",
         "GROOT_API_TOKEN",
         "MIN_FREE_GB",
+        "MIN_PERSISTENT_FREE_GB",
         "CHECK_FREE_GB",
         "FLORA_MODEL_CACHE",
         "FLORA_WEIGHTS_GB",
@@ -749,6 +750,83 @@ class TestSetupBrev(unittest.TestCase):
             ).stdout.strip()
             # pipeline.sh would otherwise try to run Flora from venvs that don't exist on this box.
             self.assertEqual(out, f"GR00T_DIR={root}/Isaac-GR00T FLORA_DIR=unset")
+
+    def test_du_kb_follows_hf_symlinks_in_check(self) -> None:
+        """du_kb must pass -L so shared HF hub/blobs/<xx>/ symlinks count their real bytes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            du_stub = fake_bin / "du"
+            du_stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *L* ]] && [[ "$2" == *models--nvidia--Flora-Rewarder* ]]; then '
+                'printf "54525952\\t%s\\n" "$2"; else printf "4\\t%s\\n" "$2"; fi\n',
+                encoding="utf-8",
+            )
+            du_stub.chmod(0o755)
+            hf_home = root / "cache" / "huggingface"
+            (hf_home / "hub" / "models--nvidia--Flora-Rewarder" / "snapshots" / "rev1").mkdir(parents=True)
+            res = run_setup(
+                ["--check"],
+                env_overrides={
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "DATA_ROOT": str(root),
+                    "HF_HOME": str(hf_home),
+                },
+            )
+            combined = res.stdout + "\n" + res.stderr
+            self.assertIn("Flora Rewarder weights on disk (52 GiB", combined)
+
+    def test_ephemeral_data_root_warning_and_persistent_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Explicit ephemeral paths beyond /ephemeral/* (e.g. /opt/dlami/nvme/*) must warn in base and --check.
+            res_dry = run_setup(
+                ["--dry-run", "--only", "base"],
+                env_overrides={"DATA_ROOT": "/opt/dlami/nvme/forgis-brev"},
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertIn("ephemeral/local-NVMe path", res_dry.stderr)
+
+            res_chk = run_setup(
+                ["--check"],
+                env_overrides={"DATA_ROOT": "/opt/dlami/nvme/forgis-brev"},
+            )
+            self.assertIn("ephemeral/local-NVMe path", res_chk.stderr)
+
+            # Auto-detection must prefer persistent $HOME (e.g. 442 GiB) over a larger ephemeral /opt/dlami/nvme mount.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            home = root / "home"
+            home.mkdir()
+            df_stub = fake_bin / "df"
+            df_stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                'if [ "$#" -ge 2 ]; then\n'
+                '  case "$2" in\n'
+                '    /opt/dlami/nvme*|/ephemeral*) echo "/dev/nvme1n1 2000000000 1000 1782579200 1% /opt/dlami/nvme" ;;\n'
+                '    *) echo "/dev/root 500000000 36000000 463470592 8% /" ;;\n'
+                '  esac\n'
+                'else\n'
+                '  echo "/dev/root 500000000 36000000 463470592 8% /"\n'
+                '  echo "/dev/nvme1n1 2000000000 1000 1782579200 1% /opt/dlami/nvme"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            df_stub.chmod(0o755)
+            res_auto = run_setup(
+                ["--dry-run", "--only", "base"],
+                env_overrides={
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "HOME": str(home),
+                },
+            )
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            self.assertIn(f"DATA_ROOT             = {home}", res_auto.stdout)
+            self.assertNotIn("/opt/dlami/nvme", res_auto.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

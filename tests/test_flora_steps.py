@@ -51,3 +51,27 @@ def test_status(tmp_path):
     f.status(tmp_path / "s.json", ["step=3", "state=running", 'flora={"flora_dropped": 1}'])
     data = json.loads((tmp_path / "s.json").read_text())
     assert data["step"] == 3 and data["state"] == "running" and data["flora"]["flora_dropped"] == 1
+
+
+def test_status_clears_stale_failed_step_on_rerun_and_done(tmp_path):
+    p = tmp_path / "pipeline_status.json"
+    f.status(p, ["started=2026-12-12T15:00:00", "state=running"])
+    f.status(p, ["state=failed", "failed_step=2"])
+    data = json.loads(p.read_text())
+    assert data["state"] == "failed" and data["failed_step"] == 2
+
+    # Unrelated metadata update while still failed keeps failed_step intact.
+    f.status(p, ["episodes=4"])
+    assert json.loads(p.read_text())["failed_step"] == 2
+
+    # Starting a new run clears stale failed_step (and any prior finished timestamp).
+    f.status(p, ["finished=2026-12-12T15:01:00"])
+    f.status(p, ["started=2026-12-12T15:10:00", "state=running"])
+    data = json.loads(p.read_text())
+    assert data["state"] == "running" and "failed_step" not in data and "finished" not in data
+
+    # Finishing directly after a prior failure also clears failed_step.
+    f.status(p, ["state=failed", "failed_step=6"])
+    f.status(p, ["state=done", "finished=2026-12-12T15:20:00"])
+    data = json.loads(p.read_text())
+    assert data["state"] == "done" and "failed_step" not in data and data["finished"] == "2026-12-12T15:20:00"

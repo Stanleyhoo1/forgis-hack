@@ -84,19 +84,28 @@ uv_version_number() {
   uv --version 2>/dev/null | sed -n 's/^uv \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1
 }
 
+is_ephemeral_path() {
+  case "${1%/}/" in
+    /ephemeral/*|/opt/dlami/nvme/*|/nvme/*|/scratch/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 detect_data_root() {
   if [ -n "${DATA_ROOT:-}" ]; then
     strip_trailing_slash "$DATA_ROOT"
     return 0
   fi
 
-  local best_dir
-  best_dir="$(strip_trailing_slash "$HOME")"
-  local best_kb
-  best_kb="$(free_kb_for_path "$best_dir")"
-  best_kb="${best_kb:-0}"
+  local best_persist_dir best_persist_kb best_ephem_dir best_ephem_kb min_persist_kb
+  best_persist_dir="$(strip_trailing_slash "$HOME")"
+  best_persist_kb="$(free_kb_for_path "$best_persist_dir")"
+  best_persist_kb="${best_persist_kb:-0}"
+  best_ephem_dir=""
+  best_ephem_kb=0
+  min_persist_kb=$(( ${MIN_PERSISTENT_FREE_GB:-200} * 1048576 ))
 
-  local df_lines fs avail mp
+  local df_lines fs avail mp target_dir
   df_lines="$(df -Pk 2>/dev/null | awk 'NR>1 {
     fs=$1; avail=$4;
     $1=$2=$3=$4=$5="";
@@ -118,13 +127,19 @@ detect_data_root() {
       ''|*[!0-9]*) continue ;;
     esac
     if [ -d "$mp" ] && [ -w "$mp" ]; then
-      if [ "$avail" -gt "$best_kb" ]; then
-        best_kb="$avail"
-        if [ "${mp%/}" = "${HOME%/}" ]; then
-          best_dir="${HOME%/}"
-        else
-          best_dir="${mp%/}/forgis-brev"
+      if [ "${mp%/}" = "${HOME%/}" ]; then
+        target_dir="${HOME%/}"
+      else
+        target_dir="${mp%/}/forgis-brev"
+      fi
+      if is_ephemeral_path "$mp"; then
+        if [ "$avail" -gt "$best_ephem_kb" ]; then
+          best_ephem_kb="$avail"
+          best_ephem_dir="$target_dir"
         fi
+      elif [ "$avail" -gt "$best_persist_kb" ]; then
+        best_persist_kb="$avail"
+        best_persist_dir="$target_dir"
       fi
     fi
   done <<EOF
@@ -132,19 +147,29 @@ $df_lines
 EOF
 
   # Also check common Brev / cloud large-volume paths explicitly in case they are subdirs of a mount.
+  # Keep persistent mounts preferred over ephemeral instance-store paths when persistent disk has enough room.
   local candidate cand_kb
-  for candidate in /ephemeral /data /workspace /mnt/data /mnt /scratch /nvme; do
+  for candidate in /workspace /mnt/data /mnt /data /ephemeral /opt/dlami/nvme /scratch /nvme; do
     if [ -d "$candidate" ] && [ -w "$candidate" ]; then
       cand_kb="$(free_kb_for_path "$candidate")"
       cand_kb="${cand_kb:-0}"
-      if [ "$cand_kb" -gt "$best_kb" ]; then
-        best_kb="$cand_kb"
-        best_dir="${candidate%/}/forgis-brev"
+      if is_ephemeral_path "$candidate"; then
+        if [ "$cand_kb" -gt "$best_ephem_kb" ]; then
+          best_ephem_kb="$cand_kb"
+          best_ephem_dir="${candidate%/}/forgis-brev"
+        fi
+      elif [ "$cand_kb" -gt "$best_persist_kb" ]; then
+        best_persist_kb="$cand_kb"
+        best_persist_dir="${candidate%/}/forgis-brev"
       fi
     fi
   done
 
-  printf '%s' "$best_dir"
+  if [ "$best_persist_kb" -lt "$min_persist_kb" ] && [ -n "$best_ephem_dir" ] && [ "$best_ephem_kb" -gt "$best_persist_kb" ]; then
+    printf '%s' "$best_ephem_dir"
+  else
+    printf '%s' "$best_persist_dir"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -531,9 +556,9 @@ check_disk_space() {
   local free_gb
   free_gb="$(free_gb_for_path "$DATA_ROOT")"
   log_info "DATA_ROOT=$DATA_ROOT (available: ${free_gb} GiB; recommended >= ${MIN_FREE_GB} GiB for ~186 GB Flora weights + Transfer + GR00T + episodes + checkpoints)"
-  case "$DATA_ROOT/" in
-    /ephemeral/*) log_warn "DATA_ROOT is under /ephemeral, which cloud providers usually wipe when the instance stops: never stop this instance, or set DATA_ROOT to a persistent disk." ;;
-  esac
+  if is_ephemeral_path "$DATA_ROOT"; then
+    log_warn "DATA_ROOT ($DATA_ROOT) is on an ephemeral/local-NVMe path, which cloud providers usually wipe when the instance stops: never stop this instance, or set DATA_ROOT to a persistent disk."
+  fi
   if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
     log_warn "Free disk space at $DATA_ROOT is ${free_gb} GiB (< ${MIN_FREE_GB} GiB). Flora weights alone are ~186 GB (--only flora-weights checks before downloading); keep room for episodes and checkpoints."
     return 1
@@ -831,12 +856,13 @@ setup_flora() {
   log_info "Flora weights (~186 GB: Rewarder ~56 GB to HF_HOME=$HF_HOME; TempSeg + Captioner ~130 GB to FLORA_MODEL_CACHE=$FLORA_MODEL_CACHE and HF_HOME) are not downloaded yet: run 'bash scripts/setup_brev.sh --only flora-weights' (hours), or Flora fetches them on first use."
 }
 
-# Size in KiB of the given paths that exist (0 if none).
+# Size in KiB of the given paths that exist (0 if none). Follows symlinks (-L) so
+# Hugging Face caches whose snapshots/ symlink to shared hub/blobs/<xx>/ count real bytes.
 du_kb() {
   local total=0 p kb
   for p in "$@"; do
     [ -e "$p" ] || continue
-    kb="$(du -sk "$p" 2>/dev/null | awk 'NR==1 {print $1}')"
+    kb="$((du -skL "$p" 2>/dev/null || true) | awk 'NR==1 {print $1}')"
     total=$((total + ${kb:-0}))
   done
   printf '%s' "$total"
@@ -983,6 +1009,9 @@ run_checks() {
   # 2. Disk space: what is left after the installs and downloads (episodes, Flora/Transfer outputs, checkpoints)
   local free_gb
   free_gb="$(free_gb_for_path "$DATA_ROOT")"
+  if is_ephemeral_path "$DATA_ROOT"; then
+    _warn "DATA_ROOT ($DATA_ROOT) is on an ephemeral/local-NVMe path, which cloud providers usually wipe when the instance stops: never stop this instance, or set DATA_ROOT to a persistent disk."
+  fi
   if [ "$free_gb" -ge "$CHECK_FREE_GB" ]; then
     _ok "Disk space on DATA_ROOT ($DATA_ROOT): ${free_gb} GiB free (>= ${CHECK_FREE_GB} GiB)"
   else
@@ -1091,8 +1120,8 @@ run_checks() {
   # Flora weights (--only flora-weights, or pipeline.sh step 3 on first use). The Rewarder is all pipeline.sh
   # needs with NO_CAPTIONS=1; TempSeg + Captioner only feed the Captioner.
   local rew_gb ann_gb
-  rew_gb=$(( $(du_kb "$HF_HOME/hub/models--nvidia--Flora-Rewarder") / 1048576 ))
-  ann_gb=$(( $(du_kb "$FLORA_MODEL_CACHE" "$HF_HOME"/hub/models--Qwen--*) / 1048576 ))
+  rew_gb=$(( $(flora_rewarder_kb) / 1048576 ))
+  ann_gb=$(( $(flora_annotation_kb) / 1048576 ))
   if [ -n "$(find "$HF_HOME/hub/models--nvidia--Flora-Rewarder" "$HF_HOME"/hub/models--Qwen--* "$FLORA_MODEL_CACHE" -name '*.incomplete' -print -quit 2>/dev/null || true)" ]; then
     _warn "Flora weights still downloading or interrupted (Rewarder ${rew_gb} GiB, TempSeg+Captioner ${ann_gb} GiB so far; re-run --only flora-weights to resume)"
   elif [ "$rew_gb" -ge 45 ] && [ "$ann_gb" -ge 100 ]; then
