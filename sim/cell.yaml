@@ -19,7 +19,7 @@ robot:
     wrist_2_joint: [-3.1416, 3.1416]
     wrist_3_joint: null
   max_joint_speed_rad_s: 3.1416   # the cell's hard limit; episodes use episode.max_joint_speed_rad_s
-  home_deg: [-90, -90, 90, -90, -90, 0]   # config/poses.json "home" (the survey pose: cam2 sees all three bins)
+  home_deg: [-134.89, -110.01, 105.48, -85.73, -89.86, -44.93]   # config/poses.json "home" (2026-12-12, after bin/table move)
   tcp_offset_m: [0.0, 0.0, 0.240]  # the cell's TCP (tool.yaml: the STOCK 2F-140's closed fingertips), from the flange
                                    # (tool0) along z. It stays: cam2's calibration and every recording use it. Our
                                    # pink fingertips end 32 mm further: gripper.pink_fingers.fingertip_from_tool0_m
