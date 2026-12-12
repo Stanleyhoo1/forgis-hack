@@ -335,8 +335,10 @@ def inspect(bgr: np.ndarray, model: InspectorModel | None = None) -> dict[str, A
         return out
     worst = max(s.values())
     anomaly_conf = 0.7 + 0.3 * min(1.0, (1.0 - worst) / 0.1)  # 0.85 at 5 % below tau: closer -> unsure (gate)
-    out.update(intact=True, confidence=round(float(min(block.color_conf, face_conf, anomaly_conf)), 3),
-               defect_reason="")
+    # The face's own confidence isn't in the min: a misread face is scored against the other face's template and
+    # fails it (open and closed look nothing alike), so it can't slip through; with few fitted images the face
+    # centres are noisy and would turn clear cases into false rejects (seen on the cell: 0.84 for a clear open face).
+    out.update(intact=True, confidence=round(float(min(block.color_conf, anomaly_conf)), 3), defect_reason="")
     return out
 
 
