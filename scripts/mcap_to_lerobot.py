@@ -430,7 +430,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         joints = steps["joints"].shape[1]
         next_joints = steps["action"][:, :joints].copy()
         gripper_info = info.get("gripper") or {}
-        middle = 0.5 * (gripper_info.get("open_width_m", OPEN_M) + gripper_info.get("closed_width_m", CLOSED_M))
+        middle = 0.5 * ((gripper_info.get("open_width_m") or OPEN_M) + (gripper_info.get("closed_width_m") or CLOSED_M))
         told = read_commands(folder, middle)
         clock = told.get("start")
         if clock is not None:
