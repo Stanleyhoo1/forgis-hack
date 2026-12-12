@@ -1,9 +1,5 @@
 """The tool on UR12e_2's flange: the cell's TCP, and where our (pink) fingertips really are. No dependencies.
 
-STATUS (first commit): nothing imports this yet. The code that uses it (forgis/fk.py's fence, fallback_pick, the
-orchestrator, touch_off's `tips` check, the sim twin's pink fingers, tests/test_fingertips.py) follows in its own PR;
-until then the code on main still treats the TCP as the fingertips.
-
 ONE SOURCE OF TRUTH: every height that targets the fingertips (the fk fence's floor clearance, grasp depth, rim and
 wall clearance, transit, release, touch-off) takes the fingertip length from here. All lengths in metres, along tool z
 (out of the flange face, tool0) unless said otherwise.
@@ -26,16 +22,34 @@ Evidence, 2026-12-12 (table plane from scripts/board_plane.py, config/floor.json
   - ruler photos along the gripper body                                                 -> 0.272-0.280.
 Uncertainty about +-3 mm, and the soft tips compress ~1-2 mm when pressed: keep >= 10 mm of margin wherever a tip
 must not touch. A better number: touch the (camera-measured) table with the closed tips, `scripts/touch_off.py tips`
-answers with the length those touches imply (nothing saved), then change it HERE only (and sim/cell.yaml's
-gripper.pink_fingers.fingertip_from_tool0_m, which tests/test_fingertips.py holds to this; rerun
-sim/assets/make_urdf.py).
+answers with the length those touches imply (a LOWER bound: the tips squash; nothing saved).
+TO CHANGE THE LENGTH (the same three steps everywhere: here, touch_off.py tips, CLAUDE.md): (1) FINGERTIP_FROM_TOOL0_M
+below AND sim/cell.yaml's gripper.pink_fingers.fingertip_from_tool0_m (tests/test_fingertips.py fails while they
+differ), (2) rerun sim/assets/make_urdf.py, (3) run both test suites (venv/bin/python -m unittest; sim/.venv/bin/python
+-m pytest sim/tests). The tests derive their numbers from here, so none of them needs editing.
 
 The finger SHAPE (closed gripper, per finger, distances from the tool axis along the closing direction = tool x)
-is from photos and the 2F-140 CAD (sim/assets): good to a few mm, the depths across (tool y) are GUESSES until
-someone takes calipers to them. It matters for tilted tools (forgis/fk.py) and near bin walls (fallback_pick).
+is from photos (ruler_imgs*, 2026-12-12) and the 2F-140 CAD (sim/assets): good to a few mm, the depths across (tool
+y) are GUESSES until someone takes calipers to them. It matters for tilted tools (forgis/fk.py), near bin walls
+(fallback_pick) and for wall touches (touch_off.py rim). Where photos and CAD disagree, each number below is on the
+side that is safe for its use: an UPPER bound where a part must stay clear of something (fence, picker), a LOWER
+bound where a touch's contact point is inferred (touch_off.py rim).
+
+PHOTOS vs THE TWIN (open, 2026-12-12): in the frontal photo (ruler_imgs/..835046983.jpg, gripper closed) the 2F-140's
+lower pivots sit only ~3-13 mm above the aluminium blocks, ~81-89 mm above the pink tips, while the twin (sim/, whose
+gripper.coupling_m was FITTED to put the stock pads at the 0.240 TCP, not measured) has them 104-110 mm above. cam2
+agrees with the photo: sim/validate_cam2.py fits both real cam2 images best with the twin's 2F-140 15-20 mm further
+from the flange (coupling 0.022-0.027 instead of 0.0071: test fixture IoU 0.775 -> 0.801, edges 5.0 -> 3.0 px;
+cam2_now 0.809 -> 0.829, edges 34 -> 13 px). So the real 2F-140 most likely sits ~15-20 mm lower than the twin's
+(an adapter plate?) with the pink tips at 0.272 as touched. Heights above the tips are what the photo measures
+directly, so those below take the photo where it is lower (the safe side for walls). A ruler in the finger plane,
+gripper closed: flange face -> 2F-140 base face -> lower pivots -> block top -> tips, settles it.
 """
 
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 # ----- along tool z -------------------------------------------------------------------------------------------------
 TCP_FROM_TOOL0_M = 0.240            # the cell's TCP (stock 2F-140 closed tips): what tcp_pose and move_l use
@@ -53,8 +67,12 @@ FINGER_BLOCK_TOP_FROM_TOOL0_M = round(FINGER_BLOCK_BOTTOM_FROM_TOOL0_M - FINGER_
 PINK_TIP_OUTER_M = 0.005            # a pink tip's outer face from the axis at its end (each tip ~4-5 mm thick)
 PINK_TOP_OUTER_M = 0.022            # the pink finger's outer face at its top (it tapers ~linearly to the tip)
 FINGER_BLOCK_INNER_M = 0.007        # aluminium block's inner end from the axis (photos)
-FINGER_BLOCK_OUTER_M = 0.044        # its outer face, flush with the 2F-140 inner finger's (CAD 44.4 mm). MEASURE:
-                                    # across both blocks' outer faces with the gripper closed, halved
+# The block's outer face from the axis: 36-40 mm in three photos (as a ratio to the pink finger's 22 mm top and 68 mm
+# length). The 2F-140 CAD's 44.4 mm is its inner finger's knuckle, ~30 mm higher up in the twin, not the block. MEASURE:
+# across both blocks' outer faces with the gripper closed, halved; then set both numbers from it.
+FINGER_BLOCK_OUTER_M = 0.044        # UPPER bound, for clearance (fence, picker): the blocks stick out no further
+FINGER_BLOCK_OUTER_MIN_M = 0.035    # LOWER bound, for touches (touch_off.py rim: a block's face against a wall puts
+                                    # the tool axis at least this far from it; assuming more puts the wall too far OUT)
 PINK_DEPTH_M = 0.020                # pink finger's size across the closing direction (tool y). GUESS: calipers
 FINGER_BLOCK_DEPTH_M = 0.027        # block's size across (tool y). GUESS: the stock pad's width it replaced
 OPEN_TIP_GAP_M = 0.140              # tip gap fully open (gripper reading 0.1384: PLAN.md 14.8 mm + 0.88 x actual)
@@ -73,24 +91,33 @@ TRANSIT_TIPS_ABOVE_TABLE_M = 0.25   # above the table (was "TCP 0.25 above the t
 TRANSIT_TIPS_ABOVE_WALL_M = 0.12    # above the source bin's rim (a held block hangs below the tips)
 RIM_TIPS_CLEARANCE_M = 0.02         # tips at least this above the rim count as clear of the bin's walls
 
-# The 2F-140's own parts, closed, from sim/assets/ur12e_2f140.urdf's Robotiq meshes posed closed (sim.twin.model),
-# heights above the closed pink tips (0.272 from the flange), reaches from the tool axis along tool x / across tool y.
-INNER_FINGER_FACE_ABOVE_TIPS_M = (0.066, 0.116)  # the inner fingers' outer faces (44.4 mm out, flush with the blocks)
+# Heights above the closed pink tips (photos measure these directly, whatever the tips' length from the flange), and
+# reaches from the tool axis along tool x / across tool y. Reaches: the twin's (sim/assets' Robotiq meshes posed
+# closed), upper bounds of the photo's. Heights: the photo's (ruler_imgs/..835046983.jpg, scaled by the pink finger),
+# LOWER than the twin's by ~20 mm (see the module docstring), so a part counts as under a rim no later than it is.
+BLOCK_FACE_ABOVE_TIPS_M = (PINK_FINGER_LENGTH_M, round(PINK_FINGER_LENGTH_M + FINGER_BLOCK_THICKNESS_M, 6))
+                                    # (0.068, 0.078): the aluminium blocks' outer faces, bottom and top: what touches
+                                    # a wall in touch_off.py rim (the black 2F-140 inner finger sits on the block's top
+                                    # and reaches no further out)
 INNER_FINGER_HALF_WIDTH_M = 0.0077  # inner finger across (tool y): rigid, the least any part reaches sideways there
-OUTER_FINGERS_ABOVE_TIPS_M = 0.104  # the outer fingers' lowest point ...
-OUTER_FINGERS_FROM_AXIS_M = 0.064   # ... and how far out they stick along tool x: further than the blocks
+INNER_KNUCKLES_ABOVE_TIPS_M = 0.078  # the 2F-140's inner fingers / knuckles: from the blocks' top (photo: pivots 81-83
+                                    # mm above the tips; twin 98)
+OUTER_FINGERS_ABOVE_TIPS_M = 0.080  # the outer fingers' lowest point (photo: their pivots 87-89 mm above the tips, the
+                                    # link ends ~80; twin 104) ...
+OUTER_FINGERS_FROM_AXIS_M = 0.064   # ... and how far out they stick along tool x (twin 64, photo 54-60): further than
+                                    # the blocks
 
 # The tool's parts by height, for wall clearance: (lowest point above the closed fingertips, reach from the tool axis
 # along the closing direction BEYOND half the tip gap, half-width across the closing direction, name). Closed
 # gripper; each part rises with the tips when the gripper opens, so heights above the tips hold at any opening.
 TOOL_PARTS = (
     (0.0, PINK_TIP_OUTER_M, PINK_DEPTH_M / 2, "pink fingertips"),      # tapers out to PINK_TOP_OUTER_M at the top
-    (INNER_FINGER_FACE_ABOVE_TIPS_M[0], FINGER_BLOCK_OUTER_M, FINGER_BLOCK_DEPTH_M / 2,
-     "aluminium blocks / 2F-140 inner fingers"),
-    (0.098, 0.027, 0.0196, "2F-140 inner knuckles"),
+    (PINK_FINGER_LENGTH_M - FINGERTIP_UNCERTAINTY_M, FINGER_BLOCK_OUTER_M, FINGER_BLOCK_DEPTH_M / 2,
+     "aluminium blocks"),                                              # 0.065: pink 64-70 mm in the ruler photos
+    (INNER_KNUCKLES_ABOVE_TIPS_M, 0.027, 0.0196, "2F-140 inner fingers / knuckles"),
     (OUTER_FINGERS_ABOVE_TIPS_M, OUTER_FINGERS_FROM_AXIS_M, 0.0137, "2F-140 outer fingers"),
     (FINGERTIP_FROM_TOOL0_M - 0.126, 0.0475, 0.0475, "2F-140 body"),   # tool.xacro: body bottom 0.126, d 0.085 + 5 mm
-)
+)                                                                       # (photo: ~0.17 above the tips)
 
 
 def tcp_z_for_tips(tips_z_m: float) -> float:
@@ -120,6 +147,28 @@ def transit_tcp_z_m(table_z_m: float | None = None, wall_top_z_m: float | None =
     return max(need)
 
 
+FLOOR_JSON = Path(__file__).resolve().parents[1] / "config" / "floor.json"
+
+
+def transit_tcp_z_from_floor_json(at_least_m: float = 0.25, path: Path | str | None = None) -> float:
+    """transit_tcp_z_m from config/floor.json's surface heights (table_z_m, source_bin.wall_top_z_m): the TCP z that
+    lifts the fingertips 0.25 m over the table and 0.12 m over the source bin's rim, never under at_least_m. A
+    missing or unreadable file (or a key in it) gives at_least_m for what it lacks."""
+    p = Path(path) if path is not None else FLOOR_JSON
+    table_z = wall_top = None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        if isinstance(data, dict):
+            if data.get("table_z_m") is not None:
+                table_z = float(data["table_z_m"])
+            sb = data.get("source_bin")
+            if isinstance(sb, dict) and sb.get("wall_top_z_m") is not None:
+                wall_top = float(sb["wall_top_z_m"])
+    except (OSError, ValueError, TypeError):
+        table_z = wall_top = None
+    return transit_tcp_z_m(table_z, wall_top, at_least_m=float(at_least_m))
+
+
 def reach_below_m(height_above_tips_m: float) -> tuple[float, float, str]:
     """How far the tool sticks out from its axis over all its parts lower than height_above_tips_m above the closed
     fingertips: (along the closing direction beyond half the tip gap, across it, the widest part's name). The pink
@@ -139,4 +188,5 @@ def reach_below_m(height_above_tips_m: float) -> tuple[float, float, str]:
 
 
 __all__ = [n for n in dir() if n.isupper() or n in ("tcp_z_for_tips", "tips_z_for_tcp", "tips_from_tcp",
-                                                     "transit_tcp_z_m", "reach_below_m")]
+                                                     "transit_tcp_z_m", "transit_tcp_z_from_floor_json",
+                                                     "reach_below_m")]

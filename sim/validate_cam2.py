@@ -119,7 +119,9 @@ def gripper_edge_offsets(img: np.ndarray, lab: np.ndarray, links: list[str], val
     from sim.render_local import LINK_LABEL0
 
     h, w = lab.shape
-    ids = {LINK_LABEL0 + i: l for i, l in enumerate(links) if ("knuckle" in l or "finger" in l or "robotiq" in l)}
+    # the dark 2F-140 only: our pink fingers and aluminium blocks are not dark (they have no clean dark/bright edge)
+    ids = {LINK_LABEL0 + i: l for i, l in enumerate(links)
+           if ("knuckle" in l or "finger" in l or "robotiq" in l) and not l.endswith(M.PINK_LINKS)}
     gm = np.isin(lab, list(ids)).astype(np.uint8)
     v = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 2].astype(np.float32)
     k = max(3, int(round(h / 220)) | 1)
@@ -244,7 +246,8 @@ def validate(img: np.ndarray, q: Any, cfg: dict, gripper: float, renderer: Local
 
     lab = r.render_labels(scene, q, "cam2", (w, h), gripper=gripper)
     rgb = r.render(scene, q, "cam2", (w, h), gripper=gripper, post=False)
-    masks = {k: (lab == LABELS[k]).astype(np.uint8) for k in ("gripper", "source", "kit", "reject", "table", "arm")}
+    masks = {k: (lab == LABELS[k]).astype(np.uint8)
+             for k in ("gripper", "fingertips", "source", "kit", "reject", "table", "arm")}
 
     # gripper: silhouette vs dark pixels near it
     gm = masks["gripper"]
@@ -280,7 +283,8 @@ def validate(img: np.ndarray, q: Any, cfg: dict, gripper: float, renderer: Local
         pts = outline(masks[name])
         pts = pts[(pts[:, 1] < h - 2) & (pts[:, 1] > 1) & (pts[:, 0] > 1) & (pts[:, 0] < w - 2)]
         # leave out outline points next to the gripper or the arm (occlusion boundaries, not the object's edge)
-        occl = cv2.dilate(masks["gripper"] | masks["arm"], np.ones((int(12 * s) | 1,) * 2, np.uint8))
+        occl = cv2.dilate(masks["gripper"] | masks["fingertips"] | masks["arm"],
+                          np.ones((int(12 * s) | 1,) * 2, np.uint8))
         pts = pts[occl[pts[:, 1], pts[:, 0]] == 0]
         e = best_shift_edges(pts, dist, valid, int(40 * s) + 2, max(1, int(4 * s)))
         out[name] = {"edge_median_px": edge_distance(pts, dist, valid), "edge_best_median_px": e[0],

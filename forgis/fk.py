@@ -5,9 +5,12 @@ PLAN.md §2.2 / §6. PR #2's orchestrator (`_load_forgis_fk_checker`) imports th
 batch and stops the arm. Without this module it refuses learned servo altogether (fails closed).
 
 Kinematics: this arm's own factory calibration (config/ur12e_2_kinematics.yaml, ROS ur_description "kinematics"
-format) chained exactly as ur_description's URDF does, then the TCP 0.240 m along tool0's z (cells/UR12e_2/tool.yaml,
-the closed fingertips' ends). Every pose and point is in ur_description's "base" frame (= base_link_inertia, base_link
-turned 180 deg about z), the controller's Base, which is the frame `cell.state()["tcp_pose"]` is reported in.
+format) chained exactly as ur_description's URDF does, then the cell's TCP 0.240 m along tool0's z (cells/UR12e_2/
+tool.yaml: the STOCK 2F-140's closed tips; it stays, cam2's calibration and every recording use it). Our pink
+fingertips end 0.272 m from the flange, 32 mm BELOW the TCP (forgis/tool.py, the one place that number lives): every
+clearance here is checked on them, not on the TCP. Every pose and point is in ur_description's "base" frame
+(= base_link_inertia, base_link turned 180 deg about z), the controller's Base, which is the frame
+`cell.state()["tcp_pose"]` is reported in.
 Check: `python -m forgis.fk --check-samples` (FK against the controller's own tcp_pose for every calibration sample).
 
 `check_batch` returns `(False, reason)`, and never raises, unless ALL of these hold (thresholds: constants below):
@@ -15,9 +18,10 @@ Check: `python -m forgis.fk --check-samples` (FK against the controller's own tc
   2. every row inside the cell's joint limits (cells/UR12e_2/joint_limits.yaml) shrunk by JOINT_LIMIT_MARGIN_RAD;
   3. the largest joint step between consecutive rows, and from `current` (the measured position) when given, is at
      most MAX_JOINT_SPEED_RAD_S x the row spacing (`dt`, default 1/15 s, or the spacing of `times`);
-  4. clearance above the floor planes of config/floor.json (scripts/touch_off.py: the table everywhere, the source
-     bin's floor over the bin): the TCP, the ring the open fingertips can reach, the gripper body, the elbow and
-     wrist joints and the wrist camera, each with its own margin (FLOOR CLEARANCES below);
+  4. clearance above the floor planes of config/floor.json (scripts/board_plane.py: the table everywhere, the
+     source bin's floor over the bin): the closed fingertips' ends, the ring the open fingertips can reach, the
+     plate the aluminium finger blocks (and the 2F-140's fingers) sweep along the closing direction, the gripper
+     body, the elbow and wrist joints and the wrist camera, each with its own margin (FLOOR CLEARANCES below);
   5. the TCP inside the workspace box (WORKSPACE_*).
 No table plane in config/floor.json -> every batch is refused: the table gets moved, so no height is a safe default.
 """
@@ -33,6 +37,12 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from forgis import tool as _tool
+except ImportError:  # run as a file, not as part of the package
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from forgis import tool as _tool
+
 ROOT = Path(__file__).resolve().parents[1]
 KINEMATICS_YAML = ROOT / "config" / "ur12e_2_kinematics.yaml"
 FLOOR_JSON = ROOT / "config" / "floor.json"
@@ -44,7 +54,8 @@ KINEMATICS_HASH = "calib_17906516324204548468"   # UR12e_2's (SN 20245200109): a
 JOINT_FRAMES = ("shoulder", "upper_arm", "forearm", "wrist_1", "wrist_2", "wrist_3")
 JOINT_NAMES = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint",
                "wrist_3_joint")
-TCP_FROM_TOOL0_M = 0.240        # tool.yaml (measured 2026-12-11): flange face to the closed fingertips' ends, along z
+TCP_FROM_TOOL0_M = _tool.TCP_FROM_TOOL0_M              # 0.240: the cell's TCP (tool.yaml; the STOCK 2F-140's tips)
+FINGERTIP_FROM_TOOL0_M = _tool.FINGERTIP_FROM_TOOL0_M  # 0.272: our closed pink tips' ends (+-3 mm; forgis/tool.py)
 
 # ----- 1. batch shape -----------------------------------------------------------------------------------------------
 MAX_ROWS = 45                   # 3 s at 15 Hz: the orchestrator sends targets at most 2.95 s ahead
@@ -68,13 +79,25 @@ DEFAULT_DT_S = 1.0 / 15.0       # row spacing of a GR00T chunk (the orchestrator
 MAX_DT_S = 0.2                  # a longer spacing is credited only this much (so at most a 0.1 rad step)
 SPEED_TOLERANCE_RAD = 1e-9      # float rounding only
 
-# ----- 4. FLOOR CLEARANCES (m). The floor: config/floor.json's planes z = a*x + b*y + c (TCP z when the closed
-# fingertips touch). Each part's lowest point must be at least its margin above every plane that applies to it.
-TCP_FLOOR_MARGIN_M = 0.010      # the TCP = the closed fingertips' ends, the lowest the tips ever reach along the tool
-                                # axis (open, they sit up to ~23 mm higher; NOT credited). PLAN.md §6: + 10 mm
-FINGERTIP_REACH_M = 0.085       # the open 2F-140's pad ends reach this far sideways from the tool axis (140 mm stroke
-                                # / 2 + pad and finger); taken at TCP height, in any direction round the axis
-FINGERTIP_FLOOR_MARGIN_M = 0.005  # every point of that ring (matters when the tool is tilted)
+# ----- 4. FLOOR CLEARANCES (m). The floor: config/floor.json's planes z = a*x + b*y + c, the surfaces themselves
+# (scripts/board_plane.py measures them with cam2; scripts/touch_off.py converts its TCP touches to the fingertips).
+# Each part's lowest point must be at least its margin above every plane that applies to it.
+FINGERTIP_FLOOR_MARGIN_M = 0.010  # the closed pink tips' ends (0.272 from the flange, 32 mm below the TCP): the lowest
+                                # the tips ever reach along the tool axis (open, they sit up to ~23 mm higher; NOT
+                                # credited). PLAN.md §6: + 10 mm, which also covers the tip length's +-3 mm. It holds
+                                # in EVERY phase (the fence has no grasp phase), so a learned policy can't bring the
+                                # tips within 10 mm of the bin floor to grasp: stage 2 stays scripted (PLAN.md §6);
+                                # a learned stage 2 is refused and E-STOPs at its grasp
+FINGERTIP_REACH_M = _tool.FINGERTIP_OPEN_REACH_M   # 0.085: the open pink tips' outer faces reach this far sideways
+                                # from the tool axis (140 mm stroke / 2 + the tip + spare); taken at the closed tips'
+                                # height, in any direction round the axis
+OPEN_FINGERTIPS_FLOOR_MARGIN_M = 0.005  # every point of that ring (matters when the tool is tilted)
+FINGER_BLOCK_FROM_TOOL0_M = _tool.FINGER_BLOCK_BOTTOM_FROM_TOOL0_M  # 0.204: the aluminium blocks' undersides, closed
+FINGER_BLOCK_REACH_M = _tool.FINGERS_OPEN_ALONG_M  # 0.114: their outer faces fully open, along tool x (the closing
+                                # direction); the 2F-140's inner/outer fingers above them reach no further, and the pink
+                                # fingers in between lie inside the hull of this plate and the fingertip ring
+FINGER_BLOCK_HALF_WIDTH_M = _tool.FINGERS_HALF_WIDTH_M  # 0.020 across (tool y): blocks and the 2F-140's knuckles
+FINGER_BLOCK_FLOOR_MARGIN_M = 0.005
 GRIPPER_BODY_FROM_TOOL0_M = 0.126  # tool.xacro: coupling 0.011 + body 0.115: the 2F-140 body's bottom face
 GRIPPER_BODY_RADIUS_M = 0.0475  # tool.xacro: body diameter 0.085 + its 5 mm margin
 GRIPPER_BODY_FLOOR_MARGIN_M = 0.020
@@ -82,8 +105,12 @@ ARM_LINK_RADIUS_M = 0.060       # UR12e elbow / wrist housings (diameter ~90-120
 ARM_FLOOR_MARGIN_M = 0.020
 CAMERA_RADIUS_M = 0.035         # cam2 housing and lens round its optical centre (config/calibration/cam2.json)
 CAMERA_FLOOR_MARGIN_M = 0.015
-BIN_FOOTPRINT_PAD_M = 0.060     # the bin floor plane applies within its touched points' x/y box + this (the points
-                                # are ~3 cm in from the walls); with no points recorded it applies everywhere
+BIN_FOOTPRINT_PAD_M = 0.060     # the bin floor plane applies within its measured points' x/y box + this (board_plane.py
+                                # points: the ChArUco board's corners, which cover only part of the bin floor) united
+                                # with source_bin's inner floor bounds + BIN_WALL_PAD_M once touch_off.py rim has run
+                                # (outside it only the table, ~3 mm lower, is checked); with neither it applies
+                                # everywhere
+BIN_WALL_PAD_M = 0.010          # source_bin's inner floor bounds are ~2 mm in from the walls (touch_off.py's inset)
 TABLE_PLANE_MAX_TILT_DEG = 3.0  # a steeper fitted plane is a bad touch-off: refuse
 PLANE_Z_RANGE_M = (-0.20, 0.30)  # plausible plane height at the robot's base
 
@@ -94,7 +121,7 @@ WORKSPACE_X_M = (-0.80, 0.45)
 WORKSPACE_Y_M = (0.25, 1.05)    # y >= 0.25: keeps the tool off the robot's own base and in front of it
 WORKSPACE_Z_MAX_M = 0.80
 
-NO_FLOOR_REASON = "no config/floor.json table plane: run scripts/touch_off.py table"
+NO_FLOOR_REASON = "no config/floor.json table plane: run scripts/board_plane.py table"
 
 
 class FenceError(Exception):
@@ -131,6 +158,7 @@ def _rot_z(q: float) -> np.ndarray:
 WRIST3_T_TOOL0 = _transform((0, 0, 0), (0, -math.pi / 2, -math.pi / 2)) @ _transform((0, 0, 0),
                                                                                   (math.pi / 2, 0, math.pi / 2))
 TOOL0_T_TCP = _transform((0, 0, TCP_FROM_TOOL0_M), (0, 0, 0))
+TOOL0_T_FINGERTIPS = _transform((0, 0, FINGERTIP_FROM_TOOL0_M), (0, 0, 0))
 
 
 def parse_kinematics_yaml(text: str) -> dict[str, Any]:
@@ -205,7 +233,8 @@ def tool0_T_camera(path: Path | None = None) -> np.ndarray:
 
 def link_frames(q) -> dict[str, np.ndarray]:
     """4x4 base_T_<frame> for: shoulder, upper_arm, forearm, wrist_1, wrist_2, wrist_3 (ur_description's link
-    frames, each on its joint's axis), tool0 (the flange face, z out of it), tcp, camera (cam2 optical frame)."""
+    frames, each on its joint's axis), tool0 (the flange face, z out of it), tcp (the cell's, 0.240), fingertips (the
+    closed pink tips' ends, 0.272, same axes as tcp), camera (cam2 optical frame)."""
     q = np.asarray(q, dtype=float).reshape(6)
     frames: dict[str, np.ndarray] = {}
     T = np.eye(4)
@@ -214,6 +243,7 @@ def link_frames(q) -> dict[str, np.ndarray]:
         frames[name] = T
     frames["tool0"] = T @ WRIST3_T_TOOL0
     frames["tcp"] = frames["tool0"] @ TOOL0_T_TCP
+    frames["fingertips"] = frames["tool0"] @ TOOL0_T_FINGERTIPS
     frames["camera"] = frames["tool0"] @ tool0_T_camera()
     return frames
 
@@ -230,12 +260,16 @@ def fk(q) -> np.ndarray:
 def link_points(q) -> dict[str, np.ndarray]:
     """Named 3D points (base frame, m) for the monitor / twin: base, shoulder, elbow, wrist_1, wrist_2, wrist_3
     (= flange: the flange face's centre), gripper_body (the 2F-140 body's bottom face, on the tool axis), camera (cam2's
-    optical centre), tcp (closed fingertips' ends), fingertip_open_a / _b (the fence's conservative model of the open
-    pads: FINGERTIP_REACH_M either side of the TCP along tool0's x, the fingers' closing direction, at TCP height)."""
+    optical centre), tcp (the cell's TCP, 0.240: NOT the fingertips), fingertips (the closed pink tips' ends, 0.272),
+    fingertip_open_a / _b (the fence's conservative model of the open tips: FINGERTIP_REACH_M either side of the
+    fingertips along tool0's x, the fingers' closing direction, at the closed tips' height), finger_block_a / _b (the
+    aluminium blocks' outer faces fully open, FINGER_BLOCK_REACH_M out along tool0's x, at the blocks' undersides)."""
     f = link_frames(q)
     tool0 = f["tool0"]
     X, Z = tool0[:3, 0], tool0[:3, 2]
     tcp = f["tcp"][:3, 3]
+    tips = f["fingertips"][:3, 3]
+    block = tool0[:3, 3] + FINGER_BLOCK_FROM_TOOL0_M * Z
     return {
         "base": np.zeros(3),
         "shoulder": f["shoulder"][:3, 3].copy(),
@@ -247,8 +281,11 @@ def link_points(q) -> dict[str, np.ndarray]:
         "gripper_body": tool0[:3, 3] + GRIPPER_BODY_FROM_TOOL0_M * Z,
         "camera": f["camera"][:3, 3].copy(),
         "tcp": tcp.copy(),
-        "fingertip_open_a": tcp + FINGERTIP_REACH_M * X,
-        "fingertip_open_b": tcp - FINGERTIP_REACH_M * X,
+        "fingertips": tips.copy(),
+        "fingertip_open_a": tips + FINGERTIP_REACH_M * X,
+        "fingertip_open_b": tips - FINGERTIP_REACH_M * X,
+        "finger_block_a": block + FINGER_BLOCK_REACH_M * X,
+        "finger_block_b": block - FINGER_BLOCK_REACH_M * X,
     }
 
 
@@ -270,9 +307,10 @@ def _plane(value, what: str) -> tuple[float, float, float]:
     tilt = math.degrees(math.atan(math.hypot(a, b)))
     if tilt > TABLE_PLANE_MAX_TILT_DEG:
         raise FenceError(f"config/floor.json {what} is tilted {tilt:.1f} deg (max {TABLE_PLANE_MAX_TILT_DEG}): "
-                         "redo the touch-off")
+                         "measure it again (scripts/board_plane.py)")
     if not PLANE_Z_RANGE_M[0] <= c <= PLANE_Z_RANGE_M[1]:
-        raise FenceError(f"config/floor.json {what} height {c:+.3f} m is implausible: redo the touch-off")
+        raise FenceError(f"config/floor.json {what} height {c:+.3f} m is implausible: measure it again "
+                         "(scripts/board_plane.py)")
     return a, b, c
 
 
@@ -289,7 +327,7 @@ def load_floor(source: Any = None) -> dict[str, Any]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise FenceError(f"config/floor.json unreadable ({exc}): run scripts/touch_off.py table") from None
+            raise FenceError(f"config/floor.json unreadable ({exc}): run scripts/board_plane.py table") from None
     if not isinstance(data, dict) or data.get("table_plane_abc") is None:
         raise FenceError(NO_FLOOR_REASON)
     floor: dict[str, Any] = {"table": _plane(data["table_plane_abc"], "table_plane_abc"), "bin": None,
@@ -300,15 +338,29 @@ def load_floor(source: Any = None) -> dict[str, Any]:
         a, b, c = floor["table"]
         mid = pts[:, :3].mean(axis=0)
         if abs(a * mid[0] + b * mid[1] + c - float(data["table_z_m"])) > 0.005:
-            raise FenceError("config/floor.json table_plane_abc and table_z_m disagree by > 5 mm: redo the touch-off")
+            raise FenceError("config/floor.json table_plane_abc and table_z_m disagree by > 5 mm: measure the table "
+                             "again (scripts/board_plane.py table)")
     if data.get("plane_abc") is not None:
         floor["bin"] = _plane(data["plane_abc"], "plane_abc (bin floor)")
         rec = data.get("bin_floor") if isinstance(data.get("bin_floor"), dict) else {}
         pts = np.asarray(rec.get("points") or [], dtype=float)
+        boxes = []
         if pts.ndim == 2 and len(pts) >= 3 and pts.shape[1] >= 2 and np.all(np.isfinite(pts[:, :2])):
             p = BIN_FOOTPRINT_PAD_M
-            floor["bin_box"] = ((float(pts[:, 0].min()) - p, float(pts[:, 0].max()) + p),
-                                (float(pts[:, 1].min()) - p, float(pts[:, 1].max()) + p))
+            boxes.append(((float(pts[:, 0].min()) - p, float(pts[:, 0].max()) + p),
+                          (float(pts[:, 1].min()) - p, float(pts[:, 1].max()) + p)))
+        sb = data.get("source_bin")
+        if isinstance(sb, dict):
+            try:
+                x0, x1, y0, y1 = (float(sb[k]) for k in ("x_min", "x_max", "y_min", "y_max"))
+            except (KeyError, TypeError, ValueError):
+                x0 = x1 = y0 = y1 = float("nan")
+            if all(math.isfinite(v) for v in (x0, x1, y0, y1)) and x0 < x1 and y0 < y1:
+                w = BIN_WALL_PAD_M
+                boxes.append(((x0 - w, x1 + w), (y0 - w, y1 + w)))
+        if boxes:
+            floor["bin_box"] = ((min(b[0][0] for b in boxes), max(b[0][1] for b in boxes)),
+                                (min(b[1][0] for b in boxes), max(b[1][1] for b in boxes)))
     return floor
 
 
@@ -349,12 +401,16 @@ def _spacings(n: int, dt: float, times, has_current: bool) -> np.ndarray:
 
 def _parts(f: dict[str, np.ndarray]):
     """(name, centre, kind, radius, margin) for each part checked against the floor; kind: point / ring (a disc
-    perpendicular to the tool axis) / sphere."""
+    perpendicular to the tool axis) / sphere / plate (a rectangle perpendicular to the tool axis, radius = (half
+    length along tool x, half width along tool y))."""
     tool0 = f["tool0"]
     Z = tool0[:3, 2]
+    tips = f["fingertips"][:3, 3]
     return [
-        ("TCP", f["tcp"][:3, 3], "point", 0.0, TCP_FLOOR_MARGIN_M),
-        ("open fingertips", f["tcp"][:3, 3], "ring", FINGERTIP_REACH_M, FINGERTIP_FLOOR_MARGIN_M),
+        ("fingertips", tips, "point", 0.0, FINGERTIP_FLOOR_MARGIN_M),
+        ("open fingertips", tips, "ring", FINGERTIP_REACH_M, OPEN_FINGERTIPS_FLOOR_MARGIN_M),
+        ("finger blocks", tool0[:3, 3] + FINGER_BLOCK_FROM_TOOL0_M * Z, "plate",
+         (FINGER_BLOCK_REACH_M, FINGER_BLOCK_HALF_WIDTH_M), FINGER_BLOCK_FLOOR_MARGIN_M),
         ("gripper body", tool0[:3, 3] + GRIPPER_BODY_FROM_TOOL0_M * Z, "ring", GRIPPER_BODY_RADIUS_M,
          GRIPPER_BODY_FLOOR_MARGIN_M),
         ("wrist 3 (flange)", f["wrist_3"][:3, 3], "sphere", ARM_LINK_RADIUS_M, ARM_FLOOR_MARGIN_M),
@@ -365,7 +421,7 @@ def _parts(f: dict[str, np.ndarray]):
     ]
 
 
-def _clearance(plane, centre: np.ndarray, kind: str, radius: float, tool0: np.ndarray) -> float:
+def _clearance(plane, centre: np.ndarray, kind: str, radius, tool0: np.ndarray) -> float:
     """Vertical gap (m) between the part's lowest point and the plane z = a x + b y + c (< 0: through it)."""
     a, b, c = plane
     g = np.array([-a, -b, 1.0])
@@ -374,6 +430,9 @@ def _clearance(plane, centre: np.ndarray, kind: str, radius: float, tool0: np.nd
         return h - radius * math.hypot(float(g @ tool0[:3, 0]), float(g @ tool0[:3, 1]))
     if kind == "sphere":
         return h - radius * float(np.linalg.norm(g))
+    if kind == "plate":
+        along, across = radius
+        return h - along * abs(float(g @ tool0[:3, 0])) - across * abs(float(g @ tool0[:3, 1]))
     return h
 
 
@@ -424,7 +483,8 @@ def evaluate(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floo
     for i, row in enumerate(q):
         f = link_frames(row)
         tcp = f["tcp"][:3, 3]
-        info: dict[str, Any] = {"tcp": tcp.tolist(), "tilt_deg": tool_tilt_deg(f["tcp"]), "clearance": {}}
+        info: dict[str, Any] = {"tcp": tcp.tolist(), "fingertips": f["fingertips"][:3, 3].tolist(),
+                                "tilt_deg": tool_tilt_deg(f["tcp"]), "clearance": {}}
         for name, centre, kind, radius, margin in _parts(f):
             for pname, plane, box in planes:
                 if not _in_box(centre, box):
@@ -540,8 +600,9 @@ def _main(argv=None) -> int:
             print(f"row {i}: no FK ({exc})")
             continue
         x, y, z = T[:3, 3]
+        tz = (T @ np.array([0.0, 0.0, FINGERTIP_FROM_TOOL0_M - TCP_FROM_TOOL0_M, 1.0]))[2]
         print(f"row {i}: q {np.round(np.degrees(row), 1).tolist()} deg -> TCP ({x:+.4f}, {y:+.4f}, {z:+.4f}) m, "
-              f"tilt {tool_tilt_deg(T):.1f} deg")
+              f"fingertips z {tz:+.4f} m, tilt {tool_tilt_deg(T):.1f} deg")
     try:
         res = evaluate(rows, current=cur, dt=args.dt, floor=args.floor)
     except FenceError as exc:

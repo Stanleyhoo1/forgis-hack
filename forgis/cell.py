@@ -2,7 +2,7 @@
 
     from forgis.cell import connect, go_home
     cell = connect()
-    go_home(cell)                    # lift the tool clear of the table if it's low, then joint-move to home
+    go_home(cell)                    # lift the tool clear of the table / bin if it's low, then joint-move home
     go_home(cell, dry_run=True)      # only check and print the plan
 
 Poses are in config/poses.json (degrees). The cell's address and token come from .env (CELL_HOST, CELL_PORT,
@@ -24,7 +24,10 @@ POSES = ROOT / "config" / "poses.json"
 
 MAX_JOINT_SPEED = 0.3  # rad/s: the cell's default; the cell itself refuses above 1.0
 LIFT_SPEED = 0.05  # m/s for the straight lift (the cell's default tool speed)
-SAFE_Z_M = 0.25  # base-frame z of the tool tip; the table top is at about z = +0.0035 m (cam2 calibration, 2026-12-12)
+SAFE_Z_M = 0.25  # base-frame z of the TCP (tcp_pose: the cell's 0.240 m TCP, NOT our pink fingertips, which end
+                 # 32 mm lower: forgis/tool.py): the least go_home lifts to. By default it lifts higher when
+                 # config/floor.json says so (forgis.tool.transit_tcp_z_from_floor_json: the fingertips 0.25 m over
+                 # the table, -0.019 m since 2026-12-12, and 0.12 m over the source bin's rim): TCP 0.262 m today
 
 
 class MoveRefused(RuntimeError):
@@ -56,14 +59,16 @@ def joints_deg(cell: Cell) -> list[float]:
 
 
 def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, lift: bool = True,
-            safe_z_m: float = SAFE_Z_M, max_jump_deg: float = 200.0, dry_run: bool = False,
+            safe_z_m: float | None = None, max_jump_deg: float = 200.0, dry_run: bool = False,
             verbose: bool = True, should_stop=None) -> dict:
     """Move the arm to a named pose (default "home"), checked first.
 
     1. Refuses unless the arm is 'ready' (not in freedrive, a stop or jogging), the pose is inside the cell's live
        joint limits (capabilities()), and no joint travels more than max_jump_deg.
-    2. If lift and the tool tip is below safe_z_m, first moves the tool straight up to safe_z_m (same orientation),
-       so the joint move doesn't sweep the gripper across the table.
+    2. If lift and the TCP (tcp_pose z; our pink fingertips are 32 mm further along the tool) is below safe_z_m,
+       first moves the tool straight up to safe_z_m (same orientation), so the joint move doesn't sweep the gripper
+       across the table. safe_z_m None (the default): from config/floor.json, the fingertips 0.25 m over the table
+       and 0.12 m over the source bin's rim, at least SAFE_Z_M (forgis.tool.transit_tcp_z_from_floor_json).
     3. Joint-moves (move_j) to the pose at `speed` rad/s.
 
     Returns {"from_deg", "to_deg", "final_deg", "lifted", "messages"}; raises MoveRefused before moving anything that
@@ -108,9 +113,12 @@ def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, li
     if problems:
         raise MoveRefused("; ".join(problems))
 
+    if safe_z_m is None:
+        from forgis.tool import transit_tcp_z_from_floor_json
+        safe_z_m = transit_tcp_z_from_floor_json(SAFE_Z_M)
     tcp = list(state["tcp_pose"])
     needs_lift = lift and tcp[2] < safe_z_m
-    say(f"  largest joint travel {jump:.1f} deg at {speed} rad/s; tool tip z {tcp[2]:.3f} m"
+    say(f"  largest joint travel {jump:.1f} deg at {speed} rad/s; TCP z {tcp[2]:.3f} m"
         + (f" -> lift straight up to {safe_z_m:.2f} m first" if needs_lift else ""))
     result = {"from_deg": now, "to_deg": target, "final_deg": None, "lifted": False, "messages": []}
     if dry_run:

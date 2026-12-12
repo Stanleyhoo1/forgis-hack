@@ -47,7 +47,7 @@ from sim.twin import scene as S  # noqa: E402
 
 # label ids of render_labels(); a block is BLOCK_LABEL0 + its id
 LABELS = {"background": 0, "floor": 1, "table": 2, "arm": 3, "gripper": 4, "camera": 5, "source": 6, "kit": 7,
-          "reject": 8}
+          "reject": 8, "fingertips": 9}   # fingertips: our pink fingers and their aluminium blocks (not the dark 2F-140)
 BLOCK_LABEL0 = 16
 LINK_LABEL0 = 100  # render_labels(per_link=True): robot link i of LocalRenderer.robot_links
 GREY = 128  # a disabled camera's frame
@@ -208,6 +208,8 @@ class LocalRenderer:
         for v in visuals:
             gripper = "robotiq" in str(v.mesh) or v.link.endswith("finger_pad") or v.link == "gripper"
             label = LABELS["camera"] if v.link.endswith("_optical") else LABELS["gripper" if gripper else "arm"]
+            if v.link.endswith(M.PINK_LINKS):
+                gripper, label = True, LABELS["fingertips"]
             if v.kind == "mesh":
                 if v.mesh not in cache:
                     cache[v.mesh] = _dae_or_stl(v.mesh)

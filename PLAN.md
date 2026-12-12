@@ -244,7 +244,12 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
   - Leave-one-out error 0.27 mm RMS / 1.1 mm max, measured with the camera 20-39 cm above the table.
   - Valid out to ~900 px from the centre **at 2048x1536 = ~450 px at 1024x768 = ~280 px at 640x480**. The survey
     from home is ~0.6 m up, outside the tested range, so **re-centre every target at the hover**.
-  - The **+3.5 mm** is the calibration board's top surface, not a touch-off. Grasp heights come from `floor.json`.
+  - The **+3.5 mm** was the calibration board's top surface, not a touch-off. The table has since been lowered
+    (2026-12-12): `scripts/board_plane.py` measures it from cam2 photos of a ChArUco board, now **z −0.019** (tilt
+    0.07°), the source bin floor **−0.0165**. Grasp heights come from `floor.json`.
+- **Fingertips:** our pink fingers end **0.272 m** from the flange, **32 mm below the cell's TCP** (0.240, the stock
+  2F-140's; it stays, cam2's `tcp_T_camera` and every recording use it), ±3 mm and soft. `forgis/tool.py` holds the
+  number; every height that puts the tips near something adds `FINGERTIP_BELOW_TCP_M` to the TCP z.
 - **Images:**
   - **1024x768 everywhere.** Recording leaves the cameras in dataset mode. Resample every crop to a fixed mm/px.
   - Take images only with `state()['moving']` False and after ≥ 0.4 s of settling.
@@ -288,7 +293,8 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
 
 ### 5.2 Views and models
 - **Inspection** happens at the stage-1 hover: gripper open, block re-centred, at the focus distance from the sweep
-  (~0.24 m camera distance, TCP ~7-8 cm above the block).
+  (~0.24 m camera distance, TCP ~7-8 cm above the block, the pink tips ~4-5 cm; near a wall the hover rises until
+  the tips clear the rim by 2 cm, `fallback_pick.hover_xyz`).
 - **In-hand image after the lift:** checks one block is there and its colour.
 - **Staging pad:** only for flips (a tilted drop from 3-5 cm; if fewer than ~40% flip, build a taped flip edge; up
   to 3 tries, then reject) and for uncertain scarce colours.
@@ -326,13 +332,16 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
 
 ## 6. Manipulation and recovery (D implements; `yubo's agent` reviews)
 
-- **Grasp height:** TCP z = floor_plane(x, y) + h_c − Δ(w_block), with h_c ≈ 1-1.5 mm.
+- **Grasp height:** TCP z = floor_plane(x, y) + h_c − Δ(w_block) + 0.032 (the pink tips are 32 mm past the TCP:
+  `forgis/tool.py`), with h_c ≈ 1-1.5 mm.
   - Δ(w) = the 2F-140 fingertip rise, measured at openings of 41, 47, 55, 63 and 75 mm (actual).
-  - The floor plane comes from the 5-point touch-off; redo it when the bin moves.
-  - Ask the organisers for `workspace.yaml` with z_min = floor minimum + h_c − Δ(w_max) − 2 mm.
+  - The floor plane comes from `scripts/board_plane.py` (cam2 photos of a ChArUco board; the 5-point touch-off is
+    superseded); redo it when the bin moves.
+  - Ask the organisers for `workspace.yaml` with z_min = floor minimum + h_c − Δ(w_max) − 2 mm + 0.032 (it bounds
+    the TCP, and the pink tips are 32 mm below it; without the 0.032 it lets the tips 3 cm into the floor).
 - **Pre-open** to block width + 12-16 mm (actual, through the width map).
 - **Where to close:**
-  - RS PRO: across the 46.5 mm axis, with the pads 12-18 mm off-centre on a matching tower and foot.
+  - RS PRO: across the 46.5 mm axis, with the pink tips 12-18 mm off-centre on a matching tower and foot.
   - WTN 4: across the 40.7 mm ends.
   - Grip at 10-20 N; 10 trial grasps of each option before choosing.
   - The on-edge pinch is a first-class grasp. Near walls, close parallel to the wall. Never flat-grasp a block lying
@@ -342,18 +351,26 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
     1 mm, then close.
   - Check the sign with a hand press at slow speed first.
 - **Motion guards:**
-  - Check the fingertip height against the floor, not TCP z. Lift before moving sideways; transfers at TCP z ≈
-    0.17 m.
+  - Check the fingertip height (TCP + 32 mm along the tool) against the floor, not TCP z. Lift before moving
+    sideways; transfers with the tips 0.25 m above the table and 0.12 m above the source bin's rim (TCP ≥ 0.262 m
+    today, `forgis.tool.transit_tcp_z_from_floor_json`; `go_home` lifts to it too).
   - Check the gripper envelope against the bin rims.
-  - **`forgis/fk.py`** (UR10e nominal DH + 0.240 m TCP; `yubo's agent` commits it): runs on every servo target.
-    - z floor = fingertip floor + 10 mm outside the grasp phase, plus an xy box.
+  - **`forgis/fk.py`** (UR12e_2's factory calibration; checks the pink tips at 0.272 m, the 0.240 m TCP stays the
+    cell's; `yubo's agent` commits it): runs on every servo target.
+    - z floor = the pink fingertips (0.272 m from the flange) 10 mm above the table and the source bin's floor, plus
+      the open tips, the aluminium blocks and the gripper body, plus an xy box.
     - On a violation: drop the batch and `stop()`.
+    - **There is no grasp phase in the fence:** the 10 mm holds always, so a learned stage 2 is refused (and
+      E-STOPs) when it reaches down to grasp. **Stage 2 stays scripted** until someone decides otherwise; a
+      learned stage 2 needs a grasp-phase floor first (e.g. tips ≥ bin floor + 1 mm inside the measured
+      `source_bin`, at capped speed).
 - **Grasp check:** reading within ±3 mm of the expected value for the grasp type, after closing and after a 3 cm
   lift; the in-hand image is the second check.
 - **Kit placement:** lower each block to 1-2 cm above the floor or the stack, in overlapping slots offset ~25 mm.
   Never carry an unverified block over the kit.
 - **Recovery** (in the orchestrator, counted in the UI; the night runbook uses the same rules):
-  - **Protective stop:** log the cause, wait ≥ 5.5 s, `recover()`, check mode `ready`, lift to z 0.25 m,
+  - **Protective stop:** log the cause, wait ≥ 5.5 s, `recover()`, check mode `ready`, lift to TCP z ≥ 0.25 m
+    (`forgis.tool.transit_tcp_z_m`: the tips 0.25 above the table, 0.12 above the rim),
     `go_home`, resume. An **emergency stop ends the try**.
   - **Gripper fault / Modbus timeout:** move over the reject bin (the source bin in the data engine) **before** any
     gripper command, because re-activation opens the gripper. Count the block as dropped.
@@ -429,7 +446,8 @@ the arm in chat: `CELL: <name> <task> until HH:MM local`, then `CELL: free`.
   scripts for GPU F, and a CPU preview checked against real cam2 images. `rahul's agent` runs it on Brev.
 - **Scope:** stage 1 only.
   - In the scene: UR12e + 2F-140 visuals, a wrist camera from `cam2.json` (fisheye intrinsics, `tcp_T_camera`), table
-    at z +3.5 mm, the three bins at their measured sizes, and CAD blocks from `assets/cad` dropped in random poses
+    at z −0.019 (it was +3.5 mm before it was lowered), the pink fingers and their aluminium blocks, the three bins
+    at their measured sizes, and CAD blocks from `assets/cad` dropped in random poses
     and colours.
   - Not modelled: contact or grasp physics.
 - **Output:** randomised "approach a block" episodes in GR00T LeRobot format, written directly or through PR #1's

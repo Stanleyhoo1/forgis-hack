@@ -31,7 +31,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # ~94.3 % (most likely "fit to page"), measured 2026-12-12: the cam2 hand-eye fit puts the big board at scale
 # 0.9428 +- 0.0006 (28.28 mm squares; a ruler gave about 140 mm across 5 squares), and a ruler gave about 62 mm across 5
 # squares of the small one (12.44 mm at the same scale). calib_solve.py also fits a scale factor, which should come out
-# near 1.000 with these sizes.
+# near 1.000 with these sizes. The big board is loose paper lying on the table (its fitted top, z ~ +3.5 mm in the base
+# frame at calibration time, was the table surface; the table was lowered later on 2026-12-12 and is now at about
+# z -0.019: scripts/board_plane.py, config/floor.json); the small one is taped to cardboard, so its surface is ~3.7 mm
+# higher (image estimate).
 BOARDS = {"big": (0.02828, 0.02074), "small": (0.01244, 0.00933)}
 
 

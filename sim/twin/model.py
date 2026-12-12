@@ -5,7 +5,11 @@ Frames (all metres, radians):
   is this frame turned 180 deg about z; its ``base_link_inertia`` (where the joint chain starts) equals ``base``.
 - ``tool0``: the flange as the controller reports it with a zero TCP (z out of the flange). ur_description's
   ``flange`` frame is the same point with other axes. ``fk_flange`` returns ``tool0``.
-- ``tcp``: ``tool0`` shifted by ``robot.tcp_offset_m`` (0.240 m along z: the 2F-140's fingertip ends, closed).
+- ``tcp``: ``tool0`` shifted by ``robot.tcp_offset_m`` (0.240 m along z: the cell's TCP, the STOCK 2F-140's closed
+  fingertip ends; cam2's calibration and every recording use it).
+- ``fingertips``: ``tool0`` shifted by ``gripper.pink_fingers.fingertip_from_tool0_m`` (0.272 m): our pink fingertips'
+  ends, closed, 32 mm past the TCP. They replace the stock pads: links ``<side>_finger_block`` (aluminium) and
+  ``<side>_pink_finger`` hang off each pad frame (which is kept, without geometry).
 - ``cam2_optical``: OpenCV optical frame (x right, y down, z forward) at ``flange_T_camera`` from cam2.json
   (its "flange" is ``tool0``).
 
@@ -220,6 +224,7 @@ def robotiq_2f140_joints(prefix: str = "") -> list[Joint]:
 PAD_SIZE = (0.027, 0.065, 0.0075)
 PAD_HALF_THICKNESS = PAD_SIZE[2] / 2
 FINGER_TIP_LOCAL = np.array([0.0, PAD_SIZE[1] / 2, 0.0])  # in the pad's frame
+PINK_LINKS = ("pink_finger", "finger_block")  # our fingers' links under each pad: "<side>_pink_finger", ...
 
 
 # ----------------------------------------------------------------------------------------------- robot
@@ -265,6 +270,20 @@ class Ur12e:
         self.gripper_T_robotiq = transform(rpy=(0, 0, -np.pi / 2))
         self.gripper_joints = robotiq_2f140_joints()
         self._finger_table: tuple[np.ndarray, np.ndarray] | None = None
+        # our pink fingers (cell.yaml gripper.pink_fingers): fixed links under each pad frame, the geometry in it
+        self.pink: dict[str, Any] | None = None
+        self.fingertip_offset = float(self.tcp_offset[2])
+        if g.get("pink_fingers"):
+            self.pink = self._pink_geometry(g["pink_fingers"])
+            self.fingertip_offset = float(g["pink_fingers"]["fingertip_from_tool0_m"])
+            for side in ("left", "right"):
+                self.gripper_joints += [
+                    Joint(f"{side}_finger_block_joint", "fixed", f"{side}_inner_finger_pad", f"{side}_finger_block",
+                          tuple(float(v) for v in self.pink["block_centre"])),
+                    Joint(f"{side}_pink_finger_joint", "fixed", f"{side}_inner_finger_pad", f"{side}_pink_finger"),
+                ]
+        self.tool0_T_fingertips = np.eye(4)
+        self.tool0_T_fingertips[2, 3] = self.fingertip_offset
 
         # cameras on the tool
         self.tool0_T_camera: dict[str, np.ndarray] = {}
@@ -336,6 +355,29 @@ class Ur12e:
             frames[j.child] = frames[j.parent] @ j.origin @ j.motion(v)
         return frames
 
+    def _pink_geometry(self, pf: dict) -> dict[str, Any]:
+        """Our fingers in a pad's own frame (the same for both: they are mirror images), from cell.yaml's sizes for
+        the closed gripper (tool0 frame, right finger at +x): the pink finger's 8 corners (inner face on the tool
+        axis, outer face tapering from top_outer_m to tip_outer_m, its end at fingertip_from_tool0_m) and the block's
+        centre and box size (pad axes)."""
+        theta = self.finger_angle(1.0)
+        rq = self.tool0_T_gripper @ self.gripper_T_robotiq
+        pad_T_tool0 = np.linalg.inv(rq @ self._gripper_link_frames(theta)["right_inner_finger_pad"])
+        tip, length = float(pf["fingertip_from_tool0_m"]), float(pf["length_m"])
+        top, hw = tip - length, float(pf["width_m"]) / 2
+        corners = [(x, y, z) for z, x_out in ((top, float(pf["top_outer_m"])), (tip, float(pf["tip_outer_m"])))
+                   for x in (0.0, x_out) for y in (-hw, hw)]
+        local = (pad_T_tool0 @ np.c_[np.array(corners), np.ones(8)].T).T[:, :3]
+        b = pf["block"]
+        lo = np.array([float(b["inner_m"]), -float(b["width_m"]) / 2, top - float(b["thickness_m"])])
+        hi = np.array([float(b["outer_m"]), float(b["width_m"]) / 2, top])
+        centre = (pad_T_tool0 @ np.r_[(lo + hi) / 2, 1.0])[:3]
+        size = np.abs(pad_T_tool0[:3, :3] @ (hi - lo))
+        tip_centre = (pad_T_tool0 @ np.array([float(pf["tip_outer_m"]) / 2, 0.0, tip, 1.0]))[:3]
+        return {"pink_vertices": local, "block_centre": centre, "block_size": size, "tip_local": tip_centre,
+                "pink_rgb": tuple(pf.get("rgb", (0.96, 0.42, 0.66))),
+                "block_rgb": tuple(b.get("rgb", (0.72, 0.74, 0.77)))}
+
     def _pad_width(self, theta: float) -> float:
         """Distance between the two pads' inner faces (m) at a finger_joint angle."""
         f = self._gripper_link_frames(theta)
@@ -384,6 +426,7 @@ class Ur12e:
         out["flange"] = w3 @ self.wrist3_T_flange
         out["tool0"] = w3 @ self.wrist3_T_tool0
         out["tcp"] = out["tool0"] @ self.tool0_T_tcp
+        out["fingertips"] = out["tool0"] @ self.tool0_T_fingertips
         out["gripper"] = out["tool0"] @ self.tool0_T_gripper
         rq = out["gripper"] @ self.gripper_T_robotiq
         for name, T in self._gripper_link_frames(self.finger_angle(gripper)).items():
@@ -393,13 +436,25 @@ class Ur12e:
         return out
 
     def fingertip_points(self, q: Any, gripper: float = 0.0) -> np.ndarray:
-        """(2, 3) base-frame points at the two pads' far ends (centre of the end face)."""
+        """(2, 3) base-frame points at the two fingers' far ends (centre of the end face): the pink fingertips, or
+        the stock pads' without pink_fingers in cell.yaml."""
         lp = self.link_poses(q, gripper)
-        p = np.append(FINGER_TIP_LOCAL, 1.0)
+        p = np.append(self.pink["tip_local"] if self.pink is not None else FINGER_TIP_LOCAL, 1.0)
         return np.stack([(lp[f"{s}_inner_finger_pad"] @ p)[:3] for s in ("left", "right")])
 
     def fingertip_reach(self, gripper: float = 1.0) -> float:
-        """How far the pads reach along tool0 z (m, from the flange face) at a gripper value: the TCP's z if closed."""
+        """How far the fingers reach along tool0 z (m, from the flange face) at a gripper value: closed, the pink
+        fingertips' 0.272 (fingertip_offset); the stock pads' (pad_reach) without pink_fingers in cell.yaml."""
+        if self.pink is None:
+            return self.pad_reach(gripper)
+        lp = self.link_poses(self.home, gripper)
+        tool0_inv = np.linalg.inv(lp["tool0"])
+        v = np.c_[self.pink["pink_vertices"], np.ones(8)].T
+        return float(max((tool0_inv @ lp[f"{s}_pink_finger"] @ v)[2].max() for s in ("left", "right")))
+
+    def pad_reach(self, gripper: float = 1.0) -> float:
+        """How far the STOCK pads would reach along tool0 z (m, from the flange face): the TCP's z if closed (what
+        gripper.coupling_m is fitted to)."""
         lp = self.link_poses(self.home, gripper)
         tool0_inv = np.linalg.inv(lp["tool0"])
         h = np.array(PAD_SIZE) / 2

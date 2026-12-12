@@ -2,11 +2,18 @@
 
 Uses:
   - config/calibration/cam2.json (OpenCV cv2.fisheye.* with D = [k1..k4], tcp_T_camera, ~900 px full-res valid radius)
-  - config/floor.json (5-point fitted bin-floor plane z(x, y) = a*x + b*y + c, or flat bin_floor_z_m)
+  - config/floor.json (bin-floor plane z(x, y) = a*x + b*y + c from scripts/board_plane.py, or flat bin_floor_z_m)
   - config/gripper.json (Robotiq 2F-140 width map actual_mm <-> commanded_m / reading_m, plus fingertip-rise curve Δ(w))
 
+Heights: config/floor.json holds the SURFACES (table, bin floor, rim top; scripts/board_plane.py, touch_off.py rim).
+Every motion target here is a TCP z (the cell's TCP, 0.240 m from the flange, the stock 2F-140's tips); our pink
+fingertips end 0.272 m from the flange, forgis.tool.FINGERTIP_BELOW_TCP_M = 32 mm below the TCP with the tool down, so
+every height that targets the fingertips (grasp depth, floor guard, workspace floor, rim and wall clearance, transit)
+adds those 32 mm. The hover (inspect_height_m) is a camera distance and stays TCP-based, but rises near a wall
+(hover_xyz).
+
 Implements PLAN.md §2.2 item 5 & §6:
-  - Grasp height TCP z = floor_plane(x, y) + h_c - Δ(w_block), checked against fingertip-floor clearance
+  - Grasp height TCP z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032, checked against fingertip-floor clearance
   - Every gripper command routed through the width map
   - Survey candidate ranking: newly appeared (judge drop-in) > needed/scarce colour > isolated > centered
   - Settled frame capture (not moving + >= 0.4 s settle) with GigE torn-row repair
@@ -27,6 +34,7 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
+from forgis import tool as _tool
 from forgis.inspector import detect_torn_rows, repair_torn_rows
 from forgis.kit_state import InspectionVerdict, RouteDecision
 from forgis.orchestrator import RobotTelemetry, StageResult, _flip_jpeg_180, _StopGuardedCell
@@ -35,7 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
 FLOOR_CONFIG_PATH = ROOT / "config" / "floor.json"
 GRIPPER_CONFIG_PATH = ROOT / "config" / "gripper.json"
-DEFAULT_TABLE_Z_M = 0.0  # placeholder for dry-run/tests only (table moved; live mode requires config/floor.json from touch_off.py)
+DEFAULT_TABLE_Z_M = 0.0  # placeholder for dry-run/tests only (live mode requires config/floor.json: board_plane.py)
+FINGERTIP_BELOW_TCP_M = _tool.FINGERTIP_BELOW_TCP_M  # 0.032: pink fingertips' ends below the cell's TCP (tool down)
 VALID_RADIUS_FULLRES_PX = 900.0
 
 # PLAN.md §4 motion defaults (always pass speed & accel explicitly; 0 uses cell's slow default)
@@ -52,17 +61,24 @@ class BinFootprint:
     x_max: float
     y_min: float
     y_max: float
-    wall_top_z_m: float = 0.130  # placeholder only; live mode requires measured wall_top_z_m in floor.json
+    wall_top_z_m: float = 0.130  # z of the rim top itself; placeholder only (live mode requires a measured one)
     has_wall_top_z: bool = False
+    fingertip_from_tool0_m: float | None = None  # the fingertip length touch_off.py rim converted its touches with
+                                                 # (None: older file, TCP heights); live mode needs forgis.tool's
 
-    def contains_with_margin(self, x: float, y: float, margin_m: float) -> tuple[bool, str]:
+    def contains(self, x: float, y: float) -> bool:
+        return self.x_min <= float(x) <= self.x_max and self.y_min <= float(y) <= self.y_max
+
+    def contains_with_margin(self, x: float, y: float, margin_m: float,
+                             margin_y_m: float | None = None) -> tuple[bool, str]:
+        my = margin_m if margin_y_m is None else margin_y_m
         if x < self.x_min + margin_m or x > self.x_max - margin_m:
             return False, (
                 f"x={x:.3f} m violates bin wall clearance [{self.x_min + margin_m:.3f}, {self.x_max - margin_m:.3f}]"
             )
-        if y < self.y_min + margin_m or y > self.y_max - margin_m:
+        if y < self.y_min + my or y > self.y_max - my:
             return False, (
-                f"y={y:.3f} m violates bin wall clearance [{self.y_min + margin_m:.3f}, {self.y_max - margin_m:.3f}]"
+                f"y={y:.3f} m violates bin wall clearance [{self.y_min + my:.3f}, {self.y_max - my:.3f}]"
             )
         return True, "inside bin with wall clearance"
 
@@ -148,6 +164,8 @@ class FloorConfig:
                 y_max=float(sb["y_max"]),
                 wall_top_z_m=float(sb["wall_top_z_m"]) if has_wall else (table_z + 0.125),
                 has_wall_top_z=has_wall,
+                fingertip_from_tool0_m=(float(sb["fingertip_from_tool0_m"])
+                                        if isinstance(sb.get("fingertip_from_tool0_m"), (int, float)) else None),
             )
 
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
@@ -634,7 +652,7 @@ class FallbackPolicyRunner:
     """Scripted top-down pick-and-place fallback using calibrated cam2.json + floor.json + gripper.json.
 
     Implements PLAN.md §2.2 item 5 & §6:
-      - Grasp z = floor_plane(x, y) + h_c - Δ(w_block) with fingertip-floor guard
+      - Grasp z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032 (TCP to pink fingertips) with fingertip-floor guard
       - All gripper widths mapped via GripperCalibration.actual_mm_to_command_m()
       - Survey candidate ranking (newly appeared > open > needed > isolated)
       - Re-centre at hover after settled cam2 image (>= 0.4 s still) before descending
@@ -656,8 +674,9 @@ class FallbackPolicyRunner:
         min_floor_clearance_m: float = 0.002,
         block_grasp_width_mm: float = 6.0,
         preopen_margin_mm: float = 14.0,
-        finger_pad_margin_m: float = 0.028,
-        inspect_height_m: float = 0.14,
+        finger_pad_margin_m: float = 0.020,
+        inspect_height_m: float = 0.14,     # TCP over the block's floor point for cam2's hover (a camera distance;
+                                            # tips ~0.108 over it, under the rim: higher near a wall, hover_xyz)
         approach_height_m: float = 0.12,
         safe_transit_z_m: float = 0.25,
         guarded_step_m: float = 0.015,
@@ -754,6 +773,8 @@ class FallbackPolicyRunner:
         y_max = (max(ys) + 0.35) if ys else base.y_max
         if floor.has_bin_floor or floor.has_table_z:
             low_z = min(floor.table_z_m, floor.bin_floor_z_m) if floor.has_bin_floor else floor.table_z_m
+            # a box for surface points (projected blocks) as well as TCP targets, so not a fingertip guard: that is
+            # _safe_move_l's (fingertips, 32 mm under the TCP, never under the floor)
             z_min = low_z - 0.030
             z_max = max(0.70, floor.table_z_m + 0.70)
         else:
@@ -777,57 +798,100 @@ class FallbackPolicyRunner:
             raise RuntimeError("stopped by operator")
 
     def _effective_transit_z_m(self) -> float:
-        table_clear = self.floor.table_z_m + 0.25
-        wall_clear = (self.floor.source_bin.wall_top_z_m + 0.12) if self.floor.source_bin is not None else table_clear
-        return max(self.safe_transit_z_m, wall_clear, table_clear, 0.25)
+        """TCP z for sideways moves: the fingertips (32 mm under the TCP) 0.25 m over the table and 0.12 m over the
+        source bin's rim (forgis.tool.transit_tcp_z_m), never under safe_transit_z_m / 0.25 (TCP heights)."""
+        sb = self.floor.source_bin
+        return _tool.transit_tcp_z_m(self.floor.table_z_m, sb.wall_top_z_m if sb is not None else None,
+                                     at_least_m=max(self.safe_transit_z_m, 0.25))
 
     def _require_live_calibration(self) -> str | None:
         if self.dry_run_motions or self.allow_uncalibrated_floor:
             return None
         if self.floor.source == "default":
-            return "refused live fallback: config/floor.json not loaded (run scripts/touch_off.py table & bin)"
+            return "refused live fallback: config/floor.json not loaded (run scripts/board_plane.py table & bin)"
         if not self.floor.has_table_z:
-            return "refused live fallback: floor.json missing measured table_z_m (run scripts/touch_off.py table)"
+            return "refused live fallback: floor.json missing measured table_z_m (run scripts/board_plane.py table)"
         if not self.floor.has_plane_abc:
-            return "refused live fallback: floor.json missing measured plane_abc (run scripts/touch_off.py bin)"
+            return "refused live fallback: floor.json missing measured plane_abc (run scripts/board_plane.py bin)"
         if not self.floor.has_bin_floor_z:
-            return "refused live fallback: floor.json missing measured bin_floor_z_m (run scripts/touch_off.py bin)"
+            return "refused live fallback: floor.json missing measured bin_floor_z_m (run scripts/board_plane.py bin)"
         if self.floor.source_bin is None:
-            return "refused live fallback: floor.json missing measured source_bin XY bounds"
+            return "refused live fallback: floor.json missing measured source_bin XY bounds (scripts/touch_off.py rim)"
         if not self.floor.source_bin.has_wall_top_z:
-            return "refused live fallback: floor.json source_bin missing measured wall_top_z_m"
+            return ("refused live fallback: floor.json source_bin missing measured wall_top_z_m "
+                    "(scripts/touch_off.py rim)")
+        made = self.floor.source_bin.fingertip_from_tool0_m
+        if made is None or abs(made - _tool.FINGERTIP_FROM_TOOL0_M) > 1e-6:
+            return ("refused live fallback: floor.json source_bin was measured "
+                    + ("with TCP heights (no fingertip_from_tool0_m)" if made is None else
+                       f"with fingertips {made} m from the flange, forgis/tool.py says {_tool.FINGERTIP_FROM_TOOL0_M}")
+                    + ": run scripts/touch_off.py rim again")
         if self.gripper_calib.source == "default":
             return "refused live fallback: config/gripper.json not loaded (run scripts/touch_off.py gripper)"
         return None
 
-    def gripper_wall_clearance_m(self, opening_mm: float | None = None) -> float:
-        """Half-width of open 2F-140 gripper + finger pad margin needed to clear the 120 mm source bin walls."""
+    def gripper_wall_clearance_m(self, opening_mm: float | None = None,
+                                 below_rim_m: float | None = None) -> tuple[float, float]:
+        """(along the fingers' closing direction, across it): how far the open gripper reaches from its axis over the
+        parts of it that are below the rim (below_rim_m: the rim's height above the fingertips + 5 mm; None: the whole
+        tool) plus finger_pad_margin_m of air. The pink fingertips reach 5-22 mm out (tapered), the aluminium blocks
+        44 mm (an upper bound) from 65 mm above the tips, the 2F-140's outer fingers 64 mm from 80 mm above them
+        (forgis.tool.reach_below_m), each plus half the opening along the closing direction."""
         open_mm = (self.block_grasp_width_mm + self.preopen_margin_mm) if opening_mm is None else float(opening_mm)
-        return 0.5 * (open_mm / 1000.0) + self.finger_pad_margin_m
+        h = 1.0 if below_rim_m is None else float(below_rim_m)
+        along, across, _ = _tool.reach_below_m(h)
+        return (0.5 * (open_mm / 1000.0) + along + self.finger_pad_margin_m,
+                across + self.finger_pad_margin_m)
 
-    def check_bin_wall_clearance(self, x: float, y: float, z: float, opening_mm: float | None = None) -> tuple[bool, str]:
-        """Verify open fingers will not clip the source bin walls when descending below wall_top_z_m."""
+    def check_bin_wall_clearance(self, x: float, y: float, z: float, opening_mm: float | None = None,
+                                 quat: Sequence[float] | None = None) -> tuple[bool, str]:
+        """Verify the open fingers (and the 2F-140 above them) will not clip the source bin walls at TCP z: the
+        fingertips are 32 mm under it; every part of the gripper below the rim keeps its reach + finger_pad_margin_m
+        from the walls. quat (the tool's, [qx qy qz qw]) gives the closing direction and the tilt; without it the
+        larger reach is kept in every direction and the tool is taken as straight down. A tilted tool puts the parts
+        along its axis off to the side of the TCP (a part h above the tips is (0.032 - h) * sin(tilt) from it): that
+        is added to the margins (the reaches are for a vertical tool); more than MAX_WALL_TILT_DEG is refused."""
         sb = self.floor.source_bin
         if sb is None:
             return True, "no source_bin bounds in floor.json (workspace box only)"
-        if z >= sb.wall_top_z_m + 0.02:
-            return True, "above bin wall top"
-        margin = self.gripper_wall_clearance_m(opening_mm)
-        return sb.contains_with_margin(x, y, margin)
+        if quat is not None:
+            R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
+            tips_z = float(z) + FINGERTIP_BELOW_TCP_M * float(R[2, 2])
+        else:
+            R, tips_z = None, float(z) - FINGERTIP_BELOW_TCP_M
+        if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
+            return True, "fingertips above bin wall top"
+        below_rim = sb.wall_top_z_m + 0.005 - tips_z
+        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim)
+        if R is None:
+            mx = my = max(along, across)
+        else:
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2])))))
+            if tilt > self.MAX_WALL_TILT_DEG:
+                return False, (f"tool tilted {tilt:.1f} deg from straight down with the fingertips under the bin's "
+                               f"rim (max {self.MAX_WALL_TILT_DEG:g} deg there)")
+            side = max(FINGERTIP_BELOW_TCP_M, below_rim - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
+            mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
+            my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
+        return sb.contains_with_margin(x, y, mx, my)
+
+    MAX_WALL_TILT_DEG = 20.0   # the tool's tilt from straight down when any of it is under the source bin's rim
 
     def safe_grasp_z_m(self, x: float = 0.0, y: float = 0.0, width_mm: float | None = None) -> float:
-        """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block), guarded against floor contact.
+        """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032, guarded against floor contact.
 
-        Also ensures closed fingertips (which sit lower than open fingertips by Δ(w_open)) clear the floor.
+        The fingertips' ends are FINGERTIP_BELOW_TCP_M (32 mm) under the TCP; the closed fingertips (which sit lower
+        than open ones by Δ(w_open)) stay min_floor_clearance_m over the floor. The pink tips' length is known to
+        +-3 mm, so the guarded descent's force check is what catches a floor touch.
         """
         w_mm = self.block_grasp_width_mm if width_mm is None else float(width_mm)
         floor_z = self.floor.z_at(x, y)
         # TCP z formula from §6 (if Δ(w) is measured relative to closed=0, open tips are higher by Δ(w), so
         # closing drops tips by Δ(w_preopen) - Δ(w_block); keep closed tips >= floor_z + min_floor_clearance_m).
         delta_w = self.gripper_calib.delta_m(w_mm)
-        tcp_from_formula = floor_z + self.h_c_m - delta_w
+        tcp_from_formula = floor_z + self.h_c_m - delta_w + FINGERTIP_BELOW_TCP_M
         # Safety floor so closed fingertips never collide with the bin floor
-        min_safe_closed = floor_z + self.min_floor_clearance_m
+        min_safe_closed = floor_z + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
         return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
 
     def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
@@ -979,6 +1043,35 @@ class FallbackPolicyRunner:
         pose = [tcp[0], tcp[1], target_z, tcp[3], tcp[4], tcp[5], tcp[6]]
         return str(self.cell.move_l(pose, speed=0.05, acceleration=0.5))
 
+    def floor_under_m(self, x: float, y: float) -> float:
+        """The surface under (x, y) the fingertips must never go below: the bin floor plane inside the source bin's
+        measured inner floor, the table outside it; with no source_bin measured, the lower of the two (the bin floor
+        plane is only known near the board it was measured on)."""
+        sb = self.floor.source_bin
+        if sb is not None and self.floor.has_plane_abc:
+            return self.floor.z_at(x, y) if sb.contains(x, y) else float(self.floor.table_z_m)
+        return min(float(self.floor.table_z_m), self.floor.z_at(x, y))
+
+    def hover_xyz(self, hit: Sequence[float], tcp_pose: Sequence[float]) -> list[float]:
+        """Stage 1's hover TCP over a block's floor point `hit`, tool orientation as in tcp_pose: cam2 (54 mm off the
+        TCP) centred over it, inspect_height_m above it. inspect_height_m puts the fingertips ~11 cm over the block,
+        UNDER a ~12 cm rim, so near a wall (the TCP is shifted away from the camera's side) the gripper would clip
+        it: there the hover rises until the tips clear the rim by RIM_TIPS_CLEARANCE_M (cam2 then ~0.33 m from the
+        block, still inside its calibrated 20-39 cm), instead of being refused (which stalled stage 1 on the same
+        block)."""
+        base_R_tcp = quat_xyzw_to_rotmat(*[float(v) for v in tcp_pose[3:7]])
+        cam_xy_in_tcp = np.array([self.calib.tcp_T_camera[0, 3], self.calib.tcp_T_camera[1, 3], 0.0])
+        tcp_shift = base_R_tcp @ cam_xy_in_tcp
+        hover_z = max(self.workspace.z_min, float(hit[2]) + self.inspect_height_m)
+        xyz = [float(hit[0] - tcp_shift[0]), float(hit[1] - tcp_shift[1]), hover_z]
+        if not self.workspace.contains(xyz):
+            xyz = [float(hit[0]), float(hit[1]), hover_z]
+        sb = self.floor.source_bin
+        if sb is not None and not self.check_bin_wall_clearance(xyz[0], xyz[1], xyz[2], quat=tcp_pose[3:7])[0]:
+            tilt_drop = FINGERTIP_BELOW_TCP_M * float(base_R_tcp[2, 2])     # tips = TCP + this in z
+            xyz[2] = max(xyz[2], sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M - tilt_drop + 0.001)
+        return xyz
+
     def _safe_move_l(
         self,
         xyz: list[float] | np.ndarray,
@@ -990,8 +1083,14 @@ class FallbackPolicyRunner:
         self._check_not_stopped(stop_event)
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
+        tips_z = float(xyz[2]) + FINGERTIP_BELOW_TCP_M * float(quat_xyzw_to_rotmat(*[float(v) for v in quat])[2, 2])
+        floor_here = self.floor_under_m(float(xyz[0]), float(xyz[1]))
+        if tips_z < floor_here:
+            raise ValueError(f"target TCP z {float(xyz[2]):.4f} m puts the fingertips (32 mm under it) at "
+                             f"{tips_z:.4f} m, under the floor ({floor_here:.4f} m)")
         if check_walls:
-            wall_ok, wall_reason = self.check_bin_wall_clearance(float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            wall_ok, wall_reason = self.check_bin_wall_clearance(float(xyz[0]), float(xyz[1]), float(xyz[2]),
+                                                                 quat=quat)
             if not wall_ok:
                 raise ValueError(f"bin wall clearance refused: {wall_reason}")
         spd = self.move_l_speed if speed is None else float(speed)
@@ -1074,7 +1173,8 @@ class FallbackPolicyRunner:
                 if proj is None or not self.workspace.contains(proj):
                     continue
                 grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-                wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand)
+                wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand,
+                                                           quat=st["tcp_pose"][3:7])
                 if not wall_ok:
                     continue
                 in_bin.append((cand, proj))
@@ -1102,14 +1202,8 @@ class FallbackPolicyRunner:
             )
             self._target_candidate = chosen
 
-            # Move to hover with cam2 centered over the candidate
-            base_R_tcp = quat_xyzw_to_rotmat(*st["tcp_pose"][3:])
-            cam_xy_in_tcp = np.array([self.calib.tcp_T_camera[0, 3], self.calib.tcp_T_camera[1, 3], 0.0])
-            tcp_shift = base_R_tcp @ cam_xy_in_tcp
-            hover_z = max(self.workspace.z_min, float(hit[2]) + self.inspect_height_m)
-            hover_xyz = [float(hit[0] - tcp_shift[0]), float(hit[1] - tcp_shift[1]), hover_z]
-            if not self.workspace.contains(hover_xyz):
-                hover_xyz = [float(hit[0]), float(hit[1]), hover_z]
+            # Move to hover with cam2 centered over the candidate (higher near a wall: hover_xyz)
+            hover_xyz = self.hover_xyz(hit, st["tcp_pose"])
             self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event)
 
             # PLAN.md §2.2 item 5: re-centre at hover — same colour ONLY + strict max XY jump (<= 30 mm) so we
@@ -1128,7 +1222,8 @@ class FallbackPolicyRunner:
                     if refined is None or not self.workspace.contains(refined):
                         continue
                     ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
-                    ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z)
+                    ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z,
+                                                                   quat=st_h["tcp_pose"][3:7])
                     if not ref_wall_ok:
                         continue
                     dist_xy = math.hypot(float(refined[0]) - float(hit[0]), float(refined[1]) - float(hit[1]))
@@ -1193,7 +1288,7 @@ class FallbackPolicyRunner:
             if proj is None or not self.workspace.contains(proj):
                 continue
             gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-            wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), gz)
+            wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), gz, quat=st_h["tcp_pose"][3:7])
             if not wall_ok:
                 continue
             dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])

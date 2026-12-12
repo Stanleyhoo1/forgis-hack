@@ -162,9 +162,24 @@ def test_urdf_is_current(cfg):
 
 
 def test_gripper(robot):
-    """Closed (g = 1) fingertip ends sit at the 0.240 m TCP; the opening follows the PR #1 convention."""
-    assert abs(robot.fingertip_reach(1.0) - robot.tcp_offset[2]) < 1e-3
-    assert robot.fingertip_reach(0.0) < robot.fingertip_reach(1.0)  # open fingers swing up
+    """Closed (g = 1): the stock pads' ends would sit at the 0.240 m TCP (gripper.coupling_m is fitted to it), our
+    pink fingertips' ends at 0.272 m, 32 mm past it; the opening follows the PR #1 convention."""
+    pf = robot.cfg["gripper"]["pink_fingers"]
+    tip = float(pf["fingertip_from_tool0_m"])                                # forgis/tool.py's 0.272, mirrored
+    assert robot.tcp_offset[2] == pytest.approx(0.240)                       # the cell's TCP: unchanged
+    assert abs(robot.pad_reach(1.0) - robot.tcp_offset[2]) < 1e-3
+    assert robot.fingertip_offset == pytest.approx(tip)
+    assert abs(robot.fingertip_reach(1.0) - tip) < 1e-6
+    assert robot.fingertip_reach(0.0) < robot.fingertip_reach(1.0) - 0.02  # open fingers swing up (~23 mm)
+    lp = robot.link_poses(robot.home, 1.0)
+    assert {"left_pink_finger", "right_pink_finger", "left_finger_block", "right_finger_block", "fingertips"} <= set(lp)
+    tool0_inv = np.linalg.inv(lp["tool0"])
+    assert (tool0_inv @ lp["fingertips"])[2, 3] == pytest.approx(tip)
+    b = pf["block"]
+    for side, sign in (("left", -1), ("right", 1)):                      # the blocks out at 7..44 mm, 194..204 mm
+        c = (tool0_inv @ lp[f"{side}_finger_block"])[:3, 3]
+        assert c[0] * sign == pytest.approx((b["inner_m"] + b["outer_m"]) / 2, abs=1e-6)
+        assert c[2] == pytest.approx(tip - pf["length_m"] - b["thickness_m"] / 2, abs=1e-6)
     for g in (0.0, 0.3, 1.0):
         assert abs(robot.gripper_from_width(robot.width_from_gripper(g)) - g) < 1e-9
     assert robot.gripper_from_width(0.1384) == 0.0 and robot.gripper_from_width(0.0148) == 1.0
@@ -173,7 +188,7 @@ def test_gripper(robot):
     assert abs(robot._pad_width(robot.finger_angle(1.0)) - 0.0148) < 2e-4
     tips = robot.fingertip_points(robot.home, 1.0)
     tcp = robot.fk(robot.home)[:3, 3]
-    assert np.linalg.norm(tips.mean(0) - tcp) < 0.005
+    assert np.linalg.norm(tips.mean(0) - (tcp + (tip - 0.240) * robot.fk(robot.home)[:3, 2])) < 0.003
 
 
 def test_camera_pose(robot, cfg):

@@ -18,6 +18,8 @@ from sim.twin import model as M
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 # measured on this image (cell.yaml's first estimate): x, y, yaw
 REFERENCE = {"source": (-0.1414, 0.7059, 1.5355), "kit": (-0.4696, 0.6977, -1.5655), "reject": (0.1673, 0.7088, 0.0201)}
+# the table top when this image was taken (10:58, cam2's calibration board): it was lowered to -0.019 later that day
+FIXTURE_TABLE_Z = 0.0035
 
 
 @pytest.fixture(scope="module")
@@ -25,6 +27,7 @@ def cfg() -> dict:
     c = M.load_config()
     c = copy.deepcopy(c)
     # start the search away from the answer, independent of whatever cell.yaml holds now (the table may move)
+    c["table"]["top_z"] = FIXTURE_TABLE_Z
     for b in c["bins"]:
         x, y, yaw = REFERENCE[b["name"]]
         b["pose"] = [x + 0.08, y - 0.06, yaw + 0.3]

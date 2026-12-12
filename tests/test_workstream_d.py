@@ -20,6 +20,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from forgis.tool import FINGERTIP_BELOW_TCP_M, FINGERTIP_FROM_TOOL0_M
 from forgis.fallback_pick import (
     DEFAULT_TABLE_Z_M,
     BinFootprint,
@@ -205,7 +206,9 @@ class TestFallbackCalibrationAndRanking(unittest.TestCase):
             self.assertAlmostEqual(grip.actual_mm_to_command_m(75.0), 0.0810, places=4)
             self.assertAlmostEqual(grip.delta_m(41.0), 0.008, places=4)
             runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
-            self.assertGreaterEqual(runner.safe_grasp_z_m(0.0, 0.0), 0.022)
+            # the closed pink tips (32 mm under the TCP) exactly min_floor_clearance_m over the 0.020 floor
+            self.assertAlmostEqual(runner.safe_grasp_z_m(0.0, 0.0), 0.020 + runner.min_floor_clearance_m
+                                   + FINGERTIP_BELOW_TCP_M, places=9)
 
     def test_rank_candidates_prefers_newly_appeared_and_needed(self) -> None:
         prev = [BlockDetection("blue", 300, 240, 1200, 0.0, (280, 220, 40, 40))]
@@ -550,7 +553,8 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
                         "table_z_m": 0.12,
                         "plane_abc": [0.01, 0.0, 0.130],
                         "bin_floor_z_m": 0.128,
-                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80, "wall_top_z_m": 0.245},
+                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80, "wall_top_z_m": 0.245,
+                                       "fingertip_from_tool0_m": FINGERTIP_FROM_TOOL0_M},
                     }
                 ),
                 encoding="utf-8",
@@ -586,7 +590,7 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, gripper_calib=gc_real, dry_run_motions=False)
             self.assertLess(fb_low.workspace.z_min, -0.09)
             gz_low = fb_low.safe_grasp_z_m(-0.2, 0.6, width_mm=6.0)
-            self.assertAlmostEqual(gz_low, -0.073, places=3)
+            self.assertAlmostEqual(gz_low, -0.073 + FINGERTIP_BELOW_TCP_M, places=3)   # pink tips 2 mm over the floor
 
             # 4. Exact touch_off.py gripper schema (distinct command_m vs reading_m + delta_w_m + delta_by_reading)
             grip_p = Path(td) / "gripper.json"
