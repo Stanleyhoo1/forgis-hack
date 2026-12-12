@@ -8,9 +8,9 @@ gripper open. No contact. Everything from sim/cell.yaml's ``episode`` section.
 The motion, sampled at episode.fps (15):
 1. still at the start for episode.start.still_s (0.2-0.6 s); the start is home plus joint_jitter_deg, kept inside the
    limits, high above the bins and looking down;
-2. to the pre-hover: the hover's xy and tool orientation, at least episode.rim_clearance_m above the source bin's rim
-   (a joint-space move, like move_j, or a straight TCP line, like move_l: picked at random; the TCP stays above the rim
-   + clearance all along);
+2. to the pre-hover: the hover's xy and tool orientation, the pink fingertips at least episode.rim_clearance_m above
+   the source bin's rim (a joint-space move, like move_j, or a straight TCP line, like move_l: picked at random; the
+   TCP stays above the rim + clearance + the 32 mm from the TCP down to the fingertips all along);
 3. straight down (TCP line) to the hover, if the hover is lower than the pre-hover;
 4. still at the hover for episode.hover_hold_s (1 s).
 Each move is minimum-jerk (zero velocity and acceleration at both ends) and timed so its fastest joint peaks at a
@@ -21,9 +21,9 @@ max_tcp_accel_m_s2 (0.5) at most, and at least 0.5 s long. If the moves would ta
 
 The hover: tool z straight down, the tool turned (yaw) either across the block's long axis (ready to grasp) or along
 the source bin, plus hover_yaw_jitter_deg, taken modulo 180 deg nearest the start so the camera stays on the same
-side. episode.hover_height_m (0.07-0.15) is the TCP (closed fingertip ends) above the block's top, as PLAN.md 5.2's
-"TCP ~7-8 cm above the block" (cam2 is 0.164 m behind the TCP, so the camera is then ~0.23-0.31 m above the block,
-its calibrated range). The TCP's xy is solved so that cam2's ray through the image centre hits the block's top centre
+side. episode.hover_height_m (0.07-0.15) is the TCP (the cell's 0.240; our pink fingertips are 32 mm lower) above the
+block's top, as PLAN.md 5.2's "TCP ~7-8 cm above the block" (cam2 is 0.164 m behind the TCP, so the camera is then
+~0.23-0.31 m above the block, its calibrated range). The TCP's xy is solved so that cam2's ray through the image centre hits the block's top centre
 plus hover_xy_jitter_m. Every frame is checked: inside the joint limits, IK continuous, and the gripper's mesh points
 clear of the bins' walls, the blocks and the table (gripper_clear()).
 """
@@ -320,6 +320,11 @@ def cartesian_move(robot: M.Ur12e, T0: np.ndarray, T1: np.ndarray, q0: np.ndarra
 # ----------------------------------------------------------------------------------------------- episode
 
 
+def tips_below_tcp(robot: M.Ur12e) -> float:
+    """How far our pink fingertips' ends are past the TCP along the tool's z (0.032 m; 0 without pink_fingers)."""
+    return float(robot.fingertip_offset - robot.tcp_offset[2])
+
+
 def sample_start(robot: M.Ur12e, rng: np.random.Generator, st: dict, obstacles: Obstacles, rim_z: float
                  ) -> np.ndarray:
     """A start near home: joint jitter, inside the limits, TCP high above the rim, tool looking down."""
@@ -328,7 +333,7 @@ def sample_start(robot: M.Ur12e, rng: np.random.Generator, st: dict, obstacles: 
         if not robot.within_limits(q, margin=0.02):
             continue
         T = robot.fk(q)
-        if T[2, 3] < max(st["start_min_tcp_z_m"], rim_z + st["rim_clearance_m"] + 0.05):
+        if T[2, 3] < max(st["start_min_tcp_z_m"], rim_z + st["rim_clearance_m"] + tips_below_tcp(robot) + 0.05):
             continue
         if -T[2, 2] < np.cos(np.radians(st["start_max_tilt_deg"])):
             continue
@@ -384,7 +389,7 @@ def approach_episode(robot: M.Ur12e, scene: S.SceneSpec, target_id: int, rng: np
     obstacles = Obstacles(cfg, scene)
     src = scene.bin("source")
     rim_z = float(scene.table["top_z"]) + float(src["size_m"][2])
-    safe_z = rim_z + st["rim_clearance_m"]
+    safe_z = rim_z + st["rim_clearance_m"] + tips_below_tcp(robot)   # a TCP height: the pink fingertips clear the rim
     g = st["gripper"]
     reasons: list[str] = []
     for attempt in range(attempts):

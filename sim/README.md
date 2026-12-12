@@ -69,7 +69,7 @@ sim/.venv/bin/python sim/gen_local.py --n 5 --seed 1 --out /tmp/sim_ds --overwri
 3. **By hand:**
    - `measure_bins` only moves the **bins**. `table.pose` and `table.size_m` (only the rendered background) need
      editing in `cell.yaml` yourself.
-   - If the table height changed, set `table.top_z` from `scripts/touch_off.py table` (`config/floor.json`
+   - If the table height changed, set `table.top_z` from `scripts/board_plane.py table` (`config/floor.json`
      `table_z_m`).
 4. New scenes, trajectories and Isaac stages all read `cell.yaml`, so nothing else changes. The tests don't depend
    on the current bin poses.
@@ -99,9 +99,9 @@ python sim/isaac/write_dataset.py --frames ~/sim_out/stage1 --dataset ~/sim_out/
 | IK round trip (300 poses near home) | 300/300 solved; same branch as the seed |
 | `CameraModel` vs `cv2.fisheye.projectPoints` at 640x480 (cam2.json scaling) | < 1e-12 px |
 | FK + `flange_T_camera` + lens, vs ChArUco corners in the 25 real calibration images | 0.53 px RMS, max 1.8 px over 467 corners (2048x1536); equal to the calibration's own 0.52 px |
-| Rendered gripper vs the real home image (`validation/cam2_home_overlay.jpg`) | inner fingers' edges within 3.5 px; outer arms 12-20 px off (2048 wide; about 4-6 px at 640); dark-pixel IoU 0.74-0.78 (fits best at 0.85-0.9 closed) |
+| Rendered gripper vs the real home image (`validation/cam2_home_overlay.jpg`) | inner fingers' edges within 3.5 px; outer arms 12-20 px off (2048 wide; about 4-6 px at 640); dark-pixel IoU 0.74-0.78 (fits best at 0.85-0.9 closed). With the pink fingers drawn and labelled apart (2026-12-12, 1024 wide, g 0.9): IoU 0.77, inner links' centre edges −2.5 px, outer arms' tops (left) +7 px; `validation/` not regenerated |
 | `measure_bins` on rendered images with the bins moved up to 10 cm / 10 deg | kit and reject boxes within 0.6 mm / 0.4 deg; source bin within 7 mm / 0.9 deg |
-| 60 random episodes (independent FK and projection) | 60/60 feasible; peak joint speed 0.18-0.30 rad/s (cap 0.5); accel ≤ 0.96 rad/s²; all within limits; TCP ≥ rim + 3.0 cm until the descent; hover TCP 7.0-14.9 cm above the block top (camera 23-31 cm); target ≤ 13.7 px from the image centre at 640x480 (lens valid to 281 px); last 15 frames (1 s) still; gripper open; prompt has the block's colour |
+| 60 random episodes (independent FK and projection) | 60/60 feasible; peak joint speed 0.18-0.30 rad/s (cap 0.5); accel ≤ 0.96 rad/s²; all within limits; TCP ≥ rim + 3.0 cm until the descent (run before the pink fingers: now the fingertips, 32 mm under the TCP, stay ≥ rim + 3.0 cm, which `tests/test_trajectory.py` checks); hover TCP 7.0-14.9 cm above the block top (camera 23-31 cm); target ≤ 13.7 px from the image centre at 640x480 (lens valid to 281 px); last 15 frames (1 s) still; gripper open; prompt has the block's colour |
 | Same with all bins moved (+8/+6 cm, +8 deg; -10/-5 cm, -10 deg) | 20/20 feasible; blocks inside the moved bin; target ≤ 11 px off centre |
 | Dataset vs PR #1's converter on its own synthetic fixture | identical `info.json` features, `modality.json` and parquet schema (9 columns, same arrow types); h264 High, yuv420p, 640x480, 15 fps, GOP 15; `episodes.jsonl` and `tasks.jsonl` keys the same. Extra: `info.json` `source`/`sim` and `meta/stats.json`/`relative_stats.json` |
 | 5 episodes from `gen_local.py --seed 1` (`validation/verify_episodes.jpg`) | 466 frames; `check_dataset` found 0 problems; frame counts match the video lengths; action = next state; cam1 stored upright, as PR #1's `--flip cam1` does |
@@ -135,7 +135,15 @@ above.
     and open is 0.0.
   - Check one real `episode.json`, then set `gripper.dataset_open_width_m` / `dataset_closed_width_m` in
     `cell.yaml` if needed.
-- **Hover height** means the TCP (closed fingertip ends) above the block's top, as in PLAN.md §5.2, not the camera.
+- **Hover height** means the TCP (the cell's 0.240 m TCP, the stock 2F-140's closed fingertip ends) above the
+  block's top, as in PLAN.md §5.2, not the camera. Our pink fingertips end 32 mm lower (0.272 m from the flange:
+  `cell.yaml` `gripper.pink_fingers`, `forgis/tool.py`); `episode.rim_clearance_m` is for them. The model draws them
+  (`<side>_pink_finger`, a tapered prism written to `assets/pink_finger.stl`, and `<side>_finger_block`, the aluminium
+  block) in place of the stock pads; the renderer labels them `fingertips`, not `gripper`, so the cam2 check compares
+  only the dark 2F-140 links with the real image.
+- **Table height:** `table.top_z` is -0.019 since the table was lowered (2026-12-12, `scripts/board_plane.py`); the
+  bins' poses in `cell.yaml` are from before that and need re-measuring (`measure_bins.py`). The reference image in
+  `tests/fixtures` was taken at +0.0035, so `test_measure_bins.py` pins that.
 - **Duration:** episodes are aimed at ≤ 10 s, the real stage 1's give-up time. A straight-line (Cartesian) approach
   can run a little over: 1 of 60 was 10.4 s.
 - **Speed:** about 0.5 s per frame on the laptop, so 500 episodes would take about 6 h. Use Isaac for volume.

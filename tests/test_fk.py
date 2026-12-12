@@ -20,10 +20,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from forgis import fk  # noqa: E402
+from forgis import fk, tool  # noqa: E402
 
 HOME = np.radians([-90, -90, 90, -90, -90, 0])
-TABLE = {"table_plane_abc": [0.0, 0.0, 0.0035], "table_z_m": 0.0035}   # the table top the camera calibration saw
+TABLE_Z = -0.019    # the table top scripts/board_plane.py measured with cam2 after the table was lowered (2026-12-12)
+TABLE = {"table_plane_abc": [0.0, 0.0, TABLE_Z], "table_z_m": TABLE_Z}
 # data/ is gitignored, so four of its real samples (joints rad, controller tcp_pose [x y z qx qy qz qw]) are copied
 # here and the FK check runs on every checkout; sample_000: TCP at z 0.079 m, tool tilted 15 deg.
 SAMPLES_DIR = ROOT / "data/calibration/cam2_run1"
@@ -134,12 +135,24 @@ class TestKinematics(unittest.TestCase):
     def test_link_points(self):
         pts = fk.link_points(HOME)
         for k in ("base", "shoulder", "elbow", "wrist_1", "wrist_2", "wrist_3", "flange", "gripper_body", "camera",
-                  "tcp", "fingertip_open_a", "fingertip_open_b"):
+                  "tcp", "fingertips", "fingertip_open_a", "fingertip_open_b", "finger_block_a", "finger_block_b"):
             self.assertEqual(pts[k].shape, (3,), k)
         self.assertTrue(np.allclose(pts["tcp"], fk.fk(HOME)[:3, 3]))
         self.assertTrue(np.allclose(pts["flange"], pts["wrist_3"], atol=1e-12))
-        self.assertAlmostEqual(np.linalg.norm(pts["tcp"] - pts["flange"]), 0.240, places=9)
+        self.assertAlmostEqual(np.linalg.norm(pts["tcp"] - pts["flange"]), 0.240, places=9)        # the cell's TCP
+        self.assertAlmostEqual(np.linalg.norm(pts["fingertips"] - pts["flange"]), tool.FINGERTIP_FROM_TOOL0_M,
+                               places=9)                                                         # the pink tips
+        self.assertAlmostEqual(pts["tcp"][2] - pts["fingertips"][2], tool.FINGERTIP_BELOW_TCP_M, places=3)  # home
+        for k in ("fingertip_open_a", "fingertip_open_b"):
+            self.assertAlmostEqual(np.linalg.norm(pts[k] - pts["fingertips"]), fk.FINGERTIP_REACH_M, places=9)
         self.assertAlmostEqual(pts["shoulder"][2], 0.1806, places=4)
+
+    def test_one_fingertip_length(self):
+        # forgis/tool.py is the one place the fingertip length lives; the cell's TCP stays the stock 0.240
+        self.assertEqual(fk.TCP_FROM_TOOL0_M, 0.240)
+        self.assertEqual(fk.FINGERTIP_FROM_TOOL0_M, tool.FINGERTIP_FROM_TOOL0_M)
+        self.assertAlmostEqual(tool.FINGERTIP_BELOW_TCP_M, tool.FINGERTIP_FROM_TOOL0_M - 0.240, places=9)
+        self.assertTrue(np.allclose(fk.link_frames(HOME)["fingertips"][:3, :3], fk.fk(HOME)[:3, :3]))
 
 
 class TestFailClosed(unittest.TestCase):
@@ -151,7 +164,7 @@ class TestFailClosed(unittest.TestCase):
                 ok, reason = fk.check_batch([HOME.tolist()])
             finally:
                 fk.FLOOR_JSON = old
-        self.assertEqual((ok, reason), (False, "no config/floor.json table plane: run scripts/touch_off.py table"))
+        self.assertEqual((ok, reason), (False, "no config/floor.json table plane: run scripts/board_plane.py table"))
 
     def test_floor_without_table_plane(self):
         for floor in ({}, {"plane_abc": [0, 0, 0.01], "bin_floor_z_m": 0.01}, {"table_z_m": 0.0035}):
@@ -296,27 +309,56 @@ class TestFloorAndWorkspace(unittest.TestCase):
 
     def test_descent_that_stops_short_is_ok(self):
         q0 = SAMPLE0["joints"]
-        rows = _descent(q0, 0.035, 20)                          # TCP to z 0.044: 40 mm over the table
+        rows = _descent(q0, 0.035, 20)                          # TCP to z 0.044, 63 mm over the table: the
+                                                                # (tilted) pink tips ~32 mm over it
         ok, reason = fk.check_batch(rows, floor=TABLE)
         self.assertTrue(ok, reason)
 
-    def test_tcp_margin(self):
+    def test_fingertip_margin(self):
         q = np.array(SAMPLE0["joints"])
-        z = fk.fk(q)[2, 3]
-        just_ok = {"table_plane_abc": [0.0, 0.0, z - fk.TCP_FLOOR_MARGIN_M - 0.03]}
+        z = fk.link_frames(q)["fingertips"][2, 3]                # the pink tips, 32 mm past the TCP
+        just_ok = {"table_plane_abc": [0.0, 0.0, z - fk.FINGERTIP_FLOOR_MARGIN_M - 0.03]}
         self.assertTrue(fk.check_batch([q.tolist()], floor=just_ok)[0])
-        tight = {"table_plane_abc": [0.0, 0.0, z - fk.TCP_FLOOR_MARGIN_M + 0.001]}
+        tight = {"table_plane_abc": [0.0, 0.0, z - fk.FINGERTIP_FLOOR_MARGIN_M + 0.001]}
         ok, reason = fk.check_batch([q.tolist()], floor=tight)
         self.assertFalse(ok)
-        self.assertTrue(reason.startswith("row 0: TCP"), reason)
+        self.assertTrue(reason.startswith("row 0: fingertips"), reason)
+
+    def _straight_down_over_table(self, tcp_above_table_m: float) -> list[float]:
+        T = fk.fk(HOME)                                           # tool straight down (tilt < 1 deg)
+        T[2, 3] = TABLE_Z + tcp_above_table_m
+        q = HOME.copy()
+        for k in range(1, 9):                                     # IK in steps from home (TCP z 0.46)
+            Tk = fk.fk(HOME)
+            Tk[2, 3] += (T[2, 3] - Tk[2, 3]) * k / 8
+            q = _ik(Tk, q)
+        self.assertAlmostEqual(fk.fk(q)[2, 3], T[2, 3], places=6)
+        return q.tolist()
+
+    def test_tcp_20mm_over_the_table_is_refused(self):
+        # the TCP is the STOCK fingertips (0.240); our pink tips end 32 mm further: TCP 20 mm up = tips 12 mm under
+        q = self._straight_down_over_table(0.020)
+        ok, reason = fk.check_batch([q], floor=TABLE)
+        self.assertFalse(ok)
+        tips_mm = (0.020 - tool.FINGERTIP_BELOW_TCP_M) * 1000                   # -12.0
+        self.assertTrue(reason.startswith(f"row 0: fingertips {tips_mm:+.1f} mm above the table plane"), reason)
+        self.assertIn("table plane", reason)
+
+    def test_tcp_45mm_over_the_table_is_ok(self):
+        up = tool.FINGERTIP_BELOW_TCP_M
+        q = self._straight_down_over_table(up + 0.013)            # pink tips 13 mm over the table (margin 10)
+        ok, reason = fk.check_batch([q], floor=TABLE)
+        self.assertTrue(ok, reason)
+        q = self._straight_down_over_table(up + 0.009)            # tips 9 mm over it: inside the 10 mm margin
+        self.assertFalse(fk.check_batch([q], floor=TABLE)[0])
 
     def test_tilted_tool_fingertips(self):
         q = np.array(SAMPLE0["joints"])
         q[4] += math.radians(25)                                 # tilt the tool ~29 deg
-        T = fk.fk(q)
+        T = fk.link_frames(q)["fingertips"]
         tilt = math.radians(fk.tool_tilt_deg(T))
-        c = T[2, 3] - 0.030                                      # TCP 30 mm over the plane: fine by itself
-        self.assertGreater(fk.FINGERTIP_REACH_M * math.sin(tilt), 0.030)   # but an open pad end would be under it
+        c = T[2, 3] - 0.030                                      # tips 30 mm over the plane: fine by themselves
+        self.assertGreater(fk.FINGERTIP_REACH_M * math.sin(tilt), 0.030)   # but an open pink tip would be under it
         ok, reason = fk.check_batch([q.tolist()], floor={"table_plane_abc": [0.0, 0.0, c]})
         self.assertFalse(ok)
         self.assertTrue(reason.startswith("row 0: open fingertips lowest point"), reason)
@@ -330,6 +372,24 @@ class TestFloorAndWorkspace(unittest.TestCase):
         ok, reason = fk.check_batch([q.tolist()], floor={"table_plane_abc": [0.0, 0.0, c]})
         self.assertFalse(ok)
         self.assertTrue(reason.startswith("row 0: camera"), reason)
+
+    def test_finger_blocks_when_the_fingers_close_vertically(self):
+        # tool sideways and turned so the fingers open up/down: the open aluminium blocks (114 mm out) hang lowest
+        q = np.radians([-44.1, -58.5, 142.9, -76.7, -12.4, -8.8 + 90])
+        f = fk.link_frames(q)
+        self.assertGreater(abs(f["tool0"][2, 0]), 0.99)                 # tool x (closing direction) vertical
+        vals = sorted((fk._clearance((0, 0, 0), c, k, r, f["tool0"]) - m, n) for n, c, k, r, m in fk._parts(f))
+        self.assertEqual(vals[0][1], "finger blocks")
+        c = vals[0][0] + 0.005
+        ok, reason = fk.check_batch([q.tolist()], floor={"table_plane_abc": [0.0, 0.0, c]})
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("row 0: finger blocks lowest point"), reason)
+        q[5] -= math.radians(90)                                        # fingers open sideways: only +-20 mm across
+        f = fk.link_frames(q)
+        blocks = [fk._clearance((0, 0, 0), c, k, r, f["tool0"]) for n, c, k, r, m in fk._parts(f)
+                  if n == "finger blocks"][0]
+        axis = float(f["tool0"][2, 3] + fk.FINGER_BLOCK_FROM_TOOL0_M * f["tool0"][2, 2])
+        self.assertLess(axis - blocks, 0.025)
 
     def test_bin_floor_applies_over_the_bin_only(self):
         q = np.array(SAMPLE0["joints"])

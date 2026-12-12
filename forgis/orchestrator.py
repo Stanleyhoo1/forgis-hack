@@ -29,6 +29,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
+from forgis import tool as _tool
 from forgis.inspector import Inspector, MockInspector
 from forgis.kit_state import (
     STAGE1_PROMPT,
@@ -331,8 +332,9 @@ class _GripperWorker:
         self._thread.join(timeout=1.0)
 
 
-def ur12e_nominal_tcp_xyz(q_rad: Sequence[float], tcp_z_m: float = 0.240) -> np.ndarray:
-    """Nominal UR10e/UR12e forward kinematics (+0.240 m TCP along tool z, verified against UR12e_2 live poses)."""
+def ur12e_nominal_tcp_xyz(q_rad: Sequence[float], tcp_z_m: float = _tool.TCP_FROM_TOOL0_M) -> np.ndarray:
+    """Nominal UR10e/UR12e forward kinematics (+0.240 m TCP along tool z, verified against UR12e_2 live poses).
+    tcp_z_m=forgis.tool.FINGERTIP_FROM_TOOL0_M (0.272) gives the pink fingertips' ends instead."""
     a = (0.0, -0.6127, -0.57155, 0.0, 0.0, 0.0)
     d = (0.1807, 0.0, 0.0, 0.17415, 0.11985, 0.11655)
     alpha = (math.pi / 2.0, 0.0, 0.0, math.pi / 2.0, -math.pi / 2.0, 0.0)
@@ -358,18 +360,29 @@ def _builtin_fk_checker(
     x_bounds: tuple[float, float] = (-0.80, 0.30),
     y_bounds: tuple[float, float] = (0.20, 1.05),
 ) -> Callable[[list[list[float]]], tuple[bool, str]]:
-    """Fallback TCP-height & XY safety fence when forgis/fk.py is not yet present."""
+    """Fallback height & XY safety fence when forgis/fk.py is not yet present: the pink fingertips' ends (0.272 m from
+    the flange, 32 mm past the TCP) at least min_z_m up, the TCP at most max_z_m up and inside the XY bounds."""
 
     def _check(positions: list[list[float]]) -> tuple[bool, str]:
         for idx, q in enumerate(positions):
             xyz = ur12e_nominal_tcp_xyz(q)
-            if xyz[2] < min_z_m or xyz[2] > max_z_m:
-                return False, f"step {idx}: TCP z={xyz[2]:.3f} m outside [{min_z_m:.3f}, {max_z_m:.3f}]"
+            tips = ur12e_nominal_tcp_xyz(q, tcp_z_m=_tool.FINGERTIP_FROM_TOOL0_M)
+            if tips[2] < min_z_m:
+                return False, f"step {idx}: fingertips z={tips[2]:.3f} m below {min_z_m:.3f}"
+            if xyz[2] > max_z_m:
+                return False, f"step {idx}: TCP z={xyz[2]:.3f} m above {max_z_m:.3f}"
             if not (x_bounds[0] <= xyz[0] <= x_bounds[1] and y_bounds[0] <= xyz[1] <= y_bounds[1]):
                 return False, f"step {idx}: TCP xy=({xyz[0]:.3f}, {xyz[1]:.3f}) outside safe fence"
         return True, "ok"
 
     return _check
+
+
+def transit_tcp_z_from_floor_json(min_z_m: float = 0.25, path: Path | None = None) -> float:
+    """TCP z for lifting / moving sideways from config/floor.json (heights of the surfaces): the pink fingertips (32 mm
+    under the TCP) 0.25 m over the table and 0.12 m over the source bin's rim (forgis.tool.transit_tcp_z_m), never
+    under min_z_m. An unreadable file gives min_z_m."""
+    return _tool.transit_tcp_z_from_floor_json(float(min_z_m), path)
 
 
 def _load_forgis_fk_checker() -> Callable[..., tuple[bool, str]] | None:
@@ -632,17 +645,7 @@ class LiveCellPolicyRunner:
 
         self._check_not_stopped(stop_event)
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
-        target_z = 0.25
-        floor_path = Path(__file__).resolve().parents[1] / "config" / "floor.json"
-        if floor_path.is_file():
-            try:
-                fdata = json.loads(floor_path.read_text(encoding="utf-8"))
-                if fdata.get("table_z_m") is not None:
-                    target_z = max(target_z, float(fdata["table_z_m"]) + 0.25)
-                if isinstance(fdata.get("source_bin"), dict) and fdata["source_bin"].get("wall_top_z_m") is not None:
-                    target_z = max(target_z, float(fdata["source_bin"]["wall_top_z_m"]) + 0.12)
-            except Exception:
-                pass
+        target_z = transit_tcp_z_from_floor_json(0.25)
         # Never hold _cell_lock across blocking move_j; both _StopGuardedCell AND go_home(..., should_stop=...)
         # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or between lift and move_j!
         stop_pred = lambda: (
@@ -720,20 +723,11 @@ class LiveCellPolicyRunner:
         self._estop_latched.clear()
 
     def lift_straight_up(self, min_z_m: float = 0.25) -> str:
-        """Lift TCP straight up to z >= max(min_z_m, table_z_m + 0.25) (never moves sideways) after servo stops."""
+        """Lift TCP straight up to z >= max(min_z_m, the fingertips 0.25 over the table / 0.12 over the source bin's
+        rim) (never moves sideways) after servo stops."""
         if self._estop_latched.is_set() or self._soft_stopped.is_set() or self.cell is None:
             return "skipped lift: stopped / E-STOP latched"
-        target_z = float(min_z_m)
-        floor_path = Path(__file__).resolve().parents[1] / "config" / "floor.json"
-        if floor_path.is_file():
-            try:
-                fdata = json.loads(floor_path.read_text(encoding="utf-8"))
-                if fdata.get("table_z_m") is not None:
-                    target_z = max(target_z, float(fdata["table_z_m"]) + 0.25)
-                if isinstance(fdata.get("source_bin"), dict) and fdata["source_bin"].get("wall_top_z_m") is not None:
-                    target_z = max(target_z, float(fdata["source_bin"]["wall_top_z_m"]) + 0.12)
-            except Exception:
-                pass
+        target_z = transit_tcp_z_from_floor_json(min_z_m)
         try:
             st = self.cell.state()
             if self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1204,6 +1198,9 @@ class KittingOrchestrator:
         return t is not None and t.is_alive()
 
     def set_stage_modes(self, stage1_mode: str | None = None, stage2_mode: str | None = None) -> dict[str, str]:
+        """stage2_mode='learned' is for tests and the sim: on the real cell forgis/fk.py keeps the pink fingertips
+        >= 10 mm over the bin floor in every phase (no grasp phase), so a learned grasp is refused at its descent
+        and the refusal E-STOPs. Stage 2 stays scripted (PLAN.md §6) until a grasp-phase floor is decided."""
         with self._lock:
             if stage1_mode is not None:
                 if stage1_mode not in VALID_STAGE_MODES:

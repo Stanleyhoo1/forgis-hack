@@ -113,13 +113,16 @@ def test_hover(cfg, robot, episodes):
 
 def test_rim_clearance_and_collisions(cfg, robot, episodes):
     clear = cfg["episode"]["rim_clearance_m"]
+    pf = cfg["gripper"]["pink_fingers"]["fingertip_from_tool0_m"]           # forgis/tool.py's, mirrored
+    assert robot.fingertip_offset == pytest.approx(pf) and robot.tcp_offset[2] == pytest.approx(0.240)
     for scene, tr in episodes:
         src = scene.bin("source")
         rim = scene.table["top_z"] + src["size_m"][2]
         descent = next((s["t0"] for s in tr["meta"]["segments"] if s["kind"].startswith("descent")), None)
         t_end = descent if descent is not None else tr["t"][-1]
-        z = np.array([robot.fk(q)[2, 3] for q in tr["joints"]])
-        assert np.all(z[tr["t"] <= t_end + 1e-9] >= rim + clear - 1e-6)
+        # the pink fingertips (0.272 from the flange, 32 mm past the TCP), not the TCP, clear the rim
+        tips = np.array([robot.link_poses(q, 0.0)["fingertips"][2, 3] for q in tr["joints"]])
+        assert np.all(tips[tr["t"] <= t_end + 1e-9] >= rim + clear - 1e-6)
         obstacles = TJ.Obstacles(cfg, scene)
         for q in tr["joints"][::3]:
             assert not TJ.gripper_clear(robot, q, obstacles, 0.0, 0.005)

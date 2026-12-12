@@ -1,5 +1,6 @@
 # The UR12e_2 kitting cell for the digital twin (sim/, PLAN.md section 7.4). Metres, radians unless the key says
-# _deg / _mm. Frame: the robot's "base" (the controller's, as tcp_pose): z up, table top at about z +0.0035.
+# _deg / _mm. Frame: the robot's "base" (the controller's, as tcp_pose): z up, table top at about z -0.019 (the table
+# was lowered on 2026-12-12; scripts/board_plane.py measured it with cam2 into config/floor.json).
 # Relative paths are from the repo root. Every table / bin pose is HERE: never hard-code one elsewhere. When the
 # table or a bin moves: take one cam2 image at a known pose and run
 #   sim/.venv/bin/python sim/measure_bins.py IMAGE.jpg --joints-deg J1 .. J6 --write
@@ -19,23 +20,43 @@ robot:
     wrist_3_joint: null
   max_joint_speed_rad_s: 3.1416   # the cell's hard limit; episodes use episode.max_joint_speed_rad_s
   home_deg: [-90, -90, 90, -90, -90, 0]   # config/poses.json "home" (the survey pose: cam2 sees all three bins)
-  tcp_offset_m: [0.0, 0.0, 0.240]  # tool.yaml: fingertip ends, closed, from the flange (tool0) along z
+  tcp_offset_m: [0.0, 0.0, 0.240]  # the cell's TCP (tool.yaml: the STOCK 2F-140's closed fingertips), from the flange
+                                   # (tool0) along z. It stays: cam2's calibration and every recording use it. Our
+                                   # pink fingertips end 32 mm further: gripper.pink_fingers.fingertip_from_tool0_m
 
 gripper:
   model: robotiq_2f140
   open_width_m: 0.1384     # PR #1 / PR #2 (POS 0); gripper value 0 = open .. 1 = closed between these widths
   closed_width_m: 0.0148   # empty close (POS 228)
   coupling_m: 0.0071       # flange face to the 2F-140's base face. tool.xacro guesses 0.011 (TO MEASURE) with its tips
-                           # at 0.232; Robotiq's model reaches 0.2329 closed, so 0.0071 puts the closed pad ends at the
-                           # ruler-measured 0.240 TCP (make_urdf.py and the tests check this)
+                           # at 0.232; Robotiq's model reaches 0.2329 closed, so 0.0071 puts the closed STOCK pad ends
+                           # at the 0.240 TCP (make_urdf.py and the tests check this; the stock pads are not drawn)
   yaw_deg: 0               # about tool z: 0 = fingers close along tool0 x (tool.xacro; cam2 images agree)
   urdf_finger_joint: finger_joint   # the driven joint in sim/assets/ur12e_2f140.urdf (0 open .. 0.7 closed), mimics
   envelope:                # tool.xacro's boxes, for clearance checks (gripper frame: z from the base face)
     body_diameter_m: 0.085
     body_height_m: 0.115
-    tip_z_m: 0.232
+    tip_z_m: 0.232         # the STOCK 2F-140's tips (unused; ours: pink_fingers below)
     fingers_open_x_m: 0.220
     fingers_y_m: 0.045
+  pink_fingers:            # OURS (2026-12-12), in place of each stock pad: an aluminium block, then a soft pink tapered
+                           # finger. forgis/tool.py holds these numbers for the real cell (tests/test_fingertips.py
+                           # checks every one against it); a finger's sizes are for the closed gripper, from the axis.
+                           # NOTE: the real 2F-140 likely sits 15-20 mm further from the flange than coupling_m puts it
+                           # (photos, and validate_cam2 fits best at coupling 0.022-0.027): measure, then refit
+    fingertip_from_tool0_m: 0.272   # closed pink tips' ends from the flange: 32 mm past the TCP (+-3 mm)
+    length_m: 0.068                 # pink part, the block's underside to the tip (ruler photos 64-70 mm)
+    top_outer_m: 0.022              # its outer face from the tool axis at the top ...
+    tip_outer_m: 0.005              # ... tapering to this at the tip (its inner face on the axis: closed, they meet)
+    width_m: 0.020                  # across the closing direction (tool y): a GUESS, calipers
+    rgb: [0.96, 0.42, 0.66]
+    block:                          # aluminium, bolted where the stock pad went, on top of the pink finger
+      thickness_m: 0.010            # along tool z
+      inner_m: 0.007                # inner end from the tool axis
+      outer_m: 0.044                # outer face: an UPPER bound (photos 36-40 mm; forgis/tool.py FINGER_BLOCK_OUTER_M,
+                                    # touch_off.py uses its lower bound FINGER_BLOCK_OUTER_MIN_M 0.035)
+      width_m: 0.027                # across (tool y): a GUESS
+      rgb: [0.72, 0.74, 0.77]
 
 cameras:
   cam2:                    # wrist camera (Lucid PHX032S-C + fisheye lens), calibrated 2026-12-12
@@ -63,7 +84,9 @@ cameras:
     look_at: [-0.15, 0.70, 0.00]
 
 table:
-  top_z: 0.0035            # base frame; ChArUco board top at +3.5..3.8 mm near (x -0.16, y 0.86) (cam2.json _about)
+  top_z: -0.019            # base frame; scripts/board_plane.py (cam2 photos of the ChArUco board, 2026-12-12 13:45):
+                           # -19.1 mm, tilt 0.07 deg (config/floor.json table_plane_abc). It was +3.5 mm before the
+                           # table was lowered; the bins' x/y/yaw below are from before that: re-measure them
   # the white top seen in cam2 at home (twin_ref/cam2_now.jpg, 2026-12-12): x -0.60..+0.60, far edge y ~1.01;
   # the near edge (robot side) is out of view, assumed y 0.20. ROUGH: only the area around the bins matters
   size_m: [1.20, 0.81]
@@ -71,7 +94,7 @@ table:
   rgb: [0.93, 0.93, 0.92]  # white
 
 room:                      # backdrop for the renderers only (cam2 sees the floor around the table): rough
-  floor_z: -0.7365         # ~0.74 m below the table top (a GUESS)
+  floor_z: -0.7365         # ~0.74 m below the table top when it was at +3.5 mm (a GUESS; ~0.72 m now)
   floor_rgb: [0.80, 0.74, 0.62]   # beige floor in the real cam2 images
   background_rgb: [0.85, 0.85, 0.83]
 
@@ -166,9 +189,10 @@ episode:
   fps: 15                  # PR #1 / the cell's dataset rate
   image_size: {cam2: [640, 480], cam1: [640, 480]}   # episodes' video size (cam2.json _about); check a real info.json
   video_keys: {cam2: wrist, cam1: front}              # PR #1's VIDEO_NAMES
-  hover_height_m: [0.07, 0.15]   # the TCP (fingertip ends, closed) above the target block's top, NOT the camera:
-                                 # cam2 is 0.164 m behind the TCP, so it is then 0.23-0.31 m above the block (its
-                                 # calibrated range); a camera 7 cm above would put the fingertips into the block
+  hover_height_m: [0.07, 0.15]   # the TCP (0.240, NOT our pink fingertips: those are 32 mm lower, 0.038-0.118 above
+                                 # it) above the target block's top, NOT the camera: cam2 is 0.164 m behind the TCP,
+                                 # so it is then 0.23-0.31 m above the block (its calibrated range); a camera 7 cm
+                                 # above would put the fingertips into the block
   hover_hold_s: 1.0
   hover_xy_jitter_m: 0.01        # where over the block the TCP stops
   hover_yaw_jitter_deg: 20       # tool yaw at the hover, about the block's long axis or the bin's axis
@@ -180,7 +204,8 @@ episode:
   max_joint_accel_rad_s2: 1.0    # every move is min-jerk and at least 0.5 s
   max_tcp_accel_m_s2: 0.5
   max_duration_s: 10             # the real stage 1 gives up after 8-10 s: longer episodes run faster (<= servo cap)
-  rim_clearance_m: 0.03          # TCP stays this far above the source bin's rim until the hover
+  rim_clearance_m: 0.03          # the pink fingertips (32 mm under the TCP) stay this far above the source bin's rim
+                                 # until the hover
   pre_hover_extra_m: [0.0, 0.04] # the approach ends this much above the hover (at least rim + clearance), then down
   approach_interp: {joint: 0.5, cartesian: 0.5}   # move_j-like or move_l-like approach, by weight
   gripper_clearance_m: 0.01      # the 2F-140's surface keeps this far from bins, blocks and the table every frame

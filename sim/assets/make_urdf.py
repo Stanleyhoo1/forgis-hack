@@ -1,5 +1,8 @@
-"""Write sim/assets/ur12e_2f140.urdf: the UR12e_2 arm (its factory calibration), the 2F-140 and cam2, for rendering
-and Isaac Sim. Joint frames come from sim.twin.model (the same numbers as its FK), meshes from third_party/.
+"""Write sim/assets/ur12e_2f140.urdf: the UR12e_2 arm (its factory calibration), the 2F-140 with our pink fingers and
+cam2, for rendering and Isaac Sim. Joint frames come from sim.twin.model (the same numbers as its FK), meshes from
+third_party/; the pink fingers' mesh (sim/assets/pink_finger.stl, a tapered block) is written here too, from cell.yaml
+gripper.pink_fingers. The stock pads are not drawn (their link frames stay); the 2F-140's own links keep Robotiq's
+collision meshes.
 
     cd /home/yubow/forgis-hack && sim/.venv/bin/python sim/assets/make_urdf.py [--config sim/cell.yaml] [--out PATH]
 
@@ -125,12 +128,37 @@ def build_joints(robot: M.Ur12e) -> list[M.Joint]:
     js.append(fixed("wrist_3-flange", "wrist_3_link", "flange", robot.wrist3_T_flange))
     js.append(fixed("flange-tool0", "flange", "tool0", robot.flange_T_tool0))
     js.append(fixed("tool0-tcp", "tool0", "tcp", robot.tool0_T_tcp))
+    js.append(fixed("tool0-fingertips", "tool0", "fingertips", robot.tool0_T_fingertips))   # the pink tips' ends
     js.append(fixed("tool0-gripper", "tool0", "gripper", robot.tool0_T_gripper))
     js.append(fixed("gripper-robotiq", "gripper", "robotiq_arg2f_base_link", robot.gripper_T_robotiq))
     js += robot.gripper_joints
     for cam, T in robot.tool0_T_camera.items():
         js.append(fixed(f"tool0-{cam}_optical", "tool0", f"{cam}_optical", T))
     return js
+
+
+PINK_MESH = "pink_finger.stl"
+
+
+def pink_finger_stl(vertices: np.ndarray) -> str:
+    """ASCII STL of the pink finger's 8 corners (model.Ur12e._pink_geometry order: z top/tip, x inner/outer, y -/+):
+    6 quads, 12 triangles, outward normals. Deterministic, so the file only changes with cell.yaml."""
+    v = np.asarray(vertices, float)
+    quads = ((0, 1, 3, 2), (4, 5, 7, 6), (0, 1, 5, 4), (2, 3, 7, 6), (0, 2, 6, 4), (1, 3, 7, 5))
+    c = v.mean(axis=0)
+    out = ["solid pink_finger\n"]
+    for q in quads:
+        for tri in ((q[0], q[1], q[2]), (q[0], q[2], q[3])):
+            a, b, d = (v[i] for i in tri)
+            n = np.cross(b - a, d - a)
+            if n @ (a - c) < 0:
+                b, d, n = d, b, -n
+            n = n / (np.linalg.norm(n) or 1.0)
+            out.append(f"  facet normal {_vec(np.round(n, 12) + 0.0)}\n    outer loop\n")
+            out += [f"      vertex {_vec(np.round(p, 12) + 0.0)}\n" for p in (a, b, d)]
+            out.append("    endloop\n  endfacet\n")
+    out.append("endsolid pink_finger\n")
+    return "".join(out)
 
 
 def build_urdf(cfg: dict) -> str:
@@ -155,9 +183,22 @@ def build_urdf(cfg: dict) -> str:
                        + _inertial(mass, (0, 0, 0), 0.03))
     pad = _vec(M.PAD_SIZE)
     for side in ("left", "right"):
-        links[f"{side}_inner_finger_pad"] = (
-            f'<visual>{_origin()}<geometry><box size="{pad}"/></geometry>{_material((0.9, 0.9, 0.9, 1))}</visual>'
-            f'<collision>{_origin()}<geometry><box size="{pad}"/></geometry></collision>' + _inertial(0.005, r=0.02))
+        if robot.pink is None:  # the stock pads
+            links[f"{side}_inner_finger_pad"] = (
+                f'<visual>{_origin()}<geometry><box size="{pad}"/></geometry>{_material((0.9, 0.9, 0.9, 1))}'
+                f'</visual><collision>{_origin()}<geometry><box size="{pad}"/></geometry></collision>'
+                + _inertial(0.005, r=0.02))
+            continue
+        pk = robot.pink
+        box = _vec(pk["block_size"])
+        links[f"{side}_finger_block"] = (
+            f'<visual>{_origin()}<geometry><box size="{box}"/></geometry>{_material((*pk["block_rgb"], 1))}'
+            f'</visual><collision>{_origin()}<geometry><box size="{box}"/></geometry></collision>'
+            + _inertial(0.01, r=0.02))
+        links[f"{side}_pink_finger"] = (
+            f'<visual>{_origin()}<geometry><mesh filename="{PINK_MESH}"/></geometry>{_material((*pk["pink_rgb"], 1))}'
+            f'</visual><collision>{_origin()}<geometry><mesh filename="{PINK_MESH}"/></geometry></collision>'
+            + _inertial(0.01, tuple(pk["pink_vertices"].mean(axis=0)), 0.02))
     for cam in robot.tool0_T_camera:
         # the camera body (a Lucid PHX032S-C is ~29 mm square) and lens, behind the optical centre
         links[f"{cam}_optical"] = (
@@ -187,10 +228,17 @@ def main() -> None:
     cfg = M.load_config(a.config)
     Path(a.out).write_text(build_urdf(cfg))
     robot = M.Ur12e(cfg)
-    reach = robot.fingertip_reach(1.0)
     print(f"wrote {a.out}")
-    print(f"closed fingertip ends at {reach * 1000:.1f} mm from the flange; TCP {robot.tcp_offset[2] * 1000:.1f} mm "
-          f"({'OK' if abs(reach - robot.tcp_offset[2]) < 0.001 else 'MISMATCH: adjust gripper.coupling_m'})")
+    if robot.pink is not None:
+        stl = Path(a.out).parent / PINK_MESH
+        stl.write_text(pink_finger_stl(robot.pink["pink_vertices"]))
+        print(f"wrote {stl}")
+    pad = robot.pad_reach(1.0)
+    print(f"closed stock pad ends at {pad * 1000:.1f} mm from the flange; TCP {robot.tcp_offset[2] * 1000:.1f} mm "
+          f"({'OK' if abs(pad - robot.tcp_offset[2]) < 0.001 else 'MISMATCH: adjust gripper.coupling_m'})")
+    reach = robot.fingertip_reach(1.0)
+    print(f"closed pink fingertips at {reach * 1000:.1f} mm from the flange "
+          f"({'OK' if abs(reach - robot.fingertip_offset) < 0.001 else 'MISMATCH'})")
 
 
 if __name__ == "__main__":
