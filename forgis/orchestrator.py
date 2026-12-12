@@ -1043,7 +1043,9 @@ class LiveCellPolicyRunner:
                     if disp >= 0.05 and chunk_speed < self.still_rad_s:
                         still_since = still_since or time.monotonic()
                         if time.monotonic() - still_since >= self.still_hold_s:
-                            done, why = self._stage1_done(obs, prompt)
+                            # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
+                            done, why = self._stage1_done(self._observe_for_policy()[0] if self.stop_and_go else obs,
+                                                          prompt)
                             if not done:
                                 still_since = None  # a pause on the way: keep servoing
                                 time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))

@@ -248,3 +248,38 @@ def test_stop_and_go_pause_ignores_targets_it_never_sends():
                stop_and_go_settle_s=0.0, still_hold_s=0.05)
     res = r.run_stage1(PROMPT, threading.Event())
     assert res.ok, res.reason
+
+
+def test_stop_and_go_hover_handover_judges_the_settled_pose():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"obs": 0, "policy": 0, "at_check": None}
+
+    def approach_then_hover(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["policy"] <= 8:
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        return out, 0.0
+
+    def check(_frame, _prompt):
+        n["at_check"] = (n["obs"], n["policy"])
+        return True, "centred"
+
+    r = runner(cell, approach_then_hover, stage1_timeout_s=30.0, stop_and_go=True, stop_and_go_settle_s=0.0,
+               still_hold_s=0.05, stage1_handover="hover", hover_check=check, hover_tcp_z_m=(0.0, 1.0))
+    observe = r._observe_for_policy
+
+    def counted():
+        n["obs"] += 1
+        return observe()
+
+    r._observe_for_policy = counted
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert res.ok, res.reason
+    obs_n, policy_n = n["at_check"]
+    assert obs_n == policy_n + 1  # a fresh observation after the last chunk, not the one the chunk was planned from
