@@ -112,3 +112,48 @@ def test_homes_before_every_learned_stage1():
         orch.wait(timeout=5.0)
         assert orch.snapshot()["kit"]["placed"] == {"blue": 2, "black": 2, "beige": 1}
         assert Homing.homes == homes
+
+
+def _orch(fallback, runner=None):
+    script = [InspectionVerdict("blue", True, 0.96, face="open")] * 5
+    return KittingOrchestrator(runner=runner or DryRunPolicyRunner(step_delay_s=0.0), fallback_runner=fallback,
+                               inspector=MockInspector(script=script, delay_s=0.0), stage1_mode="learned",
+                               stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
+
+
+def test_homing_stops_servo_first_and_a_refusal_ends_the_run_without_estop():
+    from forgis.cell import MoveRefused
+
+    calls = []
+
+    class Runner(DryRunPolicyRunner):
+        def _safe_servo_stop(self):
+            calls.append("servo_stop")
+
+    class Refusing(DryRunPolicyRunner):
+        def go_home(self, *a, **k):
+            calls.append("go_home")
+            raise MoveRefused("the arm is 'servo', not 'ready'")
+
+    orch = _orch(Refusing(step_delay_s=0.0), Runner(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    snap = orch.snapshot()
+    assert calls == ["servo_stop", "go_home"]
+    assert snap["stage"] == "error" and "Homing before learned stage 1 failed" in snap["status_message"]
+    assert not orch._estop_latched.is_set()
+
+
+def test_soft_stop_during_homing_stops_without_estop():
+    from forgis.cell import StopRequested
+
+    class Stopping(DryRunPolicyRunner):
+        def go_home(self, *a, **k):
+            orch._stop_event.set()
+            raise StopRequested("stop requested before the joint move")
+
+    orch = _orch(Stopping(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert orch.snapshot()["stage"] == "stopped"
+    assert not orch._estop_latched.is_set()

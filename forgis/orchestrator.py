@@ -1626,7 +1626,17 @@ class KittingOrchestrator:
                 if self.stage1_mode == "learned" and (cycle > 1 or not self.auto_home_on_start):
                     # run 2's demos all start near home; a learned stage 1 from anywhere else is off its data
                     self._set_state(Stage.HOMING, f"Cycle {cycle}: homing before learned stage 1...", "", "")
-                    self._call_go_home(self.fallback_runner)
+                    servo_stop = getattr(self.runner, "_safe_servo_stop", None)
+                    if callable(servo_stop):
+                        servo_stop()  # a skipped block leaves stage 1's hover servo running; go_home needs 'ready'
+                    try:
+                        self._call_go_home(self.fallback_runner)
+                    except Exception as exc:
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
+                        else:
+                            self._set_state(Stage.ERROR, f"Homing before learned stage 1 failed: {exc}", "", "")
+                        return
                     if self._stop_event.is_set() or self._estop_latched.is_set():
                         self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
                         return
