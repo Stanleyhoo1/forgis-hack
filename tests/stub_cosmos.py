@@ -45,7 +45,7 @@ def main() -> int:
     if os.environ.get("STUB_CALLS"):
         with open(os.environ["STUB_CALLS"], "a") as f:
             f.write(json.dumps({"argv": sys.argv[1:], "names": [s["name"] for s in samples],
-                                "cuda": os.environ.get("CUDA_VISIBLE_DEVICES")}) + "\n")
+                                "cuda": os.environ.get("CUDA_VISIBLE_DEVICES"), "pid": os.getpid()}) + "\n")
     out = Path(args.o)
     out.mkdir(parents=True, exist_ok=True)
     time.sleep(float(os.environ.get("STUB_LOAD_S", "0")))

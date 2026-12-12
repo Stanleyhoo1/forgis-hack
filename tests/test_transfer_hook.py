@@ -226,6 +226,19 @@ def test_dry_run_and_cosmos_command(env, capsys):
         t.Settings(model="edge/distilled", control="depth", cosmos_cmd=["x"]).check()
 
 
+def test_timeout_keeps_what_came_back_and_stops_cosmos(env, monkeypatch):
+    src = make_dataset(env / "ds")
+    monkeypatch.setenv("STUB_SLEEP", "2")  # 4 clips of 2 s each, 3 s allowed: 1 back, 1 cut short, 2 never started
+    work = env / "work"
+    work.mkdir()
+    os.symlink(src, work / "dataset")
+    assert t.main(["run", "--work", str(work), "--cosmos-cmd", STUB, "--max-chunks", "all", "--timeout-s", "3"]) == 0
+    report = json.loads((work / "pipeline_status.json").read_text())["transfer"]
+    assert report["ok"] == 1 and report["timeout"] == 3 and report["episodes"] == 1
+    with pytest.raises(ProcessLookupError):  # the stub was killed, not left running
+        os.kill(calls(env)[-1]["pid"], 0)
+
+
 def test_gpus_run_one_process_each(env):
     src = make_dataset(env / "ds")
     assert run("--dataset", str(src), "--out", str(env / "aug"), "--max-chunks", "all", "--gpus", "2") == 0
@@ -274,9 +287,14 @@ def test_decision_rule():
     b = {"s_per_chunk": 78.5, "startup_s": 60.0, "gpus": 1, "model": "edge/distilled", "guardrails": True,
          "cameras": ["cam2"], "chunk_frames": 93, "dataset": {"episodes": 300, "frames": 90000, "generations_all": 968}}
     text = t.decision(b, 3.5, 50)
-    assert "all 968 cam2 chunks of this dataset's 300 episodes would take 21.1 h" in text
-    assert "a 3.5 h window fits 159 chunks" in text and "GO with TRANSFER_MAX_CHUNKS=159" in text
+    assert "all 968 cam2 chunks of this dataset's 300 episodes would take 21.1 h (3.2 chunks per episode)" in text
+    assert "a 3.5 h window fits 159 chunks (~49 whole episodes" in text and "GO with TRANSFER_MAX_CHUNKS=159" in text
     assert "50 chunks take 1.11 h" in text
+    small = b | {"dataset": {"episodes": 20, "frames": 6000, "generations_all": 64}}  # a bench at 20:00
+    assert "GO: Transfer every window" in t.decision(small, 3.5, 50)
+    projected = t.decision(small, 3.5, 50, plan_episodes=300)  # 300 episodes at the cutoff: 960 chunks
+    assert "For 300 episodes at the cutoff (~960 chunks) that is 20.9 h" in projected
+    assert "GO with TRANSFER_MAX_CHUNKS=159" in projected
     assert "NO-GO" in t.decision(b | {"s_per_chunk": 300.0}, 3.5, 50)
     assert "GO with TRANSFER_MAX_CHUNKS=318" in t.decision(b | {"gpus": 2}, 3.5, 50)
 

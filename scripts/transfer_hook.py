@@ -44,6 +44,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -487,7 +488,11 @@ def run_cosmos(jobs: list[Job], ds: Dataset, work: Path, s: Settings, dry_run: b
                 print(f"transfer: attempt {attempt}, GPU slot {i}: {len(part)} clip(s), log {log}", flush=True)
             if dry_run:
                 break
-            timed_out = wait(procs, deadline, results)
+            try:
+                timed_out = wait(procs, deadline, results)
+            except BaseException:  # Ctrl-C / SIGTERM: never leave a 65 GB Cosmos process behind on the GPU
+                kill_all(procs)
+                raise
             progress = harvest(procs, results, ds, ready, timed_out)
             report["rounds"].append({"attempt": attempt, "clips": len(pending), "progress": progress,
                                      "exit_codes": [p.returncode for p, *_ in procs], "timed_out": timed_out})
@@ -502,6 +507,25 @@ def run_cosmos(jobs: list[Job], ds: Dataset, work: Path, s: Settings, dry_run: b
     return report
 
 
+def kill_all(procs: list) -> None:
+    """Stop the Cosmos processes (their whole process groups): SIGTERM, then SIGKILL after 30 s."""
+    for p, *_ in procs:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                p.terminate()
+    for p, *_ in procs:
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            p.wait()
+
+
 def wait(procs: list, deadline: float | None, results: dict) -> bool:
     """Wait for the processes, printing each finished clip; kill them all at the deadline. True if it was hit."""
     seen = set()
@@ -513,17 +537,7 @@ def wait(procs: list, deadline: float | None, results: dict) -> bool:
                     seen.add(r.job.name)
                     print(f"transfer: {len(seen)}/{total} clips back ({r.job.name})", flush=True)
         if deadline and time.monotonic() > deadline:
-            for p, *_ in procs:
-                if p.poll() is None:
-                    try:
-                        os.killpg(p.pid, 15)
-                    except OSError:
-                        p.terminate()
-            for p, *_ in procs:
-                try:
-                    p.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    p.kill()
+            kill_all(procs)
             return True
         time.sleep(1.0)
     return False
@@ -552,12 +566,17 @@ def harvest(procs: list, results: dict, ds: Dataset, ready: Path, timed_out: boo
                 dst = ready / f"{r.job.key}.mp4"
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 r.raw = raw
-                if normalise(raw, r.job.window.length, ds.fps, (w, h), dst):
+                try:
+                    good = normalise(raw, r.job.window.length, ds.fps, (w, h), dst)
+                except (OSError, subprocess.CalledProcessError) as e:
+                    good = False
+                    print(f"transfer: {r.job.name}: re-encoding the output failed: {e}", file=sys.stderr)
+                if good:
                     r.state = "ok"
                 else:
                     r.state, r.error = "failed", f"output is not {r.job.window.length} decodable frames"
                 progress += 1
-            elif r.job.name in begun and (not crashed or r.job.name == culprit):
+            elif r.job.name in begun and not timed_out and (not crashed or r.job.name == culprit):
                 # finished without a video (a guardrail block; Cosmos goes on with keep_going) or the one it died on
                 r.state = "failed"
                 r.error = (f"Cosmos exited {proc.returncode} on this clip (see {log.name})" if crashed
@@ -600,18 +619,24 @@ def assemble(ds: Dataset, chosen: list[Window], cameras: list[str], prompts: dic
         rows["timestamp"] = (np.arange(n) / ds.fps).astype(np.float32)
         if "next.done" in rows:
             rows["next.done"] = np.arange(n) == n - 1
-        path = tmp / ds.info["data_path"].format(episode_chunk=chunk, episode_index=index)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        rows.to_parquet(path)
-        for cam in ds.cameras:
-            dst = tmp / ds.info["video_path"].format(episode_chunk=chunk, video_key=f"observation.images.{cam}",
-                                                     episode_index=index)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            job = next((j for j in jobs if j.cam == cam), None)
-            if job:
-                shutil.copyfile(cache / f"{job.key}.mp4", dst)
-            else:
-                cut(ds.video(w.episode, cam), w.start, w.length, dst, ds.fps, ds.size(cam))
+        written = [tmp / ds.info["data_path"].format(episode_chunk=chunk, episode_index=index)]
+        written += [tmp / ds.info["video_path"].format(episode_chunk=chunk, video_key=f"observation.images.{cam}",
+                                                       episode_index=index) for cam in ds.cameras]
+        try:
+            written[0].parent.mkdir(parents=True, exist_ok=True)
+            rows.to_parquet(written[0])
+            for cam, dst in zip(ds.cameras, written[1:]):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                job = next((j for j in jobs if j.cam == cam), None)
+                if job:
+                    shutil.copyfile(cache / f"{job.key}.mp4", dst)
+                else:
+                    cut(ds.video(w.episode, cam), w.start, w.length, dst, ds.fps, ds.size(cam))
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print(f"transfer: skipped {w.tag}: {type(e).__name__}: {e}", file=sys.stderr)
+            for f in written:
+                f.unlink(missing_ok=True)
+            continue
         episodes.append({"episode_index": index, "tasks": [w.task], "length": n,
                          "source": f"{w.source}+transfer[{w.start}:{w.start + n}]", "synthetic": True,
                          "generator": f"cosmos-transfer2.5 {s.model} {s.control}", "transferred": cameras,
@@ -822,9 +847,12 @@ def pick_bench(all_windows: list[Window], n: int, s: Settings) -> list[Window]:
     return out[:n]
 
 
-def decision(b: dict, window_h: float, target: int) -> str:
+def decision(b: dict, window_h: float, target: int, plan_episodes: int | None = None) -> str:
+    """The 22:00 paragraph: what this speed buys overnight, and the plan's rule. plan_episodes: dataset episodes
+    expected at the cutoff (each recorded cycle is 2 dataset episodes after the stage split)."""
     per, start = b["s_per_chunk"], b["startup_s"] or 0.0
     gpus, total = b["gpus"], b["dataset"]["generations_all"]
+    per_episode = total / max(1, b["dataset"]["episodes"])  # chunks per dataset episode, all chosen cameras
     if not per:
         return ("No clip came back, so there is no timing: Transfer stays 'explored' unless the failure "
                 "(see failures and the cosmos_*.log) is fixed and the bench rerun before 22:00.")
@@ -833,14 +861,22 @@ def decision(b: dict, window_h: float, target: int) -> str:
     target_h = (start + math.ceil(target / gpus) * per) / 3600
     frames = b["dataset"]["frames"] or 1
     share = min(1.0, fit * b["chunk_frames"] / (frames * max(1, len(b["cameras"]))))
+    planned = ""
+    if plan_episodes:
+        plan_total = math.ceil(plan_episodes * per_episode)
+        all_h = (start + math.ceil(plan_total / gpus) * per) / 3600
+        planned = f" For {plan_episodes} episodes at the cutoff (~{plan_total} chunks) that is {all_h:.1f} h."
+        total = plan_total
     verdict = ("GO: Transfer every window" if all_h <= window_h else
                f"GO with TRANSFER_MAX_CHUNKS={min(fit, total)}" if fit >= target else
                "NO-GO for training: keep the bench clips as an 'explored' artefact")
     return (f"At {per:.1f} s per {b['chunk_frames']}-frame chunk (start-up {start:.0f} s, {gpus} GPU"
             f"{'s' if gpus > 1 else ''}, model {b['model']}, guardrails {'on' if b['guardrails'] else 'off'}), "
             f"all {total} {'+'.join(b['cameras'])} chunks of this dataset's {b['dataset']['episodes']} episodes would "
-            f"take {all_h:.1f} h; {target} chunks take {target_h:.2f} h; a {window_h:g} h window fits {fit} chunks "
-            f"(~{share:.0%} of the frames of the chosen cameras). Rule (PLAN.md 7.3/9.1): GO if at least {target} "
+            f"take {(start + math.ceil(b['dataset']['generations_all'] / gpus) * per) / 3600:.1f} h ("
+            f"{per_episode:.1f} chunks per episode).{planned} {target} chunks take {target_h:.2f} h; a {window_h:g} h "
+            f"window fits {fit} chunks (~{fit / per_episode:.0f} whole episodes, ~{share:.0%} of the frames of the "
+            f"chosen cameras in this dataset). Rule (PLAN.md 7.3/9.1): GO if at least {target} "
             f"chunks fit before 03:30 on a GPU that is not training or serving, AND the previews keep every block's "
             f"shape and colour. Verdict on timing alone: {verdict}.")
 
@@ -911,7 +947,8 @@ def cmd_bench(args) -> int:
                     "windows": len(every), "generations_all": gens_all},
         "rounds": report["rounds"], "commands": report["commands"],
     }
-    b["decision"] = decision(b, args.window_h, args.target)
+    b["plan_episodes"] = args.plan_episodes
+    b["decision"] = decision(b, args.window_h, args.target, args.plan_episodes)
     store(report["results"], work / "ready", out / "cache")
     written = assemble(ds, picks, s.cameras, prompts, s, out / "cache", out / "dataset")
     b["dataset_written"] = written | {"path": str(out / "dataset") if written["episodes"] else None}
@@ -946,6 +983,11 @@ def cmd_plan(args) -> int:
                       "new_generations": len(jobs), "hours_all_at_s_per_chunk": round(len(every) * len(s.cameras) * per / 3600, 2),
                       "hours_chosen_at_s_per_chunk": round(len(jobs) * per / 3600, 2), "s_per_chunk": per}, indent=2))
     return 0
+
+
+def interrupted(signum, frame):
+    """SIGTERM (kill, `timeout`) unwinds like Ctrl-C, so the Cosmos processes are stopped too (see kill_all)."""
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
 def main(argv=None) -> int:
@@ -988,15 +1030,23 @@ def main(argv=None) -> int:
     p.add_argument("--dataset", required=True, help="a LeRobot dataset or a pipeline.sh work dir")
     p.add_argument("--out", required=True)
     p.add_argument("--n", type=int, default=1, help="windows to time (each one 93-frame chunk per camera)")
-    p.add_argument("--window-h", type=float, default=3.5, help="hours available overnight (default 3.5: ~23:45-03:15)")
+    p.add_argument("--window-h", type=float, default=3.0,
+                   help="hours Transfer can run overnight (default 3: cutoff dataset ready ~00:00, copied back by 03:15)")
     p.add_argument("--target", type=int, default=50, help="chunks the plan wants (PLAN.md 9.1: ~50)")
+    p.add_argument("--plan-episodes", type=int, help="dataset episodes expected at the 23:15 cutoff (2 per cycle: "
+                   "150 cycles -> 300) to project the full run")
     p.add_argument("--force", action="store_true", help="run even if the GPU looks busy")
     p = sub.add_parser("plan", parents=[common], help="count windows and cost without running anything")
     p.add_argument("--dataset", required=True)
     p.add_argument("--s-per-chunk", type=float, default=78.5, help="for the estimate (docs: 78.5 s, RTX PRO 6000, distilled)")
     args = parser.parse_args(argv)
-    return {"run": cmd_run, "bench": cmd_bench, "plan": cmd_plan}[args.cmd](args)
+    try:
+        return {"run": cmd_run, "bench": cmd_bench, "plan": cmd_plan}[args.cmd](args)
+    except KeyboardInterrupt as e:
+        print(f"transfer: interrupted ({e or 'Ctrl-C'}); Cosmos stopped, nothing written", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
     sys.exit(main())

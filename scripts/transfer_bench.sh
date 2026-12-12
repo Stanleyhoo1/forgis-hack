@@ -8,8 +8,9 @@
 # Times --n windows of 93 frames (default 1; one Cosmos generation per camera, cam2 by default) in one Cosmos run,
 # samples GPU memory, and writes <out>/bench.json, <out>/decision.txt ("at this speed, X chunks in Y hours"),
 # <out>/preview/*_input_vs_transfer.mp4 (look at them: do the blocks keep their colours?) and <out>/dataset (the
-# augmented episodes, same LeRobot layout). Default out: ./transfer_bench/<date-time>.
-# Options: --window-h 3.5 (hours available overnight), --target 50 (chunks the plan wants), --dry-run, --force,
+# augmented episodes, same LeRobot layout). Default out: ${DATA_ROOT:-$HOME}/transfer_bench/<date-time>.
+# Options: --window-h 3 (hours Transfer can run overnight), --target 50 (chunks the plan wants), --plan-episodes
+# 300 (dataset episodes at the 23:15 cutoff: 2 per cycle) to project the night, --dry-run, --force,
 # --cameras cam1,cam2, --gpus N, --no-guardrails (read the licence note in --help first).
 set -euo pipefail
 DATA=${1:?dataset folder (meta/info.json) or pipeline.sh work dir}; shift
@@ -24,5 +25,5 @@ if [ -z "${PY:-}" ]; then  # as pipeline.sh
   fi
 fi
 OUT=()
-[[ " $* " == *" --out "* ]] || OUT=(--out "$PWD/transfer_bench/$(date +%Y%m%d-%H%M%S)")
+[[ " $* " == *" --out "* ]] || OUT=(--out "${DATA_ROOT:-$HOME}/transfer_bench/$(date +%Y%m%d-%H%M%S)")
 exec "$PY" "$REPO/scripts/transfer_hook.py" bench --dataset "$DATA" "${OUT[@]}" "$@"
