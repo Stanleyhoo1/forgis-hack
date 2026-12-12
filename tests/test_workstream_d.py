@@ -590,7 +590,8 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, gripper_calib=gc_real, dry_run_motions=False)
             self.assertLess(fb_low.workspace.z_min, -0.09)
             gz_low = fb_low.safe_grasp_z_m(-0.2, 0.6, width_mm=6.0)
-            self.assertAlmostEqual(gz_low, -0.073 + FINGERTIP_BELOW_TCP_M, places=3)   # pink tips 2 mm over the floor
+            self.assertAlmostEqual(gz_low, -0.075 + fb_low.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M,
+                                   places=3)   # pink tips min_floor_clearance_m over the floor
 
             # 4. Exact touch_off.py gripper schema (distinct command_m vs reading_m + delta_w_m + delta_by_reading)
             grip_p = Path(td) / "gripper.json"
