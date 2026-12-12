@@ -462,7 +462,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip), views, size)
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
-              "gripper_commands": 0, "servo_actions": 0, "stage1_fallback": 0, "skipped": []}
+              "gripper_commands": 0, "servo_actions": 0, "stage1_fallback": 0, "stage1_only": 0, "skipped": []}
     for folder in folders:
         try:
             steps = read(folder, fps)
@@ -497,12 +497,20 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         state = np.column_stack([steps["joints"], g])
         action = np.column_stack([next_joints, g_next])
         stage1_prompt, stage2_prompt = task_prompts(info.get("task"))
-        task = stage2_task or stage2_prompt or "pick the terminal block and place it"
-        first_task = stage1_prompt or stage1_task
-        log = skill_log(folder, info, skill_logs) if split else []
+        log = skill_log(folder, info, skill_logs)
         stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
+        logged1 = [entry["prompt"] for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
+        # a stage-1-only demo (task JSON with "stage1" and no "stage2", no stage-2 skill): one segment, its own prompt
+        only1 = (stage1_prompt or (logged1 and logged1[0])) if not (stage2_prompt or stage2_task or stage2) else None
+        task = only1 or stage2_task or stage2_prompt or "pick the terminal block and place it"
+        first_task = stage1_prompt or stage1_task
         begin = int(np.searchsorted(steps["t"], skip_s))  # the first second or so: cameras settling
-        if stage2 and clock is not None:
+        if not split:
+            stage2 = []
+        if only1:
+            cuts = [(begin, len(state), only1)]
+            report["stage1_only"] += 1
+        elif stage2 and clock is not None:
             first2 = min(stage2, key=lambda entry: entry["start"])
             # stage 1 ends with the last row whose action (the next step) is still before stage 2 starts
             cut = int(np.searchsorted(clock + steps["t"] + 1.0 / steps["fps"], first2["start"]))
@@ -582,6 +590,7 @@ def main(argv=None) -> int:
     print(f"{report['episodes_in']} episodes in: {report['by_skill_log']} split by skill log, {report['split']} at "
           f"the inspection pause, {report['whole']} whole; gripper commands used in {report['gripper_commands']}, "
           f"servo targets in {report['servo_actions']}; "
+          f"{report['stage1_only']} stage-1-only kept whole, "
           f"{report['stage1_fallback']} stage-1 segments on the fallback prompt; "
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:

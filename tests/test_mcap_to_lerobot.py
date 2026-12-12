@@ -271,3 +271,17 @@ def test_recorded_size_trains_at_the_live_size(tmp_path):
                       interpolation=cv2.INTER_AREA)
     served = apply_view(live, view)
     assert np.abs(trained_on.astype(int) - served.astype(int)).mean() < 6.0
+
+
+def test_stage1_only_kept_whole(tmp_path, monkeypatch):
+    prompt = "approach and inspect the blue terminal block"
+    s = synthetic(task=json.dumps({"stage1": prompt, "colour": "blue"}))
+    (tmp_path / "ep").mkdir()
+    (tmp_path / "ep" / "episode.json").write_text("{}")
+    monkeypatch.setattr(m, "read", lambda folder, fps=None: s)
+    for split in (True, False):
+        out = tmp_path / f"ds_{split}"
+        report = m.convert([tmp_path / "ep"], out, split=split)
+        assert report["stage1_only"] == 1 and report["written"] == 1 and report["split"] == 0
+        tasks = [json.loads(line)["task"] for line in (out / "meta" / "tasks.jsonl").read_text().splitlines()]
+        assert tasks == [prompt]
