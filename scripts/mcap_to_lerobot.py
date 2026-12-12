@@ -177,7 +177,8 @@ def patch_distinct(frames: list[bytes]) -> tuple[list[bytes], int, int]:
     torn = 0
     for i, mask in enumerate(masks):
         if mask is not None and mask.any():
-            donor = min((j for j in (i - 1, i + 1) if masks[j] is not None and not (masks[j] & mask).any()),
+            copied = mask | np.r_[mask[1:], False] | np.r_[False, mask[:-1]]  # mend's one-row margin
+            donor = min((j for j in (i - 1, i + 1) if masks[j] is not None and not (masks[j] & copied).any()),
                         default=None)
             if donor is not None:
                 out[i] = mend(frames[i], frames[donor], mask)
