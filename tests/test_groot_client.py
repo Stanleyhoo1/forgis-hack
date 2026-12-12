@@ -1,0 +1,40 @@
+import threading
+
+import numpy as np
+import zmq
+
+from forgis import groot_client as g
+
+
+def fake_server(socket, seen):
+    for _ in range(2):
+        request = g.unpack(socket.recv())
+        seen.append(request)
+        if request["endpoint"] == "ping":
+            socket.send(g.pack({"status": "ok"}))
+            continue
+        state = request["data"]["observation"]["state"]["single_arm"]
+        arm = np.repeat(state, 16, axis=1) + np.arange(16, dtype=np.float32)[None, :, None] * 0.01
+        socket.send(g.pack([{"single_arm": arm, "gripper": np.full((1, 16, 1), 0.75, np.float32)}, {}]))
+
+
+def test_round_trip():
+    socket = zmq.Context.instance().socket(zmq.REP)
+    port = socket.bind_to_random_port("tcp://127.0.0.1")
+    seen = []
+    thread = threading.Thread(target=fake_server, args=(socket, seen), daemon=True)
+    thread.start()
+    policy = g.GrootPolicy("127.0.0.1", port, timeout_ms=3000, open_m=0.140, closed_m=0.0)
+    image = np.zeros((48, 64, 3), np.uint8)
+    image[..., 0] = 255  # blue in BGR
+    obs = {"position": np.arange(6) * 0.1, "gripper": 0.2, "images": {"cam1": image, "cam2": image}}
+    assert policy.ping()
+    targets, width = policy(obs, "approach and inspect the terminal block")
+    thread.join(2)
+    sent = seen[1]["data"]["observation"]
+    assert sent["video"]["front"].shape == (1, 1, 48, 64, 3) and sent["video"]["front"][0, 0, 0, 0, 2] == 255  # RGB
+    assert sent["state"]["single_arm"].dtype == np.float32 and sent["state"]["gripper"].shape == (1, 1, 1)
+    assert sent["language"][g.LANGUAGE_KEY] == [["approach and inspect the terminal block"]]
+    assert targets.shape == (16, 6) and np.allclose(targets[0], obs["position"], atol=1e-6)
+    assert abs(width - 0.035) < 1e-6
+    socket.close(linger=0)
