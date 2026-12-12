@@ -61,6 +61,7 @@ FACES = ("open", "closed")
 CANON = (160, 120)  # aligned block crop (w, h), long axis horizontal
 TPL = (80, 60)  # template size (w, h)
 CELL = 10  # template grid cell, px (8 x 6 cells)
+LOCAL_CELL = 8  # fine interior grid cell, px (10 x 7 cells, screw-head scale) for localized missing-screw / clamp defects
 NEUTRAL = (128, 128, 128)
 MAX_BLOB_ASPECT = 2.2  # a candidate blob longer than this x its width is a shadow along a wall, not a block
 SQUARE_ASPECT = 1.15  # min-area rect closer to square than this: align it in all four 90-degree turns
@@ -68,7 +69,7 @@ SPLIT_MIN_Z = 2.5  # unlabelled data: two face clusters must be at least this fa
 MIN_GOOD_PER_KEY = 3  # fewer good images than this for a colour+face -> no model for it (fail closed)
 CROP_FRAC = 0.65  # CompositeInspector's centre crop; `fit` applies the same to full frames
 TAU_MARGIN = 1.3  # tau = margin x the worst leave-one-out score of the good images (1.3: synthetic sweep) ...
-TAU_FLOOR = {"outline": 0.25, "appearance": 1.0, "features": 1.5}  # ... but never below these. Outline 0.25:
+TAU_FLOOR = {"outline": 0.25, "appearance": 1.0, "local": 1.5, "features": 1.5}  # ... but never below these. Outline 0.25:
 # 1 px of edge jitter moves a 10 px cell ~0.1, a missing foot ~0.4-0.9
 NORM_STD_FLOOR = 8.0  # grey levels: a near-uniform (closed) face isn't blown up into noise by the normalisation
 
@@ -226,9 +227,9 @@ def _align_at(bgr: np.ndarray, block: Block, cx: float, cy: float, angle: float,
     return out
 
 
-def _cells(a: np.ndarray) -> np.ndarray:
+def _cells(a: np.ndarray, cell: int = CELL) -> np.ndarray:
     h, w = a.shape
-    return a[: h // CELL * CELL, : w // CELL * CELL].reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3))
+    return a[: h // cell * cell, : w // cell * cell].reshape(h // cell, cell, w // cell, cell).mean(axis=(1, 3))
 
 
 @dataclass
@@ -247,9 +248,18 @@ class Template:
         return cls(np.mean([a.mask for a in alis], axis=0), g.mean(0), np.maximum(g.std(0), 0.35), s.mean(0),
                    np.maximum(s.std(0), 0.35))
 
+    def _align_cost(self, a: Aligned) -> float:
+        mask_l1 = float(np.mean(np.abs(a.mask - self.mask)))
+        union = np.maximum(a.mask, self.mask) > 0.5
+        if np.any(union):
+            app_l1 = float(np.mean((np.abs(a.gray - self.gray) + np.abs(a.sat - self.sat))[union]))
+        else:
+            app_l1 = 0.0
+        return mask_l1 + 0.15 * app_l1
+
     def pick(self, alis: Sequence[Aligned]) -> Aligned:
-        """The 180-degree turn whose silhouette matches the template better."""
-        return min(alis, key=lambda a: float(np.mean(np.abs(a.mask - self.mask))))
+        """The candidate rotation (0/180 or 0/90/180/270) whose silhouette + appearance match the template best."""
+        return min(alis, key=self._align_cost)
 
     def outline(self, a: Aligned) -> float:
         return float(_cells(np.abs(a.mask - self.mask)).max())
@@ -260,6 +270,18 @@ class Template:
         cov = _cells(union.astype(np.float32))
         cz = np.where(cov >= 0.3, _cells(z) / np.maximum(cov, 1e-6), 0.0)
         return float(np.mean(np.sort(cz.ravel())[-2:]))  # the two worst cells
+
+    def local_defect(self, a: Aligned) -> float:
+        """Worst screw-scale (8x8 px) cell strictly inside the eroded silhouette: catches a single missing screw or
+        clamp without being diluted by 10x10 top-2 averaging, while ignoring silhouette-boundary alignment jitter."""
+        union = (np.maximum(a.mask, self.mask) > 0.5).astype(np.uint8)
+        inner = cv2.erode(union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+        if not np.any(inner):
+            return 0.0
+        z = np.maximum(np.abs(a.gray - self.gray) / self.gray_std, np.abs(a.sat - self.sat) / self.sat_std) * inner
+        cov = _cells(inner.astype(np.float32), LOCAL_CELL)
+        cz = np.where(cov >= 0.6, _cells(z, LOCAL_CELL) / np.maximum(cov, 1e-6), 0.0)
+        return float(cz.max())
 
     def to_json(self) -> dict[str, Any]:
         return {k: np.round(getattr(self, k), 3).tolist() for k in self.FIELDS}
@@ -306,12 +328,25 @@ class InspectorModel:
         return key in self.templates
 
     def scores(self, key: str, alis: Sequence[Aligned]) -> dict[str, float]:
-        """Each score divided by its tau: 1.0 = at the threshold."""
+        """Each score divided by its tau: 1.0 = at the threshold; keeps the best-matching rotation."""
         tpl, tau = self.templates[key], self.data["keys"][key]["tau"]
-        a = tpl.pick(alis)
-        return {"outline": tpl.outline(a) / tau["outline"],
+        has_local = "local" in tau
+        best: dict[str, float] | None = None
+        best_worst = float("inf")
+        for a in alis:
+            s = {
+                "outline": tpl.outline(a) / tau["outline"],
                 "appearance": tpl.appearance(a) / tau["appearance"],
-                "features": _feature_score(self.scorer, key, a) / tau["features"]}
+                "features": _feature_score(self.scorer, key, a) / tau["features"],
+            }
+            if has_local:
+                s["local"] = tpl.local_defect(a) / tau["local"]
+            worst = max(s.values())
+            if worst < best_worst:
+                best_worst = worst
+                best = s
+        assert best is not None
+        return best
 
 
 _cache: dict[str, Any] = {"path": None, "mtime": None, "model": None}
@@ -362,7 +397,7 @@ def inspect(bgr: np.ndarray, model: InspectorModel | None = None) -> dict[str, A
                    defect_reason=f"no fitted inspector model for {block.color}/{face} yet (fail-closed)")
         return out
     s = model.scores(key, align(bgr, block))
-    anomaly = max(s["appearance"], s["features"])
+    anomaly = max(s["appearance"], s["features"], s.get("local", 0.0))
     outline_ok = s["outline"] < 1.0
     out.update(anomaly_score=round(anomaly, 3), anomaly_threshold=1.0, outline_ok=outline_ok,
                explanation=out["explanation"] + "; " + ", ".join(f"{k} {v:.2f}" for k, v in s.items()) + " (x tau)")
@@ -432,12 +467,25 @@ def read_crop(path: Path, full_frame: bool | None = None) -> np.ndarray | None:
     return img
 
 
-def _clear_split(z: np.ndarray, lab: np.ndarray, c: np.ndarray) -> bool:
-    """A 2-means split is a real open/closed split only if both groups have >= 2 images and their centres are
-    >= SPLIT_MIN_Z apart (standardized units). Otherwise all one face: the hover log carries no face labels, and
-    splitting one face in two made fake open/closed models (Yubo's review)."""
-    return bool(min(np.count_nonzero(lab == 0), np.count_nonzero(lab == 1)) >= 2
-                and float(np.linalg.norm(c[1] - c[0])) >= SPLIT_MIN_Z)
+def _clear_split(z: np.ndarray, lab: np.ndarray, c: np.ndarray,
+                 ffs: np.ndarray | None = None, color: str | None = None) -> bool:
+    """A 2-means split is a real open/closed split only if both groups have >= 2 images, their standardized centres
+    are >= SPLIT_MIN_Z apart, AND (when raw features are supplied) the two clusters physically straddle DEFAULT_FACE
+    with a real raw edge/metal gap. Prevents noisy single-face hover logs from being split into fake open/closed."""
+    if not (min(np.count_nonzero(lab == 0), np.count_nonzero(lab == 1)) >= 2
+            and float(np.linalg.norm(c[1] - c[0])) >= SPLIT_MIN_Z):
+        return False
+    if ffs is not None and color is not None:
+        raw_closed = ffs[lab == 0].mean(0)
+        raw_open = ffs[lab == 1].mean(0)
+        default_model = InspectorModel()
+        if default_model.face(color, raw_closed)[0] != "closed":
+            return False
+        if default_model.face(color, raw_open)[0] != "open":
+            return False
+        if (raw_open[1] - raw_closed[1] < 0.04) and (raw_open[0] - raw_closed[0] < 0.03):
+            return False
+    return True
 
 
 def _two_means(z: np.ndarray, iters: int = 20) -> tuple[np.ndarray, np.ndarray]:
@@ -463,18 +511,20 @@ def _robust_max(v: Sequence[float]) -> float:
 
 def _fit_key(key: str, alis_list: list[list[Aligned]], groups: Sequence[str] | None = None
              ) -> tuple[dict[str, Any], list[float], list[float], list[float]]:
-    """Template + feature model + taus for one colour/face from its good images (both turns of each). With `groups`
+    """Template + feature model + taus for one colour/face from its good images (all turns of each). With `groups`
     (the physical block of each image) and >= 2 blocks, tau comes from leaving one BLOCK out at a time (PLAN.md
     §5.2), which sees how much good blocks differ from each other; else one image at a time."""
-    chosen = [a[0] for a in alis_list]
-    for _ in range(3):  # settle which end is which against the evolving template
+    # Align to a single sharp reference first so 0/90/180/270 deg square-block turns never blur iteration 0.
+    ref = Template.of([alis_list[0][0]])
+    chosen = [ref.pick(a) for a in alis_list]
+    for _ in range(3):  # settle which turn is which against the evolving template
         tpl = Template.of(chosen)
         chosen = [tpl.pick(a) for a in alis_list]
     tpl = Template.of(chosen)
     feats = [extract_block_features(a.crop, crop_frac=1.0) for a in chosen]
     scorer = BlockAnomalyScorer()
     scorer.fit_features(key, feats)
-    loo: dict[str, list[float]] = {"outline": [], "appearance": [], "features": []}
+    loo: dict[str, list[float]] = {"outline": [], "appearance": [], "local": [], "features": []}
     if not groups or len(set(groups)) < 2:
         groups = [str(j) for j in range(len(chosen))]
     for g in sorted(set(groups)):  # leave one block (or image) out
@@ -488,6 +538,7 @@ def _fit_key(key: str, alis_list: list[list[Aligned]], groups: Sequence[str] | N
             a = t2.pick(alis_list[j])
             loo["outline"].append(t2.outline(a))
             loo["appearance"].append(t2.appearance(a))
+            loo["local"].append(t2.local_defect(a))
             loo["features"].append(_feature_score(s2, key, a))
     tau = {k: max(TAU_MARGIN * _robust_max(v), TAU_FLOOR[k]) for k, v in loo.items()}
     m = scorer.models[key]
@@ -529,7 +580,23 @@ def fit(samples: Sequence[Sample]) -> tuple[dict[str, Any], list[str]]:
                 cen = {f: z[[j for j, lf in enumerate(labelled) if lf == f]].mean(0) for f in FACES}
             else:
                 how += f" (only {labelled[0]}: no face model, defaults classify at run time)"
-        elif len(idx) >= 4 and _clear_split(z, *_two_means(z)):
+        elif any(f in FACES for f in labelled):
+            present = {f for f in labelled if f in FACES}
+            if len(present) == 2:
+                cen = {f: z[[j for j, lf in enumerate(labelled) if lf == f]].mean(0) for f in FACES}
+                assign = [
+                    lf if lf in FACES else (
+                        "open" if np.linalg.norm(z[j] - cen["open"]) < np.linalg.norm(z[j] - cen["closed"])
+                        else "closed"
+                    )
+                    for j, lf in enumerate(labelled)
+                ]
+                how = "partial labels (labelled centres for unlabelled)"
+            else:
+                default_model = InspectorModel()
+                assign = [lf if lf in FACES else default_model.face(color, ffs[j])[0] for j, lf in enumerate(labelled)]
+                how = f"partial labels (only {next(iter(present))} labelled; defaults for unlabelled, no face model)"
+        elif len(idx) >= 4 and _clear_split(z, *_two_means(z), ffs=ffs, color=color):
             lab, c = _two_means(z)
             cen = {"closed": c[0], "open": c[1]}
             assign, how = ["open" if k == 1 else "closed" for k in lab], "2-means (more edges = open)"
