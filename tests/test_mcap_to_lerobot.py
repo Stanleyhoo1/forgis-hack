@@ -143,3 +143,16 @@ def test_torn_frames():
     assert (bad, torn) == (0, 2)
     mended = np.asarray(Image.open(io.BytesIO(fixed[3])).convert("L"), dtype=np.float32)
     assert np.abs(mended[400:412] - still[3][400:412]).mean() < 6
+
+
+def test_torn_frame_repeated_by_upsampling():
+    base = scene()
+    rng = np.random.default_rng(2)
+    still = [np.clip(base + rng.normal(0, 3, base.shape), 0, 255).astype(np.uint8) for _ in range(5)]
+    torn = still[2].copy()
+    torn[400:412] = 128
+    distinct = [encoded(f) for f in still]
+    distinct[2] = encoded(torn)
+    frames = [f for f in distinct for _ in range(2)]  # a 7.5 fps camera on a 15 fps timeline
+    fixed, bad, n = m.patch_corrupt(frames)
+    assert (bad, n, len(fixed)) == (0, 1, 10) and fixed[4] == fixed[5] != frames[4]

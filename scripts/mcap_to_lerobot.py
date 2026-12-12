@@ -153,8 +153,18 @@ def mend(frame: bytes, donor: bytes, torn: np.ndarray) -> bytes:
 
 def patch_corrupt(frames: list[bytes]) -> tuple[list[bytes], int, int]:
     """Swap undecodable JPEGs for the nearest decodable frame and mend torn bands from a neighbour, so the video
-    keeps one clean frame per row. Returns (frames, corrupt, torn).
+    keeps one clean frame per row. Returns (frames, corrupt, torn), counted over distinct images.
+
+    Repeats of one image (a camera slower than the dataset fps) are checked once, against the distinct images around
+    them, since a copy compared with itself never looks torn.
     """
+    starts = [i for i in range(len(frames)) if i == 0 or frames[i] != frames[i - 1]]
+    fixed, bad, torn = patch_distinct([frames[i] for i in starts])
+    owner = np.searchsorted(starts, np.arange(len(frames)), side="right") - 1
+    return [fixed[k] for k in owner], bad, torn
+
+
+def patch_distinct(frames: list[bytes]) -> tuple[list[bytes], int, int]:
     masks = torn_rows(frames)
     good = [i for i, mask in enumerate(masks) if mask is not None]
     if not good:
