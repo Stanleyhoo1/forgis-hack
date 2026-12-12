@@ -68,8 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         from forgis.cell import connect
         from forgis.fallback_pick import FallbackPolicyRunner
 
-        # PLAN.md §4: two Cell handles (control timeout=2s, images/UI timeout=5s)
+        # Dedicated Cell handles: control (2s), lock-free E-STOP (1.5s), and parallel cameras (5s)
         ctrl_cell = connect(timeout_s=2.0)
+        estop_cell = connect(timeout_s=1.5)
         cam_cells = (
             None
             if args.no_parallel_cams
@@ -85,8 +86,12 @@ def main(argv: list[str] | None = None) -> int:
                 kwargs["jpeg_quality"] = args.groot_jpeg
             policy_fn = GrootPolicy(**kwargs)
 
-        learned_runner = LiveCellPolicyRunner(cell=ctrl_cell, policy_fn=policy_fn, cam_cells=cam_cells)
-        fallback_runner = FallbackPolicyRunner(cell=ctrl_cell, dry_run_motions=args.dry_run_motions)
+        learned_runner = LiveCellPolicyRunner(
+            cell=ctrl_cell, policy_fn=policy_fn, estop_cell=estop_cell, cam_cells=cam_cells
+        )
+        fallback_runner = FallbackPolicyRunner(
+            cell=ctrl_cell, estop_cell=estop_cell, dry_run_motions=args.dry_run_motions
+        )
         explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
         inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)
         if args.record:

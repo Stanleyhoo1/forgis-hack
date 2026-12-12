@@ -45,11 +45,34 @@ DEFAULT_SETTLE_S = 0.4
 
 
 @dataclass(frozen=True)
+class BinFootprint:
+    """Source bin inner XY bounds and wall height in UR12e base frame (m), for wall-clearance & finger rejection."""
+
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    wall_top_z_m: float = 0.130  # grey source bin is 120 mm tall on table (~3.5 mm) + margin
+
+    def contains_with_margin(self, x: float, y: float, margin_m: float) -> tuple[bool, str]:
+        if x < self.x_min + margin_m or x > self.x_max - margin_m:
+            return False, (
+                f"x={x:.3f} m violates bin wall clearance [{self.x_min + margin_m:.3f}, {self.x_max - margin_m:.3f}]"
+            )
+        if y < self.y_min + margin_m or y > self.y_max - margin_m:
+            return False, (
+                f"y={y:.3f} m violates bin wall clearance [{self.y_min + margin_m:.3f}, {self.y_max - margin_m:.3f}]"
+            )
+        return True, "inside bin with wall clearance"
+
+
+@dataclass(frozen=True)
 class FloorConfig:
     """Bin-floor plane in UR12e base frame: z(x, y) = a*x + b*y + c (from config/floor.json)."""
 
     plane_abc: tuple[float, float, float] = (0.0, 0.0, DEFAULT_TABLE_Z_M + 0.005)
     table_z_m: float = DEFAULT_TABLE_Z_M
+    source_bin: BinFootprint | None = None
     source: str = "default"
 
     @property
@@ -67,20 +90,44 @@ class FloorConfig:
             return cls()
         data = json.loads(p.read_text(encoding="utf-8"))
         table_z = float(data.get("table_z_m", DEFAULT_TABLE_Z_M))
-        # Support explicit plane coefficients: plane_abc=[a,b,c] or plane={"a":..,"b":..,"c":..} or {"normal":[..],"d":..}
+        src_bin: BinFootprint | None = None
+        sb = data.get("source_bin")
+        if isinstance(sb, dict) and all(k in sb for k in ("x_min", "x_max", "y_min", "y_max")):
+            src_bin = BinFootprint(
+                x_min=float(sb["x_min"]),
+                x_max=float(sb["x_max"]),
+                y_min=float(sb["y_min"]),
+                y_max=float(sb["y_max"]),
+                wall_top_z_m=float(sb.get("wall_top_z_m", table_z + 0.125)),
+            )
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
             a, b, c = (float(v) for v in data["plane_abc"])
-            return cls(plane_abc=(a, b, c), table_z_m=table_z, source=str(p))
+            return cls(plane_abc=(a, b, c), table_z_m=table_z, source_bin=src_bin, source=str(p))
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
             if all(k in pl for k in ("a", "b", "c")):
-                return cls(plane_abc=(float(pl["a"]), float(pl["b"]), float(pl["c"])), table_z_m=table_z, source=str(p))
+                return cls(
+                    plane_abc=(float(pl["a"]), float(pl["b"]), float(pl["c"])),
+                    table_z_m=table_z,
+                    source_bin=src_bin,
+                    source=str(p),
+                )
             if "z_m" in pl:
-                return cls(plane_abc=(0.0, 0.0, float(pl["z_m"])), table_z_m=table_z, source=str(p))
+                return cls(
+                    plane_abc=(0.0, 0.0, float(pl["z_m"])),
+                    table_z_m=table_z,
+                    source_bin=src_bin,
+                    source=str(p),
+                )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
-                return cls(plane_abc=(0.0, 0.0, float(data[key])), table_z_m=table_z, source=str(p))
-        return cls(plane_abc=(0.0, 0.0, table_z + 0.005), table_z_m=table_z, source=str(p))
+                return cls(
+                    plane_abc=(0.0, 0.0, float(data[key])),
+                    table_z_m=table_z,
+                    source_bin=src_bin,
+                    source=str(p),
+                )
+        return cls(plane_abc=(0.0, 0.0, table_z + 0.005), table_z_m=table_z, source_bin=src_bin, source=str(p))
 
 
 @dataclass(frozen=True)
@@ -310,12 +357,19 @@ class BlockDetection:
 
 def detect_blocks(
     bgr: np.ndarray,
-    roi: tuple[float, float, float, float] = (0.12, 0.08, 0.88, 0.80),
+    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.64),
     min_area_frac: float = 0.0012,
     max_area_frac: float = 0.09,
     calib: FisheyeCalibration | None = None,
+    empty_bin_bgr: np.ndarray | None = None,
+    bg_diff_thresh: float = 22.0,
 ) -> list[BlockDetection]:
-    """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1)."""
+    """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1).
+
+    Default ROI excludes the bottom 36% of cam2 where the dark Robotiq 2F-140 gripper fingers sit (fixing the
+    critical safety finding where dark fingers were detected as black blocks). When `empty_bin_bgr` is provided,
+    static background/finger pixels that differ by < bg_diff_thresh from the empty reference are masked out too.
+    """
     if bgr is None or bgr.size == 0:
         return []
     h, w = bgr.shape[:2]
@@ -329,10 +383,16 @@ def detect_blocks(
     ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     glare = (cv_ > 248) & (cs < 25)
 
+    fg_mask = np.ones((y1 - y0, x1 - x0), dtype=bool)
+    if empty_bin_bgr is not None and empty_bin_bgr.shape[:2] == bgr.shape[:2]:
+        bg_crop = empty_bin_bgr[y0:y1, x0:x1]
+        diff = np.mean(np.abs(crop.astype(np.float32) - bg_crop.astype(np.float32)), axis=2)
+        fg_mask = diff >= bg_diff_thresh
+
     masks = {
-        "blue": ((ch >= 92) & (ch <= 138) & (cs >= 55) & (cv_ >= 35) & ~glare),
-        "black": ((cv_ <= 68) & (cs <= 120) & ~glare),
-        "beige": ((ch >= 10) & (ch <= 38) & (cs >= 22) & (cs <= 135) & (cv_ >= 115) & (cv_ <= 246) & ~glare),
+        "blue": ((ch >= 92) & (ch <= 138) & (cs >= 55) & (cv_ >= 35) & ~glare & fg_mask),
+        "black": ((cv_ <= 68) & (cs <= 120) & ~glare & fg_mask),
+        "beige": ((ch >= 10) & (ch <= 38) & (cs >= 22) & (cs <= 135) & (cv_ >= 115) & (cv_ <= 246) & ~glare & fg_mask),
     }
 
     total_px = float(w * h)
@@ -458,6 +518,7 @@ class FallbackPolicyRunner:
     def __init__(
         self,
         cell: Any,
+        estop_cell: Any | None = None,
         calib: FisheyeCalibration | None = None,
         floor: FloorConfig | None = None,
         gripper_calib: GripperCalibration | None = None,
@@ -467,9 +528,10 @@ class FallbackPolicyRunner:
         min_floor_clearance_m: float = 0.002,
         block_grasp_width_mm: float = 6.0,
         preopen_margin_mm: float = 14.0,
+        finger_pad_margin_m: float = 0.028,
         inspect_height_m: float = 0.14,
         approach_height_m: float = 0.12,
-        safe_transit_z_m: float = 0.20,
+        safe_transit_z_m: float = 0.25,
         guarded_step_m: float = 0.015,
         guarded_speed_m_s: float = 0.01,
         guarded_fz_n: float = 8.0,
@@ -482,9 +544,12 @@ class FallbackPolicyRunner:
         staging_pose: str = "staging_above",
         gripper_force_n: float = 18.0,
         settle_s: float = DEFAULT_SETTLE_S,
+        empty_bin_bgr: np.ndarray | None = None,
         dry_run_motions: bool = False,
     ) -> None:
         self.cell = cell
+        # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
+        self.estop_cell = estop_cell if estop_cell is not None else cell
         self.calib = calib or FisheyeCalibration.load()
         self.floor = (
             FloorConfig(plane_abc=(0.0, 0.0, float(bin_floor_z_m)), source="override")
@@ -497,6 +562,7 @@ class FallbackPolicyRunner:
         self.min_floor_clearance_m = float(min_floor_clearance_m)
         self.block_grasp_width_mm = float(block_grasp_width_mm)
         self.preopen_margin_mm = float(preopen_margin_mm)
+        self.finger_pad_margin_m = float(finger_pad_margin_m)
         self.inspect_height_m = float(inspect_height_m)
         self.approach_height_m = float(approach_height_m)
         self.safe_transit_z_m = float(safe_transit_z_m)
@@ -512,12 +578,28 @@ class FallbackPolicyRunner:
         self.staging_pose = staging_pose
         self.gripper_force_n = float(gripper_force_n)
         self.settle_s = float(settle_s)
+        self.empty_bin_bgr = empty_bin_bgr
         self.dry_run_motions = bool(dry_run_motions)
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
         self._cell_lock = threading.Lock()
+
+    def gripper_wall_clearance_m(self, opening_mm: float | None = None) -> float:
+        """Half-width of open 2F-140 gripper + finger pad margin needed to clear the 120 mm source bin walls."""
+        open_mm = (self.block_grasp_width_mm + self.preopen_margin_mm) if opening_mm is None else float(opening_mm)
+        return 0.5 * (open_mm / 1000.0) + self.finger_pad_margin_m
+
+    def check_bin_wall_clearance(self, x: float, y: float, z: float, opening_mm: float | None = None) -> tuple[bool, str]:
+        """Verify open fingers will not clip the source bin walls when descending below wall_top_z_m."""
+        sb = self.floor.source_bin
+        if sb is None:
+            return True, "no source_bin bounds in floor.json (workspace box only)"
+        if z >= sb.wall_top_z_m + 0.02:
+            return True, "above bin wall top"
+        margin = self.gripper_wall_clearance_m(opening_mm)
+        return sb.contains_with_margin(x, y, margin)
 
     def safe_grasp_z_m(self, x: float = 0.0, y: float = 0.0, width_mm: float | None = None) -> float:
         """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block), guarded against floor contact.
@@ -626,11 +708,16 @@ class FallbackPolicyRunner:
         quat: list[float],
         stop_event: threading.Event,
         speed: float | None = None,
+        check_walls: bool = True,
     ) -> None:
         if stop_event.is_set():
             raise RuntimeError("stopped by operator")
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
+        if check_walls:
+            wall_ok, wall_reason = self.check_bin_wall_clearance(float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            if not wall_ok:
+                raise ValueError(f"bin wall clearance refused: {wall_reason}")
         spd = self.move_l_speed if speed is None else float(speed)
         pose = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])]
         if self.dry_run_motions:
@@ -697,7 +784,7 @@ class FallbackPolicyRunner:
             if bgr is None:
                 return StageResult(ok=False, reason="failed to decode cam2 survey image", elapsed_s=time.monotonic() - t0)
 
-            raw_dets = detect_blocks(bgr, calib=self.calib)
+            raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
             ranked = rank_candidates(
                 raw_dets,
                 needed_colors=needed_colors,
@@ -707,16 +794,33 @@ class FallbackPolicyRunner:
             self._prev_detections = raw_dets
             if not ranked:
                 return StageResult(ok=False, reason="empty_survey: no block detected in cam2 source ROI",
-                                   elapsed_s=time.monotonic() - t0)
+                                   error_kind="empty_survey", elapsed_s=time.monotonic() - t0)
 
-            chosen = ranked[0]
-            self._target_candidate = chosen
             h, w = bgr.shape[:2]
-            hit = self.calib.pixel_to_plane_base(
-                chosen.u, chosen.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
-            )
-            if hit is None or not self.workspace.contains(hit):
-                return StageResult(ok=False, reason="survey target outside safe workspace", elapsed_s=time.monotonic() - t0)
+            chosen: BlockDetection | None = None
+            hit: np.ndarray | None = None
+            for cand in ranked:
+                proj = self.calib.pixel_to_plane_base(
+                    cand.u, cand.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
+                )
+                if proj is None or not self.workspace.contains(proj):
+                    continue
+                grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
+                wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand)
+                if not wall_ok:
+                    continue
+                chosen = cand
+                hit = proj
+                break
+
+            if chosen is None or hit is None:
+                return StageResult(
+                    ok=False,
+                    reason="empty_survey: no candidate inside source bin with safe wall clearance",
+                    error_kind="empty_survey",
+                    elapsed_s=time.monotonic() - t0,
+                )
+            self._target_candidate = chosen
 
             # Move to hover with cam2 centered over the candidate
             base_R_tcp = quat_xyzw_to_rotmat(*st["tcp_pose"][3:])
@@ -829,10 +933,10 @@ class FallbackPolicyRunner:
             return StageResult(ok=False, reason=f"fallback stage 2 failed: {exc}", elapsed_s=time.monotonic() - t0)
 
     def emergency_stop(self) -> str:
-        if self.cell is None or self.dry_run_motions:
+        """LOCK-FREE immediate E-STOP: never waits for an active move_l/move_j to release _cell_lock!"""
+        if self.estop_cell is None or self.dry_run_motions:
             return "dry-run: emergency stop"
         try:
-            with self._cell_lock:
-                return f"stop={self.cell.stop()}"
+            return f"stop={self.estop_cell.stop()}"
         except Exception as exc:
             return f"stop=err({type(exc).__name__})"

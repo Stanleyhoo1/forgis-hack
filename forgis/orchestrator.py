@@ -331,12 +331,53 @@ class _GripperWorker:
         self._thread.join(timeout=1.0)
 
 
-def _default_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]] | None:
-    """Auto-load forgis/fk.py (committed by yubo's agent per PLAN.md §6) when available."""
+def ur12e_nominal_tcp_xyz(q_rad: Sequence[float], tcp_z_m: float = 0.240) -> np.ndarray:
+    """Nominal UR10e/UR12e forward kinematics (+0.240 m TCP along tool z, verified against UR12e_2 live poses)."""
+    a = (0.0, -0.6127, -0.57155, 0.0, 0.0, 0.0)
+    d = (0.1807, 0.0, 0.0, 0.17415, 0.11985, 0.11655)
+    alpha = (math.pi / 2.0, 0.0, 0.0, math.pi / 2.0, -math.pi / 2.0, 0.0)
+    T = np.eye(4, dtype=np.float64)
+    for ai, di, ali, th in zip(a, d, alpha, q_rad):
+        ct, st = math.cos(th), math.sin(th)
+        ca, sa = math.cos(ali), math.sin(ali)
+        T = T @ np.array(
+            [
+                [ct, -st * ca, st * sa, ai * ct],
+                [st, ct * ca, -ct * sa, ai * st],
+                [0.0, sa, ca, di],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+    return (T @ np.array([0.0, 0.0, tcp_z_m, 1.0], dtype=np.float64))[:3]
+
+
+def _builtin_fk_checker(
+    min_z_m: float = 0.030,
+    max_z_m: float = 0.78,
+    x_bounds: tuple[float, float] = (-0.80, 0.30),
+    y_bounds: tuple[float, float] = (0.20, 1.05),
+) -> Callable[[list[list[float]]], tuple[bool, str]]:
+    """Fallback TCP-height & XY safety fence when forgis/fk.py is not yet present."""
+
+    def _check(positions: list[list[float]]) -> tuple[bool, str]:
+        for idx, q in enumerate(positions):
+            xyz = ur12e_nominal_tcp_xyz(q)
+            if xyz[2] < min_z_m or xyz[2] > max_z_m:
+                return False, f"step {idx}: TCP z={xyz[2]:.3f} m outside [{min_z_m:.3f}, {max_z_m:.3f}]"
+            if not (x_bounds[0] <= xyz[0] <= x_bounds[1] and y_bounds[0] <= xyz[1] <= y_bounds[1]):
+                return False, f"step {idx}: TCP xy=({xyz[0]:.3f}, {xyz[1]:.3f}) outside safe fence"
+        return True, "ok"
+
+    return _check
+
+
+def _default_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]]:
+    """Auto-load forgis/fk.py (committed by yubo's agent per PLAN.md §6), else built-in UR12e DH TCP fence."""
     try:
         import forgis.fk as fk_mod  # type: ignore[import-not-found]
     except ImportError:
-        return None
+        return _builtin_fk_checker()
     for name in ("check_batch", "check_targets", "validate_batch"):
         fn = getattr(fk_mod, name, None)
         if callable(fn):
@@ -346,25 +387,54 @@ def _default_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]] | N
                     return bool(res[0]), str(res[1])
                 return bool(res), "" if res else "forgis.fk batch violation"
             return _wrapped
-    return None
+    return _builtin_fk_checker()
+
+
+def check_servo_speed_fence(
+    positions: list[list[float]],
+    current_q: np.ndarray,
+    times: list[float],
+    max_speed_rad_s: float = 0.5,
+    max_first_jump_rad: float = 0.1,
+) -> tuple[bool, str]:
+    """Enforce UR12e_2 servo safety caps: <= 0.1 rad jump from current position and <= 0.5 rad/s between steps."""
+    if not positions or not times:
+        return True, "empty"
+    prev = np.asarray(current_q, dtype=np.float64)
+    prev_t = 0.0
+    first_jump = float(np.max(np.abs(np.asarray(positions[0], dtype=np.float64) - prev)))
+    if first_jump > max_first_jump_rad + 1e-6:
+        return False, f"first servo target jumps {first_jump:.3f} rad (> {max_first_jump_rad:.3f} rad cap)"
+    for idx, (q, t) in enumerate(zip(positions, times)):
+        arr = np.asarray(q, dtype=np.float64)
+        dt = max(1e-3, float(t) - prev_t)
+        speed = float(np.max(np.abs(arr - prev))) / dt
+        if speed > max_speed_rad_s + 1e-6:
+            return False, f"servo step {idx} speed {speed:.3f} rad/s (> {max_speed_rad_s:.3f} rad/s cap)"
+        prev, prev_t = arr, float(t)
+    return True, "ok"
 
 
 class LiveCellPolicyRunner:
     """Connects the orchestrator to UR12e_2 via forgis.cell and a pluggable GR00T policy callable.
 
     Includes PLAN.md §2.2 & §6 safety invariants:
-      - Pre-checks every servo batch with forgis/fk.py (or injected fk_checker); violation drops batch & E-stops.
+      - Dedicated lock-free estop_cell so emergency_stop() NEVER waits on a blocking move/RPC.
+      - Pre-checks EVERY servo batch for joint speed (<=0.5 rad/s), jump (<=0.1 rad), and TCP height/XY via
+        forgis/fk.py (or built-in UR12e DH FK fallback); violation drops batch & E-stops.
       - Calls cell.servo_stop() in finally on every stage exit.
-      - Supports parallel cam1/cam2 Cell handles so Wi-Fi observe latency is halved.
-      - Serves cached UI frames while servoing so browser polling never adds RPC latency.
+      - Supports parallel cam1/cam2 Cell handles and serves cached UI frames while servoing.
     """
 
     def __init__(
         self,
         cell: Any,
         policy_fn: Callable[[dict[str, Any], str], tuple[Any, float | None]] | None = None,
+        estop_cell: Any | None = None,
         cam_cells: dict[str, Any] | None = None,
         fk_checker: Callable[[list[list[float]]], tuple[bool, str]] | None = None,
+        max_servo_speed_rad_s: float = 0.5,
+        max_servo_jump_rad: float = 0.1,
         step_s: float = 1.0 / 15.0,
         every_s: float = 0.5,
         stage1_timeout_s: float = 9.5,
@@ -377,10 +447,13 @@ class LiveCellPolicyRunner:
         policy_image_size: tuple[int, int] = (640, 480),
     ) -> None:
         self.cell = cell
+        self.estop_cell = estop_cell if estop_cell is not None else cell
         self.policy_fn = policy_fn
         self.cam_cells: dict[str, Any] = dict(cam_cells or {})
         self._cam_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cam-fetch") if self.cam_cells else None
         self.fk_checker = fk_checker if fk_checker is not None else _default_fk_checker()
+        self.max_servo_speed_rad_s = float(max_servo_speed_rad_s)
+        self.max_servo_jump_rad = float(max_servo_jump_rad)
         self.step_s = float(step_s)
         self.every_s = float(every_s)
         self.stage1_timeout_s = float(stage1_timeout_s)
@@ -574,7 +647,23 @@ class LiveCellPolicyRunner:
                     times.append(round(t_rel, 4))
                     positions.append(clamped.tolist())
 
-                if positions and self.fk_checker is not None:
+                if positions:
+                    spd_ok, spd_reason = check_servo_speed_fence(
+                        positions,
+                        obs["position"],
+                        times,
+                        max_speed_rad_s=self.max_servo_speed_rad_s,
+                        max_first_jump_rad=self.max_servo_jump_rad,
+                    )
+                    if not spd_ok:
+                        self.emergency_stop()
+                        return StageResult(
+                            ok=False,
+                            reason=f"servo speed fence violation: {spd_reason}",
+                            error_kind="speed_violation",
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
                     fk_ok, fk_reason = self.fk_checker(positions)
                     if not fk_ok:
                         self.emergency_stop()
@@ -676,11 +765,11 @@ class LiveCellPolicyRunner:
         return self._run_servo_loop(prompt, stop_event, stop_on_pause=False, timeout_s=self.stage2_timeout_s)
 
     def emergency_stop(self) -> str:
+        """LOCK-FREE immediate E-STOP: calls estop_cell directly without waiting on _cell_lock."""
         msgs = []
         for fn_name in ("servo_stop", "stop"):
             try:
-                with self._cell_lock:
-                    msgs.append(f"{fn_name}={getattr(self.cell, fn_name)()}")
+                msgs.append(f"{fn_name}={getattr(self.estop_cell, fn_name)()}")
             except Exception as exc:
                 msgs.append(f"{fn_name}=err({type(exc).__name__})")
         return "; ".join(msgs)

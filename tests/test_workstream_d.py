@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from forgis.fallback_pick import (
     DEFAULT_TABLE_Z_M,
+    BinFootprint,
     BlockDetection,
     FallbackPolicyRunner,
     FisheyeCalibration,
@@ -56,6 +57,8 @@ from forgis.orchestrator import (
     KittingOrchestrator,
     LiveCellPolicyRunner,
     Stage,
+    check_servo_speed_fence,
+    ur12e_nominal_tcp_xyz,
 )
 from forgis.ui import start_server
 
@@ -333,6 +336,61 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_safety_fixes_fingers_walls_lockfree_estop_and_servo_fence(self) -> None:
+        # 1. Dark Robotiq fingers in bottom 36% of cam2 are NEVER detected as black blocks
+        img = np.full((480, 640, 3), (150, 150, 150), dtype=np.uint8)
+        cv2.rectangle(img, (180, 340), (460, 470), (15, 15, 18), -1)  # dark fingers at bottom
+        self.assertEqual(detect_blocks(img), [])
+
+        # 2. Bin wall clearance refuses open-finger descent near bin walls
+        sb = BinFootprint(x_min=-0.40, x_max=0.0, y_min=0.45, y_max=0.75, wall_top_z_m=0.130)
+        runner = FallbackPolicyRunner(cell=None, floor=FloorConfig(source_bin=sb), dry_run_motions=True)
+        ok_center, _ = runner.check_bin_wall_clearance(-0.20, 0.60, 0.05)
+        ok_wall, _ = runner.check_bin_wall_clearance(-0.39, 0.60, 0.05)
+        ok_above, _ = runner.check_bin_wall_clearance(-0.39, 0.60, 0.25)
+        self.assertTrue(ok_center)
+        self.assertFalse(ok_wall)
+        self.assertTrue(ok_above)
+
+        # 3. Lock-free E-STOP finishes immediately (< 0.1 s) even while move_l blocks holding _cell_lock
+        release_move = threading.Event()
+
+        class _BlockingCell:
+            def __init__(self) -> None:
+                self.stop_called = False
+            def move_l(self, *_a, **_kw):
+                release_move.wait(timeout=2.0)
+            def stop(self):
+                self.stop_called = True
+                release_move.set()
+                return "stopped"
+
+        c_move = _BlockingCell()
+        c_estop = _BlockingCell()
+        fb = FallbackPolicyRunner(cell=c_move, estop_cell=c_estop, dry_run_motions=False)
+        t_move = threading.Thread(
+            target=lambda: fb._safe_move_l([-0.2, 0.6, 0.25], [1, 0, 0, 0], threading.Event(), check_walls=False),
+            daemon=True,
+        )
+        t_move.start()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        msg = fb.emergency_stop()
+        dt = time.monotonic() - t0
+        release_move.set()
+        t_move.join(timeout=1.0)
+        self.assertIn("stopped", msg)
+        self.assertTrue(c_estop.stop_called)
+        self.assertLess(dt, 0.15)
+
+        # 4. Built-in UR12e DH FK matches live UR12e_2 pose & servo speed fence catches jumps/overspeed
+        flange = ur12e_nominal_tcp_xyz(np.radians([4.0, -88.7, 90.7, -89.1, -88.8, 3.5]), tcp_z_m=0.0)
+        self.assertLess(float(np.linalg.norm(flange - np.array([-0.684, -0.225, 0.651]))), 0.01)
+        q0 = np.zeros(6)
+        self.assertFalse(check_servo_speed_fence([[0.25, 0, 0, 0, 0, 0]], q0, [0.1])[0])  # > 0.1 rad jump
+        self.assertFalse(check_servo_speed_fence([[0.05, 0, 0, 0, 0, 0], [0.15, 0, 0, 0, 0, 0]], q0, [0.2, 0.25])[0])  # 2 rad/s
+        self.assertTrue(check_servo_speed_fence([[0.02, 0, 0, 0, 0, 0], [0.04, 0, 0, 0, 0, 0]], q0, [0.1, 0.2])[0])
 
 
 if __name__ == "__main__":
