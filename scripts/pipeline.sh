@@ -58,7 +58,8 @@ def usable(path):
         return False  # the converter skips it too
 eps = sorted(p.parent.name for p in Path(sys.argv[1]).rglob("episode.json") if usable(p))
 n = int(sys.argv[2])
-print("".join(name + "\n" for name in (eps[max(0, len(eps) - n):] if n > 0 else [])), end="")
+n = min(n, len(eps) - 1)  # at least one usable episode stays for training
+print("".join(name + "\n" for name in (eps[len(eps) - n:] if n > 0 else [])), end="")
 PYEOF
   "${CONVERT[@]}" "$EPISODES" --out "$WORK/whole" --no-split --keep-failed
   [ -s "$WORK/heldout.txt" ] && "${CONVERT[@]}" "$EPISODES" --out "$WORK/heldout" --only "$WORK/heldout.txt"
