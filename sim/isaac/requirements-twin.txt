@@ -1,0 +1,9 @@
+# Extra packages for the Isaac Sim venv on the GPU box, on top of requirements-isaac.txt, so that it can also run
+# sim/twin (scenes, trajectories), read the UR .dae visual meshes and write the LeRobot dataset in place:
+#   uv pip install -r sim/isaac/requirements-twin.txt -c <freeze of the Isaac venv>   (setup_gpu_box.sh does this)
+# The constraint keeps Isaac's own pins (numpy==2.3.1, opencv-python-headless-noffmpeg, trimesh==4.11.1, scipy,
+# pyyaml, Pillow) untouched. numpy, scipy, pyyaml, opencv, trimesh, pillow come with Isaac Sim already.
+# The dataset writer also needs the ffmpeg / ffprobe programs (apt install ffmpeg), not OpenCV's ffmpeg.
+pandas        # sim/twin/lerobot_writer.py: parquet episodes
+pyarrow       # parquet engine
+pycollada     # trimesh loading the UR10e .dae visuals (without it: the coarser collision .stl, sim/isaac/stage.py)
