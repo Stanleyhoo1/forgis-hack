@@ -65,6 +65,7 @@ def test_convert(tmp_path, monkeypatch):
     out = tmp_path / "ds"
     report = m.convert(m.episode_folders([str(tmp_path / "in")]), out, flip={"cam1"})
     assert report["split"] == 2 and report["written"] == 4 and len(report["skipped"]) == 1
+    assert report["stage1_fallback"] == 2  # plain-string tasks: stage 1 has no prompt of its own
 
     info = json.loads((out / "meta/info.json").read_text())
     assert info["total_episodes"] == 4 and info["features"]["observation.images.cam2"]["shape"] == [480, 640, 3]  # written at POLICY_SIZE
@@ -196,7 +197,7 @@ def test_skill_log_commands_and_prompts(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "read_commands", lambda folder, middle: told)
     out = tmp_path / "ds"
     report = m.convert([folder], out)
-    assert report["by_skill_log"] == 1 and report["written"] == 2
+    assert report["by_skill_log"] == 1 and report["written"] == 2 and report["stage1_fallback"] == 0
     tasks = [json.loads(l)["task"] for l in (out / "meta/tasks.jsonl").read_text().splitlines()]
     assert tasks == ["p1", "p2"]
     one = pd.read_parquet(out / "data/chunk-000/episode_000000.parquet")
