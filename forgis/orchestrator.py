@@ -1623,7 +1623,11 @@ class KittingOrchestrator:
                     return
                 if self.kit.is_complete():
                     break
-                if self.stage1_mode == "learned" and (cycle > 1 or not self.auto_home_on_start):
+                if (
+                    self.stage1_mode == "learned"
+                    and (cycle > 1 or not self.auto_home_on_start)
+                    and getattr(self.runner, "policy_fn", True) is not None  # no policy: stage 1 refuses, don't move
+                ):
                     # run 2's demos all start near home; a learned stage 1 from anywhere else is off its data
                     self._set_state(Stage.HOMING, f"Cycle {cycle}: homing before learned stage 1...", "", "")
                     servo_stop = getattr(self.runner, "_safe_servo_stop", None)

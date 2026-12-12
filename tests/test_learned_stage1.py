@@ -157,3 +157,17 @@ def test_soft_stop_during_homing_stops_without_estop():
     orch.wait(timeout=5.0)
     assert orch.snapshot()["stage"] == "stopped"
     assert not orch._estop_latched.is_set()
+
+
+def test_no_homing_without_a_policy():
+    class Homing(DryRunPolicyRunner):
+        homes = 0
+
+        def go_home(self, *a, **k):
+            Homing.homes += 1
+            return super().go_home()
+
+    orch = _orch(Homing(step_delay_s=0.0), LiveCellPolicyRunner(cell=None, policy_fn=None, camera_views={}))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert Homing.homes == 0
