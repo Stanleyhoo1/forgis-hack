@@ -521,6 +521,9 @@ def main(argv=None) -> int:
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:
         print("  skipped", line)
+    if not report["written"]:
+        print("no episodes written (too short after --skip-s, failed or unreadable)")
+        return 1
     return 0
 
 
