@@ -899,6 +899,7 @@ def test_exclude_out_consumed_directly_by_mcap_to_lerobot(tmp_path, monkeypatch)
             "servo_actions": 0,
             "stage1_fallback": 0,
             "stage1_only": 0,
+            "task_overrides": 0,  # PR #29: main() prints it
             "skipped": [],
         }
 
