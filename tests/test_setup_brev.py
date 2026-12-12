@@ -661,5 +661,19 @@ class TestSetupBrev(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(out, f"{root}/data/Isaac-GR00T|{flora}|{root}/data/cache/huggingface|gs://hackathon-nvidia/UR12e_2")
 
+    def test_env_helper_exports_flora_dir_only_when_flora_is_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # No component runs (reason2 selected then skipped): only the env helper is written.
+            res = run_setup(["--only", "reason2", "--skip-reason2"], env_overrides={"DATA_ROOT": str(root)})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env_file = root / "brev_env.sh"
+            out = subprocess.run(
+                ["bash", "-c", f'. {env_file} && echo "GR00T_DIR=$GR00T_DIR FLORA_DIR=${{FLORA_DIR:-unset}}"'],
+                text=True, capture_output=True, check=True, env={"HOME": tmp, "PATH": os.environ["PATH"]},
+            ).stdout.strip()
+            # pipeline.sh would otherwise try to run Flora from venvs that don't exist on this box.
+            self.assertEqual(out, f"GR00T_DIR={root}/Isaac-GR00T FLORA_DIR=unset")
+
 if __name__ == "__main__":
     unittest.main()
