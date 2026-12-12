@@ -51,8 +51,12 @@ CURRENT=2; if ! skip 2; then
 import json, sys
 from pathlib import Path
 failed = {"fail", "failed", "failure", "discard", "discarded"}  # as mcap_to_lerobot.FAILED
-eps = sorted(p.parent.name for p in Path(sys.argv[1]).rglob("episode.json")
-             if str(json.loads(p.read_text()).get("outcome") or "").lower() not in failed)
+def usable(path):
+    try:
+        return str(json.loads(path.read_text()).get("outcome") or "").lower() not in failed
+    except (OSError, ValueError, AttributeError):
+        return False  # the converter skips it too
+eps = sorted(p.parent.name for p in Path(sys.argv[1]).rglob("episode.json") if usable(p))
 print("".join(name + "\n" for name in eps[len(eps) - int(sys.argv[2]):] if int(sys.argv[2]) > 0), end="")
 PYEOF
   "${CONVERT[@]}" "$EPISODES" --out "$WORK/whole" --no-split --keep-failed
