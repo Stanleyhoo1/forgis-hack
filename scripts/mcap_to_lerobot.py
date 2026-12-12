@@ -612,7 +612,8 @@ def main(argv=None) -> int:
             print(f"{view.camera}: cropped to {list(view.crop)} of the upright frame (config/cameras.json)")
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
                          set(args.flip), args.fps, args.keep_failed, args.skip_s,
-                         Path(args.skill_logs) if args.skill_logs else None, found, views, size,
+                         Path(args.skill_logs) if args.skill_logs else None,
+                         [*found, *([Path(args.tasks)] if args.tasks else [])], views, size,
                          tasks=load_tasks(args.tasks))
     except ValueError as e:
         print(e)
