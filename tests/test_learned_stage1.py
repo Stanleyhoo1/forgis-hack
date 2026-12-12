@@ -121,7 +121,7 @@ def _orch(fallback, runner=None):
                                stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
 
 
-def test_homing_stops_servo_first_and_a_refusal_ends_the_run_without_estop():
+def test_homing_stops_servo_first_and_a_homing_error_estops():
     from forgis.cell import MoveRefused
 
     calls = []
@@ -141,7 +141,7 @@ def test_homing_stops_servo_first_and_a_refusal_ends_the_run_without_estop():
     snap = orch.snapshot()
     assert calls == ["servo_stop", "go_home"]
     assert snap["stage"] == "error" and "Homing before learned stage 1 failed" in snap["status_message"]
-    assert not orch._estop_latched.is_set()
+    assert orch._estop_latched.is_set()
 
 
 def test_soft_stop_during_homing_stops_without_estop():
