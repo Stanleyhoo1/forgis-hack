@@ -1,0 +1,44 @@
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.4 system-ui,sans-serif; background:#111; color:#ddd; }
+.mono { font-family:ui-monospace,monospace; }
+.hidden { display:none !important; }
+
+header { display:flex; align-items:center; gap:16px; padding:8px 12px;
+  background:#1b1b1b; border-bottom:1px solid #333; position:sticky; top:0; z-index:5; }
+.mode { font-size:26px; font-weight:700; padding:2px 14px; border-radius:6px;
+  background:#173517; color:#7fe07f; }
+.mode.bad { background:#5a1414; color:#ff7b7b; }
+.hdr b { font-weight:600; }
+.banner { margin-left:auto; background:#a00; color:#fff; font-weight:700;
+  padding:6px 14px; border-radius:6px; }
+.stop { margin-left:auto; background:#c00; color:#fff; border:0; border-radius:8px;
+  font-size:22px; font-weight:800; padding:10px 26px; cursor:pointer; }
+.banner + .stop { margin-left:12px; }
+.kbd { font-size:11px; font-weight:400; display:block; }
+
+main { display:grid; grid-template-columns:1.1fr 1fr; gap:14px; padding:12px; }
+h2 { margin:14px 0 6px; font-size:15px; color:#9cf; }
+h3 { margin:4px 0; font-size:13px; font-weight:600; }
+.warn { color:#f88; font-size:12px; font-weight:400; margin-left:8px; }
+.row { margin:4px 0; }
+
+table { border-collapse:collapse; width:100%; }
+th,td { padding:2px 6px; text-align:right; border-bottom:1px solid #2a2a2a;
+  font-family:ui-monospace,monospace; font-size:12px; }
+th { color:#888; font-weight:400; }
+td.bar { width:34%; }
+.barwrap { position:relative; height:12px; background:#222; border-radius:3px; }
+.barlim { position:absolute; top:0; bottom:0; background:#2c3a2c; }
+.barp { position:absolute; top:-2px; width:3px; bottom:-2px; background:#6cf; }
+.bart { position:absolute; top:-3px; width:2px; bottom:-3px; background:#fa6; opacity:.8; }
+.temp-warm { color:#fc6; } .temp-hot { color:#f55; font-weight:700; }
+svg.spark { display:block; }
+
+.cams { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.cam img { width:100%; background:#000; aspect-ratio:4/3; object-fit:contain; }
+.flip { transform:rotate(180deg); }
+#view3d { height:430px; background:#000; border:1px solid #2a2a2a; }
+button { background:#2a2a2a; color:#ddd; border:1px solid #444; border-radius:5px;
+  padding:5px 10px; cursor:pointer; }
+button:disabled { opacity:.4; cursor:default; }
+#motion-panel button { margin:2px 4px 2px 0; }

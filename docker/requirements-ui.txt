@@ -1,0 +1,11 @@
+# The operator UI's dependencies inside docker/Dockerfile (same versions as the team's venv).
+# cell-api without its [images] extra: that extra pulls opencv-python, which needs GUI libraries; the headless
+# build below provides the same cv2 module.
+cell-api @ https://github.com/corentinplumet/cell-api/archive/refs/tags/v0.4.0.zip#sha256=359320c84dedf0e701d9f70ac4faf39badbefd998b6ce2ae902a143cdc245aac
+pyzmq==27.3.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+python-dotenv==1.2.4
+# For --groot-host (PR #3's forgis/groot_client), once it is merged.
+msgpack
+msgpack-numpy

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UR12e_2 cell monitor</title>
+<link rel="stylesheet" href="/static/style.css">
+<script type="importmap">
+{"imports":{
+ "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+ "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<header>
+  <div id="mode" class="mode">—</div>
+  <div class="hdr">moving: <b id="moving">?</b></div>
+  <div class="hdr">speed: <b id="speed">?</b></div>
+  <div class="hdr">state age: <b id="age">?</b></div>
+  <div id="banner" class="banner hidden">CELL UNREACHABLE</div>
+  <div id="msg" class="banner hidden" role="status"></div>
+  <button id="stop" class="stop">STOP <span class="kbd">Space/Esc</span></button>
+</header>
+
+<main>
+  <section class="col">
+    <h2>Joints</h2>
+    <table id="joints">
+      <thead><tr><th>joint</th><th>deg</th><th>bar</th><th>target</th>
+        <th>rad/s</th><th>A</th><th>°C</th><th>temp hist</th><th>A hist</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="row">Voltage: <span id="volts">not reported</span></div>
+    <h2>TCP</h2>
+    <div id="tcp" class="mono"></div>
+    <div id="wrench" class="mono"></div>
+    <div id="fk" class="mono"></div>
+    <div class="row">digital in: <span id="din" class="mono"></span>
+      out: <span class="mono" id="dout"></span></div>
+    <div class="row">gripper: <span id="grip" class="mono"></span></div>
+    <div class="row">motion: <span id="motion" class="mono"></span></div>
+    <div id="motion-panel" class="hidden">
+      <h2>Motion <span class="warn">Someone must be at the emergency stop</span></h2>
+      <button data-act="go_home">Go home</button>
+      <button data-act="gripper_open">Gripper open</button>
+      <button data-act="gripper_close">Gripper close</button>
+      <button data-act="freedrive_on">Freedrive on</button>
+      <button data-act="freedrive_off">Freedrive off</button>
+      <button data-act="recover">Recover</button>
+    </div>
+  </section>
+
+  <section class="col">
+    <h2>Cameras <button id="campause">pause cameras</button></h2>
+    <div class="cams">
+      <div class="cam"><h3>cam2 (wrist) <button data-cam="cam2">pause</button>
+          <span id="cam2age"></span></h3>
+        <img id="img-cam2" src="/cam/cam2.mjpg" alt="cam2"></div>
+      <div class="cam"><h3>cam1 (fixed, flipped) <button data-cam="cam1">pause</button>
+          <span id="cam1age"></span></h3>
+        <img id="img-cam1" class="flip" src="/cam/cam1.mjpg" alt="cam1"></div>
+    </div>
+    <h2>3D</h2>
+    <div id="view3d"></div>
+  </section>
+</main>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

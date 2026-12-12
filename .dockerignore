@@ -1,0 +1,16 @@
+# Keep secrets, environments and bulky data out of the build context and the image.
+.env
+.env.*
+!.env.example
+*.key
+*team_key*.json
+.git
+venv/
+.venv/
+*venv*/
+env/
+data/
+episodes/
+**/__pycache__
+*.py[cod]
+assets/cad/**/*.step

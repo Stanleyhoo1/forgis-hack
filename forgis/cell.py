@@ -31,6 +31,10 @@ class MoveRefused(RuntimeError):
     """A move this module won't send: out of limits, too far, the arm not ready."""
 
 
+class StopRequested(MoveRefused):
+    """The caller's stop signal (should_stop) was set before the next move: nothing further was sent."""
+
+
 def connect(timeout_s: float = 60.0) -> Cell:
     """A Cell for our cell, from .env."""
     load_dotenv(ROOT / ".env")
@@ -53,7 +57,7 @@ def joints_deg(cell: Cell) -> list[float]:
 
 def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, lift: bool = True,
             safe_z_m: float = SAFE_Z_M, max_jump_deg: float = 200.0, dry_run: bool = False,
-            verbose: bool = True) -> dict:
+            verbose: bool = True, should_stop=None) -> dict:
     """Move the arm to a named pose (default "home"), checked first.
 
     1. Refuses unless the arm is 'ready' (not in freedrive, a stop or jogging), the pose is inside the cell's live
@@ -64,8 +68,20 @@ def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, li
 
     Returns {"from_deg", "to_deg", "final_deg", "lifted", "messages"}; raises MoveRefused before moving anything that
     fails a check, and CellError if the cell refuses or a move fails. Ctrl-C during a move stops the arm.
+
+    should_stop: a threading.Event or a no-argument callable. It is checked before each move is sent (also between
+    the lift and the joint move), and StopRequested is raised instead of sending it. Use it with your own STOP
+    button: cell.stop() only ends a move that is running, so a stop that lands between two moves would otherwise
+    be lost and the next move would still go out.
     """
     say = print if verbose else (lambda *a, **k: None)
+    stop_set = getattr(should_stop, "is_set", should_stop)
+
+    def check_stop(before: str) -> None:
+        if stop_set is not None and stop_set():
+            raise StopRequested(f"stop requested: {before} not sent")
+
+    check_stop("anything")
     if not 0 < speed <= MAX_JOINT_SPEED:
         raise MoveRefused(f"speed must be in (0, {MAX_JOINT_SPEED}] rad/s, got {speed}")
     cell = cell or connect()
@@ -103,10 +119,12 @@ def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, li
 
     try:
         if needs_lift:
+            check_stop("the lift")
             msg = cell.move_l(tcp[:2] + [safe_z_m] + tcp[3:], speed=LIFT_SPEED)
             say(f"  lift: {msg}")
             result["lifted"] = True
             result["messages"].append(msg)
+        check_stop("the joint move")
         msg = cell.move_j([math.radians(t) for t in target], speed=speed)
         say(f"  move_j: {msg}")
         result["messages"].append(msg)
@@ -118,4 +136,4 @@ def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, li
     return result
 
 
-__all__ = ["Cell", "CellError", "MoveRefused", "connect", "go_home", "joints_deg", "load_pose"]
+__all__ = ["Cell", "CellError", "MoveRefused", "StopRequested", "connect", "go_home", "joints_deg", "load_pose"]

@@ -1,0 +1,15 @@
+# Local (CPU) twin: sim/.venv. Install: uv pip install --python sim/.venv/bin/python -r sim/requirements.txt
+# Isaac Sim side deps live separately (sim/isaac/).
+numpy
+scipy
+pyyaml
+opencv-python-headless   # cv2.fisheye, image I/O, measure_bins
+trimesh                  # STL loading (blocks, gripper), mesh ops
+pycollada                # trimesh loading the UR .dae visual meshes
+pandas                   # twin/lerobot_writer.py: parquet episodes (PR #1's format); also needs ffmpeg + ffprobe on PATH
+pyarrow                  # parquet engine for pandas
+pillow                   # PR #1's torn-frame mending, vendored in twin/lerobot_writer.py
+pytest
+pyrender                 # render_local.py: offscreen OpenGL via EGL (Mesa llvmpipe on the WSL laptop; needs libegl1 and
+                         # libgl1-mesa-dri from apt). Pins PyOpenGL 3.1.0; render_local.py shims np.infty for numpy 2
+usd-core                 # pxr on CPU: tests and build_scene.py --offline for sim/isaac/stage.py (never in Isaac's venv)
