@@ -47,7 +47,14 @@ note episodes="$(find "$EPISODES" -name episode.json | wc -l)"
 
 CURRENT=2; if ! skip 2; then
   step 2 convert
-  find "$EPISODES" -name episode.json -printf '%h\n' | xargs -rn1 basename | sort | tail -n "${HOLDOUT:-2}" > "$WORK/heldout.txt"
+  "$PY" - "$EPISODES" "${HOLDOUT:-2}" > "$WORK/heldout.txt" <<'PYEOF'
+import json, sys
+from pathlib import Path
+failed = {"fail", "failed", "failure", "discard", "discarded"}  # as mcap_to_lerobot.FAILED
+eps = sorted(p.parent.name for p in Path(sys.argv[1]).rglob("episode.json")
+             if str(json.loads(p.read_text()).get("outcome") or "").lower() not in failed)
+print("".join(name + "\n" for name in eps[len(eps) - int(sys.argv[2]):] if int(sys.argv[2]) > 0), end="")
+PYEOF
   "${CONVERT[@]}" "$EPISODES" --out "$WORK/whole" --no-split --keep-failed
   [ -s "$WORK/heldout.txt" ] && "${CONVERT[@]}" "$EPISODES" --out "$WORK/heldout" --only "$WORK/heldout.txt"
 fi
