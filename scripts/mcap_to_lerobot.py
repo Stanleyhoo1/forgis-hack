@@ -3,8 +3,10 @@
     python scripts/mcap_to_lerobot.py ~/episodes/* --out data/lerobot/kitting
     python scripts/mcap_to_lerobot.py ~/episodes --out data/lerobot/kitting --no-split --flip cam1
 
-Cameras with a view in config/cameras.json (cam1) are cropped to it and scaled back to their size, after --flip, with
-the same pixels LiveCellPolicyRunner crops at inference (forgis/camera_view.py). --no-crop keeps the full frame.
+Every camera is written at the live policy_image_size (--size, default 640x480; --size native keeps the recorded size),
+resized as LiveCellPolicyRunner resizes. Cameras with a view in config/cameras.json (cam1) are then cropped to it and
+scaled back to that size, after --flip, with the same pixels LiveCellPolicyRunner crops at inference
+(forgis/camera_view.py). --no-crop keeps the full frame.
 
 Needs: pip install mcap mcap-ros2-support numpy pandas pyarrow, and ffmpeg on the PATH. No ROS and no cell.
 
@@ -48,6 +50,8 @@ from read_episode import read  # noqa: E402
 from forgis.camera_view import View, crop_box, ffmpeg_filter, load_views  # noqa: E402
 
 STAGE1_TASK = "approach and inspect the terminal block"
+# LiveCellPolicyRunner's policy_image_size: every camera is written at it, so training sees what inference sees.
+POLICY_SIZE = (640, 480)
 CHUNK = 1000
 # The 2F-140 on UR12e_2 (PLAN.md), used when episode.json doesn't give its open and closed widths.
 OPEN_M, CLOSED_M = 0.1384, 0.0148
@@ -312,11 +316,29 @@ def image_shape(jpeg: bytes) -> list[int]:
     return [h, w, 3]
 
 
+def fit_filter(width: int, height: int, size: tuple[int, int]) -> str | None:
+    """An ffmpeg filter taking width x height frames to `size` as LiveCellPolicyRunner does (orchestrator._as_recorded):
+    a centre crop to its aspect ratio, then an area resize. None when the frames are that size already."""
+    w, h = size
+    if (width, height) == (w, h):
+        return None
+    if width * h > height * w:
+        keep = round(height * w / h)
+        crop = f"crop={keep}:{height}:{(width - keep) // 2}:0,"
+    elif width * h < height * w:
+        keep = round(width * h / w)
+        crop = f"crop={width}:{keep}:0:{(height - keep) // 2},"
+    else:
+        crop = ""
+    return f"{crop}scale={w}:{h}:flags=area"
+
+
 class Writer:
     """Collects episodes into one LeRobot v2.0 dataset folder."""
 
-    def __init__(self, out: Path, fps: float | None, flip: set[str], views: dict[str, View] | None = None):
-        self.out, self.fps, self.flip, self.views = out, fps, flip, views or {}
+    def __init__(self, out: Path, fps: float | None, flip: set[str], views: dict[str, View] | None = None,
+                 size: tuple[int, int] | None = POLICY_SIZE):
+        self.out, self.fps, self.flip, self.views, self.size = out, fps, flip, views or {}, size
         for cam, view in self.views.items():
             if view.needs_flip and cam not in flip:
                 raise ValueError(f"{cam}'s crop (config/cameras.json) is defined on the upright frame: "
@@ -343,11 +365,17 @@ class Writer:
             jpegs, bad, torn = patch_corrupt(jpegs)
             if bad or torn:
                 print(f"{source} {cam}: {bad} corrupt frame(s) replaced, {torn} torn of {len(jpegs)} mended from neighbours")
-            shape = self.cameras.setdefault(cam, image_shape(jpegs[0]))  # the crop is scaled back to this size
+            src = image_shape(jpegs[0])
+            w, h = self.size or (src[1], src[0])
+            if self.cameras.setdefault(cam, [h, w, 3]) != [h, w, 3]:
+                raise ValueError(f"{source} {cam}: {src[1]}x{src[0]} frames, the dataset's are "
+                                 f"{self.cameras[cam][1]}x{self.cameras[cam][0]} (pass --size)")
             key = f"observation.images.{cam}"
-            crop = ffmpeg_filter(self.views[cam], shape[1], shape[0]) if cam in self.views else None
+            # as the live runner sees it: resized to the policy's size, then cropped and scaled back to it
+            filters = [f for f in (fit_filter(src[1], src[0], (w, h)),
+                                   ffmpeg_filter(self.views[cam], w, h) if cam in self.views else None) if f]
             encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip,
-                   crop)
+                   ",".join(filters) or None)
         table = pd.DataFrame({
             "observation.state": list(state.astype(np.float32)),
             "action": list(action.astype(np.float32)),
@@ -422,7 +450,8 @@ class Writer:
 def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str = STAGE1_TASK,
             stage2_task: str | None = None, flip: set[str] = frozenset(), fps: float | None = None,
             keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None,
-            protect: list[Path] = (), views: dict[str, View] | None = None) -> dict:
+            protect: list[Path] = (), views: dict[str, View] | None = None,
+            size: tuple[int, int] | None = POLICY_SIZE) -> dict:
     """Write the dataset; returns counts of what was written and skipped. `protect`: more folders --out mustn't hold."""
     if out.exists():
         out_abs = out.resolve()
@@ -431,7 +460,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         if inside:
             raise ValueError(f"--out {out} holds the episodes or skill logs being converted ({inside[0]}); pick another folder")
         shutil.rmtree(out)
-    writer = Writer(out, None, set(flip), views)
+    writer = Writer(out, None, set(flip), views, size)
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
               "gripper_commands": 0, "servo_actions": 0, "skipped": []}
     for folder in folders:
@@ -517,6 +546,9 @@ def main(argv=None) -> int:
     parser.add_argument("--exclude", help="file listing episode folder names to leave out (one per line)")
     parser.add_argument("--cameras-config", help="camera views to crop to (default config/cameras.json)")
     parser.add_argument("--no-crop", action="store_true", help="keep every camera's full frame")
+    parser.add_argument("--size", default="%dx%d" % POLICY_SIZE,
+                        help="WxH every camera is written at, the live policy_image_size (default %(default)s), "
+                             "or 'native' for the recorded size")
     args = parser.parse_args(argv)
     folders = found = episode_folders(args.episodes)
     names = lambda path: {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}  # noqa: E731
@@ -530,12 +562,15 @@ def main(argv=None) -> int:
         print("no episode folders (with episode.json) found")
         return 1
     try:
+        size = None if args.size == "native" else tuple(int(v) for v in args.size.lower().split("x"))
+        if size is not None and (len(size) != 2 or min(size) < 2 or any(v % 2 for v in size)):
+            raise ValueError(f"--size {args.size}: give an even WxH such as 640x480, or 'native'")
         views = {} if args.no_crop else load_views(args.cameras_config)
         for view in views.values():
             print(f"{view.camera}: cropped to {list(view.crop)} of the upright frame (config/cameras.json)")
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
                          set(args.flip), args.fps, args.keep_failed, args.skip_s,
-                         Path(args.skill_logs) if args.skill_logs else None, found, views)
+                         Path(args.skill_logs) if args.skill_logs else None, found, views, size)
     except ValueError as e:
         print(e)
         return 1

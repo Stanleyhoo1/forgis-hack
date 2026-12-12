@@ -67,7 +67,7 @@ def test_convert(tmp_path, monkeypatch):
     assert report["split"] == 2 and report["written"] == 4 and len(report["skipped"]) == 1
 
     info = json.loads((out / "meta/info.json").read_text())
-    assert info["total_episodes"] == 4 and info["features"]["observation.images.cam2"]["shape"] == [48, 64, 3]
+    assert info["total_episodes"] == 4 and info["features"]["observation.images.cam2"]["shape"] == [480, 640, 3]  # written at POLICY_SIZE
     tasks = [json.loads(l)["task"] for l in (out / "meta/tasks.jsonl").read_text().splitlines()]
     assert tasks[0] == m.STAGE1_TASK and "other" in tasks
     modality = json.loads((out / "meta/modality.json").read_text())
@@ -240,3 +240,33 @@ def test_subset_keeps_unselected_episodes(tmp_path):
     (tmp_path / "only.txt").write_text("ep_a\n")
     code = m.main([str(tmp_path), str(tmp_path / "out"), "--out", str(tmp_path / "out"), "--only", str(tmp_path / "only.txt")])
     assert code == 1 and (tmp_path / "out/ep_b/episode.json").exists()
+
+
+def test_fit_filter_matches_live_resize():
+    assert m.fit_filter(640, 480, (640, 480)) is None
+    assert m.fit_filter(1024, 768, (640, 480)) == "scale=640:480:flags=area"
+    assert m.fit_filter(1280, 720, (640, 480)) == "crop=960:720:160:0,scale=640:480:flags=area"
+    assert m.fit_filter(480, 480, (640, 480)) == "crop=480:360:0:60,scale=640:480:flags=area"
+
+
+def test_recorded_size_trains_at_the_live_size(tmp_path):
+    """A 1024x768 cam1 frame comes out as LiveCellPolicyRunner feeds GR00T: turned, area-resized to 640x480, cropped."""
+    import pytest
+
+    cv2 = pytest.importorskip("cv2")
+    from forgis.camera_view import apply_view, ffmpeg_filter, load_views
+
+    view = load_views()["cam1"]
+    yy, xx = np.mgrid[0:768, 0:1024]
+    raw = np.stack([xx * 255 // 1023, yy * 255 // 767, ((xx // 64 + yy // 64) % 2) * 255], -1).astype(np.uint8)
+    ok, jpeg = cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    mp4 = tmp_path / "cam1.mp4"
+    m.encode([jpeg.tobytes()] * 3, mp4, 15.0, True, f"{m.fit_filter(1024, 768, m.POLICY_SIZE)},{ffmpeg_filter(view, 640, 480)}")
+    cap = cv2.VideoCapture(str(mp4))
+    ok, trained_on = cap.read()
+    cap.release()
+    assert ok and trained_on.shape == (480, 640, 3)
+    live = cv2.resize(cv2.rotate(cv2.imdecode(jpeg, cv2.IMREAD_COLOR), cv2.ROTATE_180), (640, 480),
+                      interpolation=cv2.INTER_AREA)
+    served = apply_view(live, view)
+    assert np.abs(trained_on.astype(int) - served.astype(int)).mean() < 6.0
