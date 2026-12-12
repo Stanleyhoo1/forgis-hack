@@ -827,6 +827,31 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn(f"DATA_ROOT             = {home}", res_auto.stdout)
             self.assertNotIn("/opt/dlami/nvme", res_auto.stdout)
 
+            # A path whose df mountpoint is ephemeral (e.g. /data mounted on /opt/dlami/nvme) must also warn.
+            data_dir = root / "data_alias"
+            data_dir.mkdir()
+            df_stub2 = fake_bin / "df"
+            df_stub2.write_text(
+                '#!/usr/bin/env bash\n'
+                'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                f'if [[ "$*" == *"{data_dir}"* ]]; then\n'
+                '  echo "/dev/nvme1n1 2000000000 1000 1782579200 1% /opt/dlami/nvme"\n'
+                'else\n'
+                '  echo "/dev/root 500000000 36000000 463470592 8% /"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            df_stub2.chmod(0o755)
+            res_mp = run_setup(
+                ["--dry-run", "--only", "base"],
+                env_overrides={
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "DATA_ROOT": str(data_dir / "forgis-brev"),
+                },
+            )
+            self.assertEqual(res_mp.returncode, 0, res_mp.stderr)
+            self.assertIn("ephemeral/local-NVMe path", res_mp.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,11 +84,34 @@ uv_version_number() {
   uv --version 2>/dev/null | sed -n 's/^uv \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1
 }
 
-is_ephemeral_path() {
+_matches_ephemeral_prefix() {
   case "${1%/}/" in
     /ephemeral/*|/opt/dlami/nvme/*|/nvme/*|/scratch/*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+is_ephemeral_path() {
+  local raw="${1:-}" resolved="" probe="" mp=""
+  [ -n "$raw" ] || return 1
+  _matches_ephemeral_prefix "$raw" && return 0
+
+  if command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -f "$raw" 2>/dev/null || true)"
+  elif command -v realpath >/dev/null 2>&1; then
+    resolved="$(realpath "$raw" 2>/dev/null || true)"
+  fi
+  [ -n "$resolved" ] && _matches_ephemeral_prefix "$resolved" && return 0
+
+  probe="${resolved:-$raw}"
+  while [ -n "$probe" ] && [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+    probe="$(dirname "$probe")"
+  done
+  if [ -e "$probe" ]; then
+    mp="$(df -Pk "$probe" 2>/dev/null | awk 'NR==2 {$1=$2=$3=$4=$5=""; sub(/^[ \t]+/, ""); print}' || true)"
+    [ -n "$mp" ] && _matches_ephemeral_prefix "$mp" && return 0
+  fi
+  return 1
 }
 
 detect_data_root() {
