@@ -159,21 +159,24 @@ def patch_corrupt(frames: list[bytes]) -> tuple[list[bytes], int, int]:
     them, since a copy compared with itself never looks torn.
     """
     starts = [i for i in range(len(frames)) if i == 0 or frames[i] != frames[i - 1]]
-    fixed, bad, torn = patch_distinct([frames[i] for i in starts])
+    mended, bad, torn = mend_distinct([frames[i] for i in starts])
     owner = np.searchsorted(starts, np.arange(len(frames)), side="right") - 1
-    return [fixed[k] for k in owner], bad, torn
-
-
-def patch_distinct(frames: list[bytes]) -> tuple[list[bytes], int, int]:
-    masks = torn_rows(frames)
-    good = [i for i, mask in enumerate(masks) if mask is not None]
+    rows = [mended[k] for k in owner]
+    good = [i for i, frame in enumerate(rows) if frame is not None]
     if not good:
         raise ValueError("no decodable frames")
     out, k = [], 0
-    for i in range(len(frames)):
+    for i in range(len(rows)):  # per row, so each repeat of a bad image takes the image nearest its own time
         while k + 1 < len(good) and abs(good[k + 1] - i) <= abs(good[k] - i):
             k += 1
-        out.append(frames[good[k]])
+        out.append(rows[good[k]])
+    return out, bad, torn
+
+
+def mend_distinct(frames: list[bytes]) -> tuple[list[bytes | None], int, int]:
+    """Distinct images with torn bands mended from a neighbour and undecodable ones as None; (frames, corrupt, torn)."""
+    masks = torn_rows(frames)
+    out: list[bytes | None] = [None if mask is None else frame for frame, mask in zip(frames, masks)]
     torn = 0
     for i, mask in enumerate(masks):
         if mask is not None and mask.any():
@@ -183,7 +186,7 @@ def patch_distinct(frames: list[bytes]) -> tuple[list[bytes], int, int]:
             if donor is not None:
                 out[i] = mend(frames[i], frames[donor], mask)
             torn += 1
-    return out, len(frames) - len(good), torn
+    return out, out.count(None), torn
 
 
 def encode(frames: list[bytes], path: Path, fps: float, flip: bool) -> None:

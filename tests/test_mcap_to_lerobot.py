@@ -172,3 +172,9 @@ def test_mend_skips_donor_torn_next_to_band():
     fixed, _, _ = m.patch_corrupt(frames)
     mended = np.asarray(Image.open(io.BytesIO(fixed[2])).convert("L"), dtype=np.float32)
     assert np.abs(mended[384:416] - still[2][384:416]).mean() < 6
+
+
+def test_repeated_corrupt_frame_takes_nearest_per_row():
+    frames = [jpeg(10)] * 2 + [b"\xff\xd8broken"] * 4 + [jpeg(200)] * 2
+    fixed, bad, _ = m.patch_corrupt(frames)
+    assert bad == 1 and fixed[2:4] == [frames[0]] * 2 and fixed[4:6] == [frames[7]] * 2
