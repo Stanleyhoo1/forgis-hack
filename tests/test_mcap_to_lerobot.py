@@ -72,3 +72,15 @@ def test_convert(tmp_path, monkeypatch):
     assert total == info["total_frames"]
     first = pd.read_parquet(out / "data/chunk-000/episode_000000.parquet")
     assert first["action"].iloc[0][0] > first["observation.state"].iloc[0][0]  # action is the next step
+
+
+def test_refuses_out_holding_episodes(tmp_path):
+    (tmp_path / "ep").mkdir()
+    (tmp_path / "ep" / "episode.json").write_text("{}")
+    try:
+        m.convert([tmp_path / "ep"], tmp_path)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected a refusal")
+    assert (tmp_path / "ep" / "episode.json").exists()

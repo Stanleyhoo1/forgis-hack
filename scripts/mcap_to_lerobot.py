@@ -210,6 +210,10 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             keep_failed: bool = False) -> dict:
     """Write the dataset; returns counts of what was written and skipped."""
     if out.exists():
+        out_abs = out.resolve()
+        inside = [f for f in folders if f.resolve() == out_abs or out_abs in f.resolve().parents]
+        if inside:
+            raise ValueError(f"--out {out} holds the episodes being converted ({inside[0]}); pick another folder")
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip))
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "whole": 0, "skipped": []}
@@ -262,8 +266,12 @@ def main(argv=None) -> int:
     if not folders:
         print("no episode folders (with episode.json) found")
         return 1
-    report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
-                     set(args.flip), args.fps, args.keep_failed)
+    try:
+        report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
+                         set(args.flip), args.fps, args.keep_failed)
+    except ValueError as e:
+        print(e)
+        return 1
     print(f"{report['episodes_in']} episodes in: {report['split']} split, {report['whole']} whole, "
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:
