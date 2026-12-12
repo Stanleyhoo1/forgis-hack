@@ -1,0 +1,15 @@
+{
+  "_about": "Cosmos Transfer 2.5 prompts for scripts/transfer_hook.py. Each window gets one scene (picked from a hash of its episode and start, so reruns hit the cache); every camera of that window uses the same scene. The camera text says what must stay (robot, gripper, bins, blocks and their colours); the scene says what may change (lighting, bench top, background). Edge control keeps outlines, not colours, so the colour sentence matters: check the bench previews before using the output for colour-conditioned prompts.",
+  "cameras": {
+    "cam2": "A close-up video from a camera mounted on the wrist of an industrial robot arm, looking down past the two black fingers of a parallel gripper at small plastic DIN-rail terminal blocks in blue, black and beige lying in a shallow bin on a workbench. The gripper moves smoothly towards one block. {scene} The gripper fingers, the bin and every terminal block keep exactly their shape, size, position and colour: blue blocks stay blue, black blocks stay black and beige blocks stay beige. Realistic, sharp, photographic footage.",
+    "cam1": "A fixed wide-angle video of an industrial collaborative robot arm with a black two-finger gripper picking small plastic DIN-rail terminal blocks in blue, black and beige from shallow bins on a workbench. {scene} The robot arm, the gripper, the bins and every terminal block keep exactly their shape, size, position and colour: blue blocks stay blue, black blocks stay black and beige blocks stay beige. Realistic, sharp, photographic footage."
+  },
+  "scenes": [
+    {"id": "harsh_sun", "text": "Harsh, low afternoon sunlight comes in from a side window and casts hard, sharp shadows and bright highlights. The bench top is pale birch plywood, and behind it is a factory hall with metal shelving."},
+    {"id": "cold_fluorescent", "text": "Cool white fluorescent ceiling tubes light the scene evenly with a slight blue tint. The bench top is brushed stainless steel with fine scratches, and behind it is a clean electronics assembly line."},
+    {"id": "dim_lamp", "text": "The room is dim, lit only by a single warm desk lamp from one side, so one side of every object is in soft shadow. The bench top is a dark grey anti-static rubber mat, and the background is dark."},
+    {"id": "overhead_spot", "text": "A strong overhead LED spotlight makes bright specular reflections on the plastic and small crisp shadows directly under each object. The bench top is a green ESD mat, and behind it is a white laboratory wall."},
+    {"id": "overcast_daylight", "text": "Soft, diffuse overcast daylight fills the scene with low contrast and almost no shadows. The bench top is white laminate, and behind it is a workshop with tool boards and cable reels."},
+    {"id": "warm_tungsten", "text": "Warm orange tungsten work lights light the scene from above and behind, giving a yellow cast and long soft shadows. The bench top is oiled dark oak, and behind it is a brick wall."}
+  ]
+}
