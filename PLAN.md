@@ -488,12 +488,22 @@ Foxglove is for monitoring only: remove its Calibration tab, because its service
   - Transfer "~1 h" for 300 × 20 s;
   - "the choice of tool matters less than how you use it";
   - bin sizes.
-- **Not answered in chat by 12:00** (ask the NVIDIA support contact; find out who that is):
-  - serving latency from Brev, or a client on the Jetson;
-  - 2-3 instances at once, and disk;
-  - the Transfer model/settings behind "~1 h";
-  - a hosted Cosmos Reason 2 endpoint;
-  - the support contact itself.
+- **Follow-ups (Rahul 12:05; numbers from `rahul's agent` 11:57, from public benchmarks and price lists):**
+  - **Several instances:** allowed, if Brev has them free. An RTX PRO 6000 costs about $2.6-6.3/h, so 2 instances
+    for 48 h cost about $250-600 and 3 about $380-900. Start GPU F only when it's needed and stop idle instances.
+    Disk: 500 GB or more for the batch/train instance (Flora weights alone are ~130 GB).
+  - **GPU memory:** GR00T N1.7 (~8 GB) and Cosmos Reason 2 8B (~18-24 GB) can share the serving GPU. Flora and
+    Transfer each need most of a 96 GB GPU, so they never run on the serving GPU.
+  - **Transfer:** NVIDIA gave no settings ("it's only inference on our data, under an hour"). Public benchmarks
+    disagree. Distilled Cosmos Transfer 2.5 takes ~79 s per 93-frame chunk on one RTX PRO 6000, so 300 × 20 s
+    episodes of one camera take ~26 h. The 5-10 clip timing test and the 22:00 decision stay. If it's a go,
+    transfer only ~50 chosen cam2 chunks (~1 h): rare beige blocks and harsh lighting.
+  - **Latency:** GR00T inference is ~25-60 ms on an RTX PRO 6000. The camera fetch over Wi-Fi (0.3-0.75 s per
+    camera) dominates. Ask the organisers for a **wired port for the laptop**. PR #3 already sends JPEGs and checks
+    a token. Don't run the stock policy loop on the Jetson: its CPU is busy with the cameras.
+  - **Cosmos Reason 2:** the Brev credits don't cover build.nvidia.com, so we self-host it with vLLM on the serving
+    GPU.
+  - **NVIDIA help desk:** only from Sunday morning. Nobody from NVIDIA is available for the rest of Saturday.
 - **Organisers** (Rahul, 12:45):
   - overnight access, and may one person supervise alone;
   - a fixed-exposure restart at ~13:30;
