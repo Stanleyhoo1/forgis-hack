@@ -118,7 +118,7 @@ if ! skip 6; then
     "$@"
 fi
 # the newest checkpoint, also under $RUN/<experiment name> when --experiment-name is given
-CKPT=$(find "$RUN" -maxdepth 2 -type d -name 'checkpoint-*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+CKPT=$(find "$RUN" -maxdepth 2 -type d -name 'checkpoint-*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2- || true)
 note checkpoint="${CKPT:-none}"
 
 CURRENT=7; if ! skip 7 && [ -n "$CKPT" ] && [ -s "$WORK/heldout.txt" ]; then
