@@ -28,6 +28,8 @@ gripper:
   model: robotiq_2f140
   open_width_m: 0.1384     # PR #1 / PR #2 (POS 0); gripper value 0 = open .. 1 = closed between these widths
   closed_width_m: 0.0148   # empty close (POS 228)
+  dataset_open_width_m: 0.140047660728 # with dataset_closed_width_m 0, open (0.1384) is written as 0.011765, exactly the
+  dataset_closed_width_m: 0.0         # real recordings' open gripper (3/255): GR00T's min-max of a constant must match
   coupling_m: 0.0071       # flange face to the 2F-140's base face. tool.xacro guesses 0.011 (TO MEASURE) with its tips
                            # at 0.232; Robotiq's model reaches 0.2329 closed, so 0.0071 puts the closed STOCK pad ends
                            # at the 0.240 TCP (make_urdf.py and the tests check this; the stock pads are not drawn)
@@ -193,17 +195,19 @@ episode:
                                  # it) above the target block's top, NOT the camera: cam2 is 0.164 m behind the TCP,
                                  # so it is then 0.28-0.32 m above the block (its calibrated range). Matches the real
                                  # stage-1 demos' end (tips ~8-12 cm over the block; Devin's QA, 2026-12-12)
-  hover_hold_s: 2.2              # the real demos end still for >= 2 s
+  hover_hold_s: [2.5, 7.0]       # the real demos end still for 2.3-12.9 s (median 5; run 2's 13, 2026-12-12)
   hover_xy_jitter_m: 0.01        # where over the block the TCP stops
   hover_yaw_jitter_deg: 20       # tool yaw at the hover, about the block's long axis or the bin's axis
   hover_yaw_modes: {block: 0.5, bin: 0.5}   # fingers across the block's long axis / tool x across the source bin
   max_yaw_change_deg: 60         # wrist turn from the start at most (else the bin's axis): stage 1 stays short
   max_joint_speed_rad_s: 0.5     # servo cap
   typical_joint_speed_rad_s: [0.2, 0.3]
-  max_tcp_speed_m_s: 0.25
+  max_tcp_speed_m_s: 0.042       # peak; the real gamepad demos jog at 29 mm/s median while moving, 40 max (run 2's 13)
   max_joint_accel_rad_s2: 1.0    # every move is min-jerk and at least 0.5 s
   max_tcp_accel_m_s2: 0.5
-  max_duration_s: 10             # the real stage 1 gives up after 8-10 s: longer episodes run faster (<= servo cap)
+  max_duration_s: 90             # longer episodes run faster (<= servo cap). The real demos take 14-87 s
+  pauses: {count: [1, 6], duration_s: [0.4, 3.0], min_leg_s: 0.6}   # stop and go along the path, as the real demos
+                                 # (~7 pauses, 0.7 s median, p90 3.6 s); one more before the descent
   rim_clearance_m: 0.03          # the pink fingertips (32 mm under the TCP) stay this far above the source bin's rim
                                  # until the hover
   pre_hover_extra_m: [0.0, 0.04] # the approach ends this much above the hover (at least rim + clearance), then down

@@ -1,0 +1,3 @@
+
+# a symlink to the main checkout's venv in extra worktrees (".venv/" only matches directories)
+/.venv

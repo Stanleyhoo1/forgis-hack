@@ -12,7 +12,9 @@ The motion, sampled at episode.fps (15):
    the source bin's rim (a joint-space move, like move_j, or a straight TCP line, like move_l: picked at random; the
    TCP stays above the rim + clearance + the 32 mm from the TCP down to the fingertips all along);
 3. straight down (TCP line) to the hover, if the hover is lower than the pre-hover;
-4. still at the hover for episode.hover_hold_s (1 s).
+4. still at the hover for episode.hover_hold_s.
+With episode.pauses, the approach stops and goes along its own path, and pauses before the descent (the real gamepad
+demos move at ~30 mm/s and stop ~7 times).
 Each move is minimum-jerk (zero velocity and acceleration at both ends) and timed so its fastest joint peaks at a
 speed drawn from episode.typical_joint_speed_rad_s (0.2-0.3 rad/s), never above max_joint_speed_rad_s (0.5), with
 the TCP at most episode.max_tcp_speed_m_s (default 0.25 m/s), accelerations about max_joint_accel_rad_s2 (1.0) and
@@ -66,6 +68,7 @@ def settings(cfg: dict) -> dict:
         "approach_interp": dict(E.get("approach_interp", {"joint": 0.5, "cartesian": 0.5})),
         "max_yaw_change_deg": float(E.get("max_yaw_change_deg", 60.0)),
         "max_duration_s": float(E.get("max_duration_s", 10.0)),
+        "pauses": dict(E.get("pauses") or {}),
         "joint_jitter_deg": np.asarray(st.get("joint_jitter_deg", (12, 8, 10, 10, 8, 20)), float),
         "still_s": tuple(st.get("still_s", (0.2, 0.6))),
         "start_min_tcp_z_m": float(st.get("min_tcp_z_m", 0.30)),
@@ -250,6 +253,45 @@ def min_jerk(s: np.ndarray) -> np.ndarray:
 
 MJ_PEAK = 1.875  # peak of d(min_jerk)/ds
 MJ_ACC = 5.7735  # peak of d2(min_jerk)/ds2 (10 / sqrt(3))
+_MJ_S = np.linspace(0.0, 1.0, 4001)
+_MJ_U = None
+
+
+def inverse_min_jerk(u: Any) -> np.ndarray:
+    """s in 0..1 with min_jerk(s) = u (it is monotonic)."""
+    global _MJ_U
+    if _MJ_U is None:
+        _MJ_U = min_jerk(_MJ_S)
+    return np.interp(np.clip(np.asarray(u, float), 0.0, 1.0), _MJ_U, _MJ_S)
+
+
+def with_pauses(move: tuple[float, Any], rng: np.random.Generator, pauses: dict) -> tuple[float, Any]:
+    """A min-jerk move (T, q(t) = path(min_jerk(t / T))) as stop-and-go: several min-jerk legs along the SAME path
+    with still pauses between them, as the real gamepad demos do (they stop ~7 times, 0.7 s median). Every frame is
+    a point of the path the move was checked on, and each leg keeps the move's average and peak speed (longer legs
+    than pauses["min_leg_s"] only). pauses: {count: [lo, hi], duration_s: [lo, hi], min_leg_s}; {} leaves it."""
+    T, f = move[0], move[1]
+    if not pauses:
+        return move
+    lo, hi = pauses.get("count", (0, 0))
+    min_leg = float(pauses.get("min_leg_s", 0.6))
+    k = min(int(rng.integers(int(lo), int(hi) + 1)), int(T // min_leg) - 1)
+    if k <= 0:
+        return move
+    u = np.concatenate([[0.0], np.sort(rng.uniform(0.0, 1.0, k)), [1.0]])   # path fractions where it stops
+    legs = np.maximum(np.diff(u) * T, min_leg)
+    waits = np.array([_uniform(pauses.get("duration_s", (0.4, 3.0)), rng) for _ in range(k)])
+    starts = np.concatenate([[0.0], np.cumsum(legs[:-1] + waits)])            # each leg's start time
+    total = float(starts[-1] + legs[-1])
+
+    def q_of_t(t: Any) -> np.ndarray:
+        t = np.atleast_1d(np.asarray(t, float))
+        i = np.clip(np.searchsorted(starts, t, side="right") - 1, 0, k)
+        frac = np.clip((t - starts[i]) / legs[i], 0.0, 1.0)                    # 1 during the pause after leg i
+        path_u = u[i] + min_jerk(frac) * (u[i + 1] - u[i])
+        return f(inverse_min_jerk(path_u) * T)
+
+    return total, q_of_t
 
 
 def joint_move(q0: np.ndarray, q1: np.ndarray, v_peak: float, robot: M.Ur12e | None = None,
@@ -438,7 +480,7 @@ def approach_episode(robot: M.Ur12e, scene: S.SceneSpec, target_id: int, rng: np
             reasons.append("no clear path to the pre-hover")
             continue
         q_p_end = move_a[1]([move_a[0]])[0]
-        segs.append((f"approach ({interp})", *move_a))
+        segs.append((f"approach ({interp})", *with_pauses(move_a, rng, st["pauses"])))
         if q_p is not q_h:
             move_b = cartesian_move(robot, robot.fk(q_p_end), T_h, q_p_end, v_peak, st["max_tcp_speed"],
                                     st["max_joint_accel"], st["max_tcp_accel"])
@@ -449,6 +491,9 @@ def approach_episode(robot: M.Ur12e, scene: S.SceneSpec, target_id: int, rng: np
             if any(gripper_clear(robot, qq, obstacles, g, st["clearance_m"]) for qq in move_b[1](ts)):
                 reasons.append("descent collides")
                 continue
+            if st["pauses"]:   # a stop before the last move down, as the real demos do
+                wait = _uniform(st["pauses"].get("duration_s", (0.4, 3.0)), rng)
+                segs.append(("pause", wait, lambda t, q=q_p_end: np.tile(q, (len(np.atleast_1d(t)), 1))))
             segs.append(("descent (cartesian)", *move_b))
         traj = _sample(segs, q0, still, hold, fps)
         joints = traj["joints"]

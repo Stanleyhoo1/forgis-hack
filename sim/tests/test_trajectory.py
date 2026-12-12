@@ -64,8 +64,10 @@ def test_limits_and_speeds(cfg, robot, episodes):
         assert all(robot.within_limits(x) for x in q)
         v = np.abs(np.diff(q, axis=0)) * fps
         assert v.max() <= vmax + 1e-9
-        assert 0.7 * lo <= v.max()  # it does move at a typical speed
-        assert tr["meta"]["max_tcp_speed_m_s"] <= cfg["episode"].get("max_tcp_speed_m_s", 0.25) * 1.05
+        v_tcp = cfg["episode"].get("max_tcp_speed_m_s", 0.25)
+        # it does move at a typical speed: a joint at the typical speed, or the TCP near its cap (the real jog speed)
+        assert 0.7 * lo <= v.max() or tr["meta"]["max_tcp_speed_m_s"] >= 0.7 * v_tcp
+        assert tr["meta"]["max_tcp_speed_m_s"] <= v_tcp * 1.05
 
 
 def test_smooth(cfg, episodes):
@@ -83,6 +85,7 @@ def test_smooth(cfg, episodes):
 def test_still_start_and_hover_hold(cfg, episodes):
     fps = cfg["episode"]["fps"]
     hold = cfg["episode"]["hover_hold_s"]
+    hold = min(hold) if isinstance(hold, (list, tuple)) else hold
     for _, tr in episodes:
         q = tr["joints"]
         k = int(round(hold * fps))
@@ -164,3 +167,24 @@ def test_obstacles_catch_collisions(cfg, robot):
     assert "source" in at(wall[0], wall[1], z0 + src["size_m"][2] - 0.03, yaw=src["pose"][2])
     assert "kit" in at(kit["pose"][0], kit["pose"][1], z0 + 0.03, yaw=kit["pose"][2])  # into the kit box
     assert not at(src["pose"][0], src["pose"][1], z0 + src["size_m"][2] + 0.05)  # well above the empty bin
+
+
+def test_with_pauses_stays_on_the_path(robot):
+    """Stop-and-go keeps every frame on the move's own path (the one checked for clearance), ends where it ended,
+    never goes faster than the move, and is still during the pauses."""
+    q0 = robot.home.copy()
+    q1 = q0 + np.radians([10, 5, -8, 6, 3, 30])
+    move = TJ.joint_move(q0, q1, 0.25)
+    pauses = {"count": [3, 3], "duration_s": [1.0, 1.0], "min_leg_s": 0.3}
+    T2, f2 = TJ.with_pauses(move, np.random.default_rng(0), pauses)
+    assert T2 >= move[0] + 3.0 - 1e-9
+    t = np.arange(0, T2, 1 / 150)
+    Q = f2(t)
+    s = (Q - q0) @ (q1 - q0) / np.dot(q1 - q0, q1 - q0)            # joint moves are straight lines in joint space
+    assert np.abs(Q - (q0 + np.outer(s, q1 - q0))).max() < 1e-9      # on the path
+    assert np.all(np.diff(s) >= -1e-9) and np.allclose(f2([T2])[0], q1, atol=1e-6)
+    v = np.abs(np.diff(Q, axis=0)).max(1) * 150
+    v_ref = np.abs(np.diff(move[1](np.arange(0, move[0], 1 / 150)), axis=0)).max(1) * 150
+    assert v.max() <= v_ref.max() * 1.02
+    assert (v < 1e-9).sum() >= 3 * 150 * 0.95                       # ~3 s still in all
+    assert TJ.with_pauses(move, np.random.default_rng(0), {}) is move

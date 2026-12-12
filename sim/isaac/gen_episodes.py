@@ -196,8 +196,11 @@ def run(args: argparse.Namespace, cfg: dict, robot: M.Ur12e, sim: Any, trajector
         fx_rng = np.random.default_rng([args.seed, index, attempt, 7])
         frames: dict[str, list[np.ndarray]] = {c: [] for c in sim.cams}
         t1 = time.perf_counter()
+        last = None
         for k in range(len(joints)):
-            out = sim.render(joints[k], float(grip[k]))
+            key = (joints[k].tobytes(), float(grip[k]))
+            if key != last:   # still frames (start, pauses, hold) reuse the render; the camera effects stay per frame
+                out, last = sim.render(joints[k], float(grip[k])), key
             for c in sim.cams:
                 f = out[c]
                 frames[c].append(io.camera_effects(f, scene.camera, fx_rng) if effects else f)

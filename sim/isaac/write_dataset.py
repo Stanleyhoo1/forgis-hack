@@ -38,7 +38,9 @@ def convert(frames_root: str | Path, dataset_root: str | Path, cfg: dict | None 
     from sim.twin.lerobot_writer import EpisodeWriter, check_dataset
 
     cfg = cfg if cfg is not None else M.load_config()
-    writer = EpisodeWriter(dataset_root, cfg, overwrite=overwrite, cam1_fill=cam1_fill, views=views)
+    # the action's gripper = the next step's state, as the real stage-1 recordings (no /gripper/command) have it
+    writer = EpisodeWriter(dataset_root, cfg, overwrite=overwrite, cam1_fill=cam1_fill, views=views,
+                           gripper_action="measured")
     have = {e.get("source") for e in writer.episodes}
     added = 0
     for index in io.done_indices(frames_root):
