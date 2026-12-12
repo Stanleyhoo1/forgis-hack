@@ -63,6 +63,25 @@ strip_trailing_slash() {
   fi
 }
 
+# Return 0 if semantic version $1 < $2 (major.minor.patch), else 1.
+version_lt() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, va, "."); nb = split(b, vb, ".");
+    n = (na > nb ? na : nb);
+    for (i = 1; i <= n; i++) {
+      ia = (i <= na ? va[i] + 0 : 0);
+      ib = (i <= nb ? vb[i] + 0 : 0);
+      if (ia < ib) exit 0;
+      if (ia > ib) exit 1;
+    }
+    exit 1;
+  }'
+}
+
+uv_version_number() {
+  uv --version 2>/dev/null | sed -n 's/^uv \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
 detect_data_root() {
   if [ -n "${DATA_ROOT:-}" ]; then
     strip_trailing_slash "$DATA_ROOT"
@@ -164,8 +183,9 @@ Components:
               - $FLORA_DIR/.venv-annotation (torch==2.11.0 torchvision==0.26.0 cu128
                 + captioner/batch_utils/requirements.txt)
               - $FLORA_DIR/.venv-rewarder (rewarder/batch_utils/requirements.txt)
-  reason2   Optional isolated venv ($REASON2_VENV) with vllm>=0.11.0 for serving
-            nvidia/Cosmos-Reason2-8B without conflicting with GR00T or Flora.
+  reason2   Optional isolated venv ($REASON2_VENV) with vllm>=0.11.0 and
+            transformers>=4.57.0 for serving nvidia/Cosmos-Reason2-8B without
+            conflicting with GR00T or Flora.
 
 Configurable environment variables (all optional):
   DATA_ROOT                     Base dir on largest writable disk (default: auto-detected)
@@ -193,6 +213,7 @@ Configurable environment variables (all optional):
   REASON2_MODEL                 default: nvidia/Cosmos-Reason2-8B
   REASON2_PORT                  default: 8000
   REASON2_MAX_MODEL_LEN         default: 16384
+  REASON2_GPU_MEM_UTIL          vLLM GPU memory fraction when co-hosted (default: 0.45)
   BASE_MODEL                    default: nvidia/GR00T-N1.7-3B
   SERVER_PORT                   default: 5555
   WITH_REASON2                  Set to 1 to include reason2 by default (default: 0)
@@ -315,6 +336,8 @@ REASON2_PYTHON="${REASON2_PYTHON:-3.12}"
 REASON2_MODEL="${REASON2_MODEL:-nvidia/Cosmos-Reason2-8B}"
 REASON2_PORT="${REASON2_PORT:-8000}"
 REASON2_MAX_MODEL_LEN="${REASON2_MAX_MODEL_LEN:-16384}"
+REASON2_GPU_MEM_UTIL="${REASON2_GPU_MEM_UTIL:-0.45}"
+UV_MIN_VERSION="${UV_MIN_VERSION:-0.8.4}"
 BASE_MODEL="${BASE_MODEL:-nvidia/GR00T-N1.7-3B}"
 SERVER_PORT="${SERVER_PORT:-5555}"
 WITH_REASON2="${WITH_REASON2:-0}"
@@ -473,7 +496,7 @@ sync_git_repo() {
     return 0
   fi
 
-  if [ -d "$dest/.git" ]; then
+  if [ -e "$dest/.git" ]; then
     local dirty
     dirty="$(git -C "$dest" status --porcelain 2>/dev/null || true)"
     if [ -n "$dirty" ]; then
@@ -544,7 +567,7 @@ check_repo_pr_files() {
   local missing_pr3=0
   local f
 
-  for f in scripts/pipeline.sh scripts/mcap_to_lerobot.py scripts/flora_steps.py config/groot/ur12e_config.py; do
+  for f in scripts/pipeline.sh scripts/train_groot.sh scripts/mcap_to_lerobot.py scripts/flora_steps.py config/groot/ur12e_config.py; do
     if [ ! -f "$REPO/$f" ]; then
       missing_pr1=1
     fi
@@ -557,7 +580,7 @@ check_repo_pr_files() {
   done
 
   if [ "$missing_pr1" = "1" ]; then
-    log_warn "PR #1 pipeline files (scripts/pipeline.sh, scripts/mcap_to_lerobot.py, scripts/flora_steps.py, config/groot/ur12e_config.py) are not yet merged on this branch."
+    log_warn "PR #1 pipeline files (scripts/pipeline.sh, scripts/train_groot.sh, scripts/mcap_to_lerobot.py, scripts/flora_steps.py, config/groot/ur12e_config.py) are not yet merged on this branch."
     log_info "To bring in PR #1 (recommended merge order in PLAN.md §9.3: PR #1 -> PR #3 -> PR #2):"
     log_info "  git fetch origin pull/1/head:pr-1 && git merge pr-1"
   else
@@ -606,9 +629,15 @@ setup_base() {
     fi
   fi
 
-  # Install uv (official Astral installer) if missing.
+  # Install uv (official Astral installer) if missing; warn if pre-installed uv < 0.8.4.
   if command -v uv >/dev/null 2>&1; then
-    log_ok "uv already installed: $(uv --version)"
+    local uv_ver
+    uv_ver="$(uv_version_number)"
+    if [ -n "$uv_ver" ] && version_lt "$uv_ver" "$UV_MIN_VERSION"; then
+      log_warn "uv ${uv_ver} is older than ${UV_MIN_VERSION} (required by Isaac-GR00T for [tool.uv.extra-build-dependencies] / flash-attn). Upgrade with: uv self update"
+    else
+      log_ok "uv already installed: $(uv --version)"
+    fi
   else
     run_shell 'curl -LsSf https://astral.sh/uv/install.sh | sh'
     [ "$DRY_RUN" = "1" ] || hash -r
@@ -679,15 +708,19 @@ setup_groot() {
   # Official verification command from NVIDIA/Isaac-GR00T README.
   run_in_dir "$GR00T_DIR" uv run python -c "import gr00t; print('GR00T installed successfully')"
 
-  # Verify PR #3 scripts/groot_server.py runtime imports (never mutating Isaac-GR00T pyproject.toml).
+  # Verify PR #3 scripts/groot_server.py runtime imports including JPEG decoder (cv2 or PIL),
+  # without mutating Isaac-GR00T pyproject.toml.
   if [ "$DRY_RUN" = "1" ]; then
     run_in_dir "$GR00T_DIR" uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy; print('groot_server deps OK')"
+    run_shell "(cd $(printf '%q' "$GR00T_DIR") && (uv run --no-sync python -c \"import cv2\" || uv run --no-sync python -c \"from PIL import Image\"))"
   else
     if ! (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1); then
       log_warn "One or more PR #3 scripts/groot_server.py deps (e.g. msgpack_numpy) are not bundled in Isaac-GR00T's uv.lock."
       log_info "Launch scripts/groot_server.py with: uv run --with msgpack-numpy python \"$REPO/scripts/groot_server.py\" ..."
+    elif ! (cd "$GR00T_DIR" && (uv run --no-sync python -c "import cv2" >/dev/null 2>&1 || uv run --no-sync python -c "from PIL import Image" >/dev/null 2>&1)); then
+      log_warn "Neither cv2 nor PIL (Pillow) is importable in GR00T_DIR (required by forgis/groot_client.py JPEG decoding in scripts/groot_server.py)."
     else
-      log_ok "Isaac-GR00T env has all scripts/groot_server.py runtime deps"
+      log_ok "Isaac-GR00T env has all scripts/groot_server.py runtime + JPEG decoder deps"
     fi
   fi
 
@@ -734,12 +767,13 @@ setup_reason2() {
   run_cmd mkdir -p "$(dirname "$REASON2_VENV")"
   create_python_venv "$REASON2_VENV" "$REASON2_PYTHON"
 
-  # Per official nvidia-cosmos/cosmos-reason2 README: vllm>=0.11.0 required for Qwen3-VL / Cosmos-Reason2.
+  # Per official nvidia-cosmos/cosmos-reason2 README: vllm>=0.11.0 and transformers>=4.57.0
+  # are required for Qwen3-VL / Cosmos-Reason2 support.
   if command -v uv >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ]; then
-    run_cmd uv pip install --python "$REASON2_VENV/bin/python" "vllm>=0.11.0" --torch-backend=auto
+    run_cmd uv pip install --python "$REASON2_VENV/bin/python" "vllm>=0.11.0" "transformers>=4.57.0" --torch-backend=auto
   else
     run_cmd "$REASON2_VENV/bin/python" -m pip install --upgrade pip
-    run_cmd "$REASON2_VENV/bin/python" -m pip install "vllm>=0.11.0"
+    run_cmd "$REASON2_VENV/bin/python" -m pip install "vllm>=0.11.0" "transformers>=4.57.0"
   fi
 }
 
@@ -798,7 +832,13 @@ run_checks() {
 
   # 3. Core CLI tools
   if command -v uv >/dev/null 2>&1; then
-    _ok "uv: $(uv --version)"
+    local uv_ver
+    uv_ver="$(uv_version_number)"
+    if [ -n "$uv_ver" ] && version_lt "$uv_ver" "$UV_MIN_VERSION"; then
+      _warn "uv ${uv_ver} < ${UV_MIN_VERSION} (Isaac-GR00T requires uv >= ${UV_MIN_VERSION} for flash-attn build metadata; upgrade with: uv self update)"
+    else
+      _ok "uv: $(uv --version)"
+    fi
   else
     _fail "uv not found on PATH"
   fi
@@ -843,10 +883,11 @@ run_checks() {
     _ok "GR00T_DIR checkout present: $GR00T_DIR"
     if command -v uv >/dev/null 2>&1 && (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t" >/dev/null 2>&1); then
       _ok "GR00T_DIR uv environment imports gr00t"
-      if (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1); then
-        _ok "GR00T_DIR uv environment imports groot_server.py deps (tyro, zmq, msgpack, msgpack_numpy)"
+      if (cd "$GR00T_DIR" && uv run --no-sync python -c "import gr00t.eval.run_gr00t_server, tyro, zmq, msgpack, msgpack_numpy" >/dev/null 2>&1) \
+         && (cd "$GR00T_DIR" && (uv run --no-sync python -c "import cv2" >/dev/null 2>&1 || uv run --no-sync python -c "from PIL import Image" >/dev/null 2>&1)); then
+        _ok "GR00T_DIR uv environment imports groot_server.py deps (tyro, zmq, msgpack, msgpack_numpy, cv2/PIL)"
       else
-        _warn "GR00T_DIR uv environment missing one of scripts/groot_server.py deps (check msgpack_numpy; use 'uv run --with msgpack-numpy python ...')"
+        _warn "GR00T_DIR uv environment missing one of scripts/groot_server.py deps (check msgpack_numpy and cv2/PIL; use 'uv run --with msgpack-numpy python ...')"
       fi
     else
       _fail "GR00T_DIR uv environment cannot import gr00t (run setup_brev.sh --only groot)"
@@ -912,8 +953,8 @@ run_checks() {
   fi
 
   # 7. PR #1 & PR #3 scripts in repo
-  if [ -f "$REPO/scripts/pipeline.sh" ] && [ -f "$REPO/scripts/mcap_to_lerobot.py" ] && [ -f "$REPO/scripts/flora_steps.py" ] && [ -f "$REPO/config/groot/ur12e_config.py" ]; then
-    _ok "PR #1 scripts present (pipeline.sh, mcap_to_lerobot.py, flora_steps.py, config/groot/ur12e_config.py)"
+  if [ -f "$REPO/scripts/pipeline.sh" ] && [ -f "$REPO/scripts/train_groot.sh" ] && [ -f "$REPO/scripts/mcap_to_lerobot.py" ] && [ -f "$REPO/scripts/flora_steps.py" ] && [ -f "$REPO/config/groot/ur12e_config.py" ]; then
+    _ok "PR #1 scripts present (pipeline.sh, train_groot.sh, mcap_to_lerobot.py, flora_steps.py, config/groot/ur12e_config.py)"
   else
     _warn "PR #1 scripts missing in $REPO (merge PR #1 before running scripts/pipeline.sh)"
   fi
@@ -980,6 +1021,7 @@ export UV_CACHE_DIR=$(printf '%q' "$UV_CACHE_DIR")
 export PIP_CACHE_DIR=$(printf '%q' "$PIP_CACHE_DIR")
 export REPO_VENV=$(printf '%q' "$REPO_VENV")
 export REASON2_VENV=$(printf '%q' "$REASON2_VENV")
+export REASON2_GPU_MEM_UTIL=$(printf '%q' "$REASON2_GPU_MEM_UTIL")
 export BASE_MODEL=$(printf '%q' "$BASE_MODEL")
 export SERVER_PORT=$(printf '%q' "$SERVER_PORT")
 EOF
@@ -1043,6 +1085,7 @@ Brev Setup Summary (Forgis x NVIDIA Physical AI Hackathon)
    HF_HOME="\$HF_HOME" "$REASON2_VENV/bin/vllm" serve "$REASON2_MODEL" \\
      --allowed-local-media-path "\$DATA_ROOT" \\
      --max-model-len "$REASON2_MAX_MODEL_LEN" \\
+     --gpu-memory-utilization "$REASON2_GPU_MEM_UTIL" \\
      --media-io-kwargs '{"video": {"num_frames": -1}}' \\
      --reasoning-parser qwen3 \\
      --port "$REASON2_PORT"

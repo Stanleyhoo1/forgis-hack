@@ -31,6 +31,7 @@ def run_setup(args: list[str], env_overrides: dict[str, str | None] | None = Non
         "PIP_CACHE_DIR",
         "REPO_VENV",
         "REASON2_VENV",
+        "REASON2_GPU_MEM_UTIL",
         "BREV_ENV_FILE",
         "WITH_REASON2",
         "HF_TOKEN",
@@ -96,6 +97,8 @@ class TestSetupBrev(unittest.TestCase):
                 "FLORA_DIR",
                 "HF_HOME",
                 "UV_CACHE_DIR",
+                "REASON2_GPU_MEM_UTIL",
+                "transformers>=4.57.0",
             ):
                 self.assertIn(token, res.stdout, f"{flag} output missing {token!r}")
 
@@ -122,6 +125,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("config/groot/ur12e_config.py", out)
             self.assertIn("nvidia/Cosmos-Reason2-8B", out)
             self.assertIn("vllm", out)
+            self.assertIn('--gpu-memory-utilization "0.45"', out)
 
     def test_env_var_overrides_honored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,9 +218,14 @@ class TestSetupBrev(unittest.TestCase):
             self.assertNotIn("==> Component: repo", out_g)
             self.assertIn("git clone --recurse-submodules https://github.com/NVIDIA/Isaac-GR00T.git", out_g)
             self.assertIn("uv sync --python 3.12", out_g)
+            self.assertIn("import cv2", out_g)
+            self.assertIn("from PIL import Image", out_g)
 
-            # Reason 2 only: isolated vLLM venv.
-            res_r2 = run_setup(["--dry-run", "--only", "reason2"], env_overrides={"DATA_ROOT": tmp})
+            # Reason 2 only: isolated vLLM venv with transformers>=4.57.0 and custom GPU memory util.
+            res_r2 = run_setup(
+                ["--dry-run", "--only", "reason2"],
+                env_overrides={"DATA_ROOT": tmp, "REASON2_GPU_MEM_UTIL": "0.35"},
+            )
             self.assertEqual(res_r2.returncode, 0, res_r2.stderr)
             out_r2 = res_r2.stdout
             self.assertIn("==> Component: reason2", out_r2)
@@ -224,7 +233,10 @@ class TestSetupBrev(unittest.TestCase):
             self.assertNotIn("==> Component: flora", out_r2)
             self.assertIn(".venv-reason2", out_r2)
             self.assertIn("vllm", out_r2)
+            self.assertIn("transformers", out_r2)
+            self.assertIn("4.57.0", out_r2)
             self.assertIn("--torch-backend=auto", out_r2)
+            self.assertIn('--gpu-memory-utilization "0.35"', out_r2)
 
             # Multi-component CSV: base,repo
             res_br = run_setup(["--dry-run", "--only", "base,repo"], env_overrides={"DATA_ROOT": tmp})
@@ -298,6 +310,26 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("pull --ff-only", res_clean.stdout)
             self.assertIn("submodule update --init --recursive", res_clean.stdout)
 
+            # A git worktree (where .git is a regular file, not a directory) must be recognized as a git repo.
+            wt_base = Path(tmp) / "wt_origin"
+            wt_base.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(wt_base), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(wt_base), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(wt_base), check=True)
+            (wt_base / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(wt_base), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(wt_base), check=True)
+            wt_flora = Path(tmp) / "wt_flora"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-branch", str(wt_flora)], cwd=str(wt_base), check=True)
+            self.assertTrue((wt_flora / ".git").is_file(), "worktree .git must be a file")
+            res_wt = run_setup(
+                ["--dry-run", "--only", "flora"],
+                env_overrides={"DATA_ROOT": tmp, "FLORA_DIR": str(wt_flora)},
+            )
+            self.assertEqual(res_wt.returncode, 0, res_wt.stderr)
+            self.assertNotIn("not a git repository", res_wt.stderr)
+            self.assertIn("pull --ff-only", res_wt.stdout)
+
             # A non-empty non-git directory must fail cleanly rather than being overwritten.
             bad_flora = Path(tmp) / "not_a_repo"
             bad_flora.mkdir()
@@ -329,6 +361,7 @@ class TestSetupBrev(unittest.TestCase):
             "UV_CACHE_DIR",
             "SKIP=6",
             "scripts/pipeline.sh",
+            "scripts/train_groot.sh",
             "scripts/groot_server.py",
             "forgis/groot_client.py",
             "config/groot/ur12e_config.py",
@@ -339,6 +372,8 @@ class TestSetupBrev(unittest.TestCase):
             "rewarder/batch_utils/terminal_reward.py",
             "captioner/infer.py",
             "nvidia/Cosmos-Reason2-8B",
+            "transformers>=4.57.0",
+            "--gpu-memory-utilization",
             "--reasoning-parser qwen3",
         ]
         for token in required_contract_tokens:
@@ -428,7 +463,7 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("[OK]   gcloud: Google Cloud SDK 500.0.0", out)
             self.assertIn("[OK]   GR00T_DIR checkout present", out)
             self.assertIn("[OK]   GR00T_DIR uv environment imports gr00t", out)
-            self.assertIn("[OK]   GR00T_DIR uv environment imports groot_server.py deps", out)
+            self.assertIn("[OK]   GR00T_DIR uv environment imports groot_server.py deps (tyro, zmq, msgpack, msgpack_numpy, cv2/PIL)", out)
             self.assertIn("[OK]   FLORA_DIR checkout present", out)
             self.assertIn("[OK]   Flora rewarder venv ready", out)
             self.assertIn("[OK]   Flora annotation venv ready", out)
@@ -439,6 +474,58 @@ class TestSetupBrev(unittest.TestCase):
             self.assertIn("[OK]   Active gcloud account configured", out)
             self.assertNotIn("hf_mock_token_not_printed", out + res.stderr)
             self.assertNotIn("mock_api_token_not_printed", out + res.stderr)
+
+    def test_old_uv_version_warns_in_base_and_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            uv_stub = fake_bin / "uv"
+            uv_stub.write_text('#!/usr/bin/env bash\nif [ "$1" = "--version" ]; then echo "uv 0.7.12"; else exit 0; fi\n', encoding="utf-8")
+            uv_stub.chmod(0o755)
+
+            env_ov = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "DATA_ROOT": str(root),
+            }
+            res_base = run_setup(["--dry-run", "--only", "base"], env_overrides=env_ov)
+            self.assertEqual(res_base.returncode, 0, res_base.stderr)
+            self.assertIn("uv 0.7.12 is older than 0.8.4", res_base.stderr)
+            self.assertIn("uv self update", res_base.stderr)
+
+            res_check = run_setup(["--check"], env_overrides=env_ov)
+            self.assertIn("uv 0.7.12 < 0.8.4", res_check.stderr)
+            self.assertIn("uv self update", res_check.stderr)
+
+    def test_check_warns_when_groot_jpeg_decoders_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            # uv stub succeeds for gr00t/msgpack_numpy checks, fails for cv2 and PIL checks.
+            uv_stub = fake_bin / "uv"
+            uv_stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = "--version" ]; then echo "uv 0.8.5"; exit 0; fi\n'
+                'if [[ "$*" == *"import cv2"* ]] || [[ "$*" == *"from PIL import Image"* ]]; then exit 1; fi\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            uv_stub.chmod(0o755)
+            groot_dir = root / "Isaac-GR00T"
+            (groot_dir / "gr00t" / "experiment").mkdir(parents=True)
+            (groot_dir / "gr00t" / "experiment" / "launch_finetune.py").write_text("# stub\n", encoding="utf-8")
+
+            res = run_setup(
+                ["--check"],
+                env_overrides={
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "DATA_ROOT": str(root),
+                    "GR00T_DIR": str(groot_dir),
+                },
+            )
+            self.assertIn("[OK]   GR00T_DIR uv environment imports gr00t", res.stdout)
+            self.assertIn("cv2/PIL", res.stderr)
 
 
 if __name__ == "__main__":
