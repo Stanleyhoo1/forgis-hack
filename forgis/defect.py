@@ -92,8 +92,11 @@ class Block:
 
 
 def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_frac: float = 0.003,
-               max_area_frac: float = 0.45) -> Block | None:
-    """The block whose silhouette is nearest the image centre (the hover centres cam2 over its target)."""
+               max_area_frac: float = 0.12) -> Block | None:
+    """The block whose silhouette is nearest the image centre (the hover centres cam2 over its target).
+
+    At the hover (camera ~26 cm over the block) a block covers ~2-4 % of the centre crop; blobs over 12 % are the
+    bin's shadowed floor or the gripper's black parts (seen on the cell, 2026-12-12), not a block."""
     if bgr is None or bgr.size == 0:
         return None
     h, w = bgr.shape[:2]
