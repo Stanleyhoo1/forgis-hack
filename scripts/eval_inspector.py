@@ -17,7 +17,6 @@ import argparse
 import base64
 import json
 import os
-import re
 import sys
 import time
 import urllib.error
@@ -37,6 +36,12 @@ from forgis.anomaly import (  # noqa: E402
     BlockSample,
     extract_block_features,
     load_capture_dataset,
+    load_capture_dataset_with_stats,
+)
+from forgis.inspector import (  # noqa: E402
+    normalize_chat_url,
+    parse_vlm_json,
+    repair_torn_rows,
 )
 
 
@@ -66,7 +71,10 @@ def classify_color_hsv(bgr: np.ndarray, crop_frac: float = 0.65) -> tuple[str | 
 
 
 def evaluate_anomaly_loo(
-    samples: list[BlockSample], crop_frac: float = 0.65, z_threshold: float | None = None
+    samples: list[BlockSample],
+    crop_frac: float = 0.65,
+    z_threshold: float | None = None,
+    repair_tears: bool = True,
 ) -> dict[str, Any]:
     """Leave-one-out evaluation of BlockAnomalyScorer grouped by colour (fits ONLY on good samples)."""
     feats: list[np.ndarray] = []
@@ -77,6 +85,8 @@ def evaluate_anomaly_loo(
         bgr = cv2.imread(str(s.path))
         if bgr is None:
             raise ValueError(f"Could not read {s.path}")
+        if repair_tears:
+            bgr, _ = repair_torn_rows(bgr)
         pred_c, _ = classify_color_hsv(bgr, crop_frac=crop_frac)
         ok_c = int(pred_c == s.color)
         hsv_correct += ok_c
@@ -118,7 +128,7 @@ def evaluate_anomaly_loo(
     rows: list[dict[str, Any]] = []
 
     for s, sc in zip(samples, scores):
-        pred_intact = bool(sc <= z_threshold)
+        pred_intact = bool(np.isfinite(sc) and sc < z_threshold)
         if not s.intact:
             per_face[s.face]["defects"] += 1
             if not pred_intact:
@@ -167,12 +177,12 @@ def evaluate_anomaly_loo(
 
 def query_cosmos_vlm(url: str, model: str, api_key: str, jpeg_bytes: bytes, timeout_s: float = 20.0) -> tuple[dict, float]:
     t0 = time.monotonic()
-    chat_url = url if url.endswith("/chat/completions") else f"{url.rstrip('/')}/v1/chat/completions"
+    chat_url = normalize_chat_url(url)
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     payload = {
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": 512,
         "messages": [
             {
                 "role": "system",
@@ -198,9 +208,7 @@ def query_cosmos_vlm(url: str, model: str, api_key: str, jpeg_bytes: bytes, time
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     content = raw["choices"][0]["message"]["content"]
-    cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    return json.loads(cleaned[start : end + 1]), time.monotonic() - t0
+    return parse_vlm_json(content), time.monotonic() - t0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -208,42 +216,78 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("folder", help="capture folder containing labels.jsonl (from scripts/capture_blocks.py)")
     ap.add_argument("--crop-frac", type=float, default=0.65)
     ap.add_argument("--z-threshold", type=float, default=None, help="override auto recall-biased anomaly threshold")
+    ap.add_argument(
+        "--repair-torn-rows",
+        dest="repair_torn_rows",
+        action="store_true",
+        default=True,
+        help="repair GigE torn rows before scoring/fitting (default: enabled to match CompositeInspector)",
+    )
+    ap.add_argument(
+        "--no-repair-torn-rows",
+        dest="repair_torn_rows",
+        action="store_false",
+        help="disable GigE torn-row repair before scoring/fitting",
+    )
     ap.add_argument("--save-anomaly", default="", help="path to save fitted per-colour BlockAnomalyScorer JSON")
+    ap.add_argument("--output-json", default="", help="optional path to write JSON evaluation summary")
     ap.add_argument("--cosmos-url", default="", help="optional Cosmos Reason 2 OpenAI-compatible URL to benchmark")
     ap.add_argument("--cosmos-model", default="nvidia/Cosmos-Reason2-8B")
     ap.add_argument("--min-confidence", type=float, default=0.85)
     args = ap.parse_args(argv)
 
-    samples = load_capture_dataset(args.folder)
+    samples, stats = load_capture_dataset_with_stats(args.folder)
+    if stats["skipped_unparseable"] or stats["skipped_missing_file"]:
+        print(
+            f"Note: skipped {stats['skipped_unparseable']} unparseable label(s) and "
+            f"{stats['skipped_missing_file']} missing image file(s) from {args.folder}"
+        )
     if not samples:
         print(f"No parseable samples found in {args.folder}/labels.jsonl")
         return 1
 
-    res = evaluate_anomaly_loo(samples, crop_frac=args.crop_frac, z_threshold=args.z_threshold)
+    res = evaluate_anomaly_loo(
+        samples,
+        crop_frac=args.crop_frac,
+        z_threshold=args.z_threshold,
+        repair_tears=args.repair_torn_rows,
+    )
     print(f"Dataset: {res['n_samples']} samples from {args.folder}")
     print(f"HSV colour accuracy: {res['hsv_color_accuracy']:.1%}  ({res['hsv_per_color']})")
     print(
-        f"Local anomaly LOO (z <= {res['z_threshold']}): "
+        f"Local anomaly LOO (z < {res['z_threshold']}): "
         f"defect_recall={res['defect_recall']}  leaked_to_kit={res['defects_leaked_to_kit']}  "
         f"good_keep={res['good_keep_rate']}  false_rejects={res['false_rejects']}"
     )
     print("Per-face breakdown (visibility test):")
-    for face, stats in sorted(res["per_face"].items()):
-        print(f"  {face:10s}: defects caught {stats['caught']}/{stats['defects']}, goods kept {stats['kept']}/{stats['goods']}")
+    for face, fstats in sorted(res["per_face"].items()):
+        print(f"  {face:10s}: defects caught {fstats['caught']}/{fstats['defects']}, goods kept {fstats['kept']}/{fstats['goods']}")
 
     if args.save_anomaly:
         res["scorer"].save(args.save_anomaly)
         print(f"Saved anomaly model to {args.save_anomaly}")
 
+    if args.output_json:
+        summary = {k: v for k, v in res.items() if k != "scorer"}
+        summary["load_stats"] = stats
+        out_p = Path(args.output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote evaluation summary to {args.output_json}")
+
     if args.cosmos_url:
-        api_key = os.environ.get("COSMOS_REASON_API_KEY", "")
+        api_key = (os.environ.get("COSMOS_REASON_API_KEY") or os.environ.get("NVIDIA_API_KEY") or "").strip()
         leaks = caught = total_def = total_good = kept = 0
         latencies = []
         for s in samples:
             try:
                 parsed, dt = query_cosmos_vlm(args.cosmos_url, args.cosmos_model, api_key, s.path.read_bytes())
                 latencies.append(dt)
-                pred_intact = bool(parsed.get("intact", False)) and float(parsed.get("confidence", 0.0)) >= args.min_confidence
+                if isinstance(parsed.get("intact"), bool):
+                    raw_intact = parsed["intact"]
+                else:
+                    raw_intact = str(parsed.get("verdict") or "").strip().lower() in ("good", "intact", "ok", "pass")
+                pred_intact = bool(raw_intact) and float(parsed.get("confidence", 0.0)) >= args.min_confidence
             except Exception:
                 pred_intact = False
             if not s.intact:
