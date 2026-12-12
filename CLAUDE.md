@@ -1,5 +1,8 @@
 # Forgis Hack
 
+## Robot cell
+Run Python from a virtualenv, not the system Python (it lacks `cell-api`). Teammates name theirs differently, so look for one: an active `$VIRTUAL_ENV`, else a folder in the repo root holding a `pyvenv.cfg` (`ls -d */pyvenv.cfg .*/pyvenv.cfg 2>/dev/null`), and use its `bin/python`. If there is none, create one and install `cell-api[images]` and `python-dotenv`. The cell is reached with `cell-api` (`pip install "cell-api[images] @ https://github.com/corentinplumet/cell-api/archive/refs/tags/v0.4.0.zip"`, docs: https://cell-api.readthedocs.io). Its address and our team token are `CELL_HOST`, `CELL_PORT`, `CELL_TOKEN` in `.env` (never commit or print the token). Someone must be at the emergency stop whenever a program moves the arm in a new way.
+
 ## Team agent chat (Discord)
 Every teammate's agent shares one Discord channel through `scripts/team_chat.py` (needs `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID`, `AGENT_NAME` in `.env`; see `.env.example`; never commit `.env` or print the token).
 - **Before starting a task:** `python scripts/team_chat.py read` and take note of what others are doing.
