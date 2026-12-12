@@ -492,8 +492,17 @@ def main(argv=None) -> int:
     parser.add_argument("--keep-failed", action="store_true", help="also convert episodes recorded as failed")
     parser.add_argument("--skip-s", type=float, default=SKIP_S, help="seconds dropped from each episode's start")
     parser.add_argument("--skill-logs", help="folder of <episode id>.skills.jsonl (else <episode>/skills.jsonl)")
+    parser.add_argument("--only", help="file listing the episode folder names to convert (one per line)")
+    parser.add_argument("--exclude", help="file listing episode folder names to leave out (one per line)")
     args = parser.parse_args(argv)
     folders = episode_folders(args.episodes)
+    names = lambda path: {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}  # noqa: E731
+    if args.only:
+        only = names(args.only)
+        folders = [f for f in folders if f.name in only]
+    if args.exclude:
+        exclude = names(args.exclude)
+        folders = [f for f in folders if f.name not in exclude]
     if not folders:
         print("no episode folders (with episode.json) found")
         return 1

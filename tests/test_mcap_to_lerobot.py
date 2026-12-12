@@ -10,6 +10,7 @@ import pandas as pd
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcap_to_lerobot as m  # noqa: E402
 
 FPS = 15.0
@@ -212,3 +213,21 @@ def test_task_prompts():
     assert m.task_prompts(None) == (None, None)
     assert m.task_prompts("pick it") == (None, "pick it")
     assert m.task_prompts(json.dumps({"stage1": "a", "stage2": "b", "colour": "blue"})) == ("a", "b")
+
+
+def test_real_mcap_with_skill_log(tmp_path):
+    from mcap_episode import write_episode
+
+    folder = tmp_path / "in" / "ep_001"
+    write_episode(folder, "pick the blue terminal block and place it in the kit tray", servo_from=3.5)
+    (folder / "skills.jsonl").write_text(
+        json.dumps({"skill": "approach_inspect", "stage": 1, "start": 1000.0, "end": 1003.0, "prompt": "s1"}) + "\n"
+        + json.dumps({"skill": "pick", "stage": 2, "start": 1003.0, "end": 1006.0, "prompt": "s2"}) + "\n")
+    out = tmp_path / "ds"
+    report = m.convert([folder], out)
+    assert report["by_skill_log"] == 1 and report["gripper_commands"] == 1 and report["servo_actions"] == 1
+    assert [json.loads(l)["task"] for l in (out / "meta/tasks.jsonl").read_text().splitlines()] == ["s1", "s2"]
+    one = pd.read_parquet(out / "data/chunk-000/episode_000000.parquet")
+    assert abs(len(one) - 2 * FPS) <= 1  # 1 s skipped, cut at 3 s
+    actions = np.stack(pd.read_parquet(out / "data/chunk-000/episode_000001.parquet")["action"].to_numpy())
+    assert actions[-1, 6] == 1.0 and np.allclose(actions[-1, :6], 0.5)
