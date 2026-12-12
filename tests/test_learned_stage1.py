@@ -207,3 +207,27 @@ def test_stop_and_go_pause_needs_the_whole_chunk_still():
                still_hold_s=0.05)
     res = r.run_stage1(PROMPT, threading.Event())
     assert not res.ok and "pause" not in res.reason
+
+
+def test_stop_and_go_pause_ignores_targets_it_never_sends():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"k": 0}
+
+    def approach_then_hover(obs, _p):
+        n["k"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["k"] <= 32:  # 32 chunks x 4 sent steps x 0.0004 rad
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        else:  # still for the 4 steps sent; only the unsent tail moves
+            out[4:, 0] += np.arange(1, 13) * 0.002
+        return out, 0.0
+
+    r = runner(cell, approach_then_hover, stage1_timeout_s=30.0, stop_and_go=True, stop_and_go_steps=4,
+               stop_and_go_settle_s=0.0, still_hold_s=0.05)
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert res.ok, res.reason

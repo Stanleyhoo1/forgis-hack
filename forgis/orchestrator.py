@@ -1034,8 +1034,9 @@ class LiveCellPolicyRunner:
                 cmd_speed = float(np.max(np.abs(targets_arr[0] - obs["position"]))) / self.step_s
                 if stop_on_pause:
                     # the whole chunk, not just its first step: stop-and-go has already run it from this obs
-                    steps_s = self.step_s * np.arange(1, len(targets_arr) + 1)
-                    chunk_speed = float(np.max(np.max(np.abs(targets_arr - obs["position"]), axis=1) / steps_s))
+                    sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
+                    steps_s = self.step_s * np.arange(1, len(sent) + 1)
+                    chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
                     if disp >= 0.05 and chunk_speed < self.still_rad_s:
                         still_since = still_since or time.monotonic()
                         if time.monotonic() - still_since >= self.still_hold_s:
