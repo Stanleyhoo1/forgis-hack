@@ -15,7 +15,9 @@ def fake_server(socket, seen):
             continue
         state = request["data"]["observation"]["state"]["single_arm"]
         arm = np.repeat(state, 16, axis=1) + np.arange(16, dtype=np.float32)[None, :, None] * 0.01
-        socket.send(g.pack([{"single_arm": arm, "gripper": np.full((1, 16, 1), 0.75, np.float32)}, {}]))
+        grips = np.full((1, 16, 1), 0.75, np.float32)
+        grips[0, 0, 0] = 0.0  # step 0 (already past by the time the answer is back) differs
+        socket.send(g.pack([{"single_arm": arm, "gripper": grips}, {}]))
 
 
 def test_round_trip():
@@ -27,7 +29,7 @@ def test_round_trip():
     policy = g.GrootPolicy("127.0.0.1", port, timeout_ms=3000, open_m=0.140, closed_m=0.0)
     image = np.zeros((48, 64, 3), np.uint8)
     image[..., 0] = 255  # blue in BGR
-    obs = {"position": np.arange(6) * 0.1, "gripper": 0.2, "images": {"cam1": image, "cam2": image}}
+    obs = {"at": __import__("time").monotonic() - 0.2, "position": np.arange(6) * 0.1, "gripper": 0.2, "images": {"cam1": image, "cam2": image}}
     assert policy.ping()
     targets, width = policy(obs, "approach and inspect the terminal block")
     thread.join(2)

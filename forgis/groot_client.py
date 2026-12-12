@@ -9,7 +9,7 @@ turned upright, as the dataset is with --flip cam1), cam2 -> "wrist", state "sin
     targets, gripper = policy(obs, task)   # obs: {"position": (6,), "gripper": 0..1, "images": {"cam1": bgr, "cam2": bgr}}
 
 targets is the 16 x 6 chunk (lists) of absolute joint targets (rad), one per dataset frame (1/15 s) from the observation;
-gripper is the first step's 0..1 command, or a width in metres when open_m and closed_m are given (policy_loop.py's form).
+gripper is the 0..1 command of the chunk's step due now (from obs["at"], frames at fps), or a width in metres when open_m and closed_m are given (policy_loop.py's form).
 
 Server, on the GPU box:  uv run python gr00t/eval/run_gr00t_server.py --model-path <checkpoint> \
     --embodiment-tag NEW_EMBODIMENT --modality-config-path <forgis-hack>/config/groot/ur12e_config.py --port 5555
@@ -69,9 +69,9 @@ class GrootPolicy:
     """policy_fn(obs, task) -> (targets (T, 6) rad, gripper) backed by a GR00T inference server."""
 
     def __init__(self, host: str = "localhost", port: int = 5555, timeout_ms: int = 5000, api_token: str | None = None,
-                 open_m: float | None = None, closed_m: float | None = None):
+                 open_m: float | None = None, closed_m: float | None = None, fps: float = 15.0):
         self.address, self.timeout_ms, self.api_token = f"tcp://{host}:{port}", timeout_ms, api_token
-        self.open_m, self.closed_m = open_m, closed_m
+        self.open_m, self.closed_m, self.fps = open_m, closed_m, fps
         self.context = zmq.Context.instance()
         self.socket = None
         self._connect()
@@ -114,7 +114,10 @@ class GrootPolicy:
     def __call__(self, obs: dict, task: str) -> tuple[list[list[float]], float | None]:
         action, _info = self.call("get_action", {"observation": observation(obs, task, self.open_m, self.closed_m), "options": None})
         targets = np.asarray(action["single_arm"], dtype=np.float64)[0].tolist()  # lists, as policy_loop.py checks them
-        grip = float(np.clip(np.asarray(action["gripper"]).reshape(-1)[0], 0.0, 1.0))
+        grips = np.asarray(action["gripper"]).reshape(-1)
+        late = time.monotonic() - obs["at"] if "at" in obs else 0.0  # the chunk starts one frame after obs["at"]
+        step = min(len(grips) - 1, max(0, int(np.ceil(late * self.fps)) - 1))
+        grip = float(np.clip(grips[step], 0.0, 1.0))
         if self.open_m is not None and self.closed_m is not None:
             grip = self.open_m - grip * (self.open_m - self.closed_m)
         return targets, grip
