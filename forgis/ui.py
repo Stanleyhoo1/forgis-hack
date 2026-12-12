@@ -138,7 +138,8 @@ DASHBOARD_HTML = r"""<!doctype html>
         <button class="btn primary" onclick="post('/api/start')">Start Run</button>
         <button class="btn warn" onclick="post('/api/stop')">Soft Stop</button>
         <button class="btn" onclick="post('/api/home')">Go Home</button>
-        <button class="btn" onclick="post('/api/reset')">Reset Kit</button>
+        <button class="btn" onclick="post('/api/reset')">Reset / Clear E-STOP</button>
+        <button id="confirmRecBtn" class="btn warn" style="display:none;" onclick="post('/api/confirm_recovery')">Confirm Recovery</button>
       </div>
       <div id="statusMsg" class="toast"></div>
     </div>
@@ -283,6 +284,7 @@ async function refreshState() {
     document.getElementById('modePill').textContent = 'CELL: ' + st.telemetry.mode;
     document.getElementById('demoClock').textContent = fmtClock(st.demo_remaining_s);
     document.getElementById('statusMsg').textContent = st.status_message || '';
+    document.getElementById('confirmRecBtn').style.display = st.awaiting_recovery_confirm ? 'inline-block' : 'none';
     document.getElementById('promptBox').textContent = st.active_prompt || '—';
     document.getElementById('stageSource').textContent = st.active_stage_source || 'idle';
 
@@ -485,6 +487,9 @@ def make_handler(orchestrator: KittingOrchestrator) -> type[BaseHTTPRequestHandl
                 elif path == "/api/reset":
                     orchestrator.reset()
                     self._send_json({"ok": True})
+                elif path == "/api/confirm_recovery":
+                    ok = orchestrator.confirm_recovery()
+                    self._send_json({"ok": ok})
                 elif path == "/api/demo_timer":
                     started_at = orchestrator.start_demo_timer(reset=bool(body.get("reset", False)))
                     self._send_json({"ok": True, "started_at": started_at})

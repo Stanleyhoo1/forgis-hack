@@ -272,6 +272,8 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
                 return {"position": [0.0] * 6, "tcp_pose": [0, 0, 0.4, 0, 0, 0, 1], "mode": "ready", "stamp": 1.0}
             def gripper_state(self):
                 return {"width": 0.138}
+            def gripper_move(self, _w, _f):
+                return {}
             def image(self, _cam: str):
                 ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
                 return buf.tobytes()
@@ -391,6 +393,112 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         self.assertFalse(check_servo_speed_fence([[0.25, 0, 0, 0, 0, 0]], q0, [0.1])[0])  # > 0.1 rad jump
         self.assertFalse(check_servo_speed_fence([[0.05, 0, 0, 0, 0, 0], [0.15, 0, 0, 0, 0, 0]], q0, [0.2, 0.25])[0])  # 2 rad/s
         self.assertTrue(check_servo_speed_fence([[0.02, 0, 0, 0, 0, 0], [0.04, 0, 0, 0, 0, 0]], q0, [0.1, 0.2])[0])
+
+    def test_yubo_safety_recheck_items_fail_closed_latch_and_no_diagonal_fallback(self) -> None:
+        class _ServoFakeCell:
+            def __init__(self) -> None:
+                self.servo_started = False
+                self.servo_called = False
+                self.stop_calls: list[str] = []
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [0, 0.6, 0.4, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def gripper_move(self, _w, _f):
+                return {}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo_start(self):
+                self.servo_started = True
+                return "ok"
+            def servo(self, _t, _p):
+                self.servo_called = True
+                return "ok"
+            def servo_stop(self):
+                self.stop_calls.append("servo_stop")
+                return "ok"
+            def stop(self):
+                self.stop_calls.append("stop")
+                return "ok"
+            def gripper_stop(self):
+                self.stop_calls.append("gripper_stop")
+                return "ok"
+            def move_l(self, *_a, **_kw):
+                return "ok"
+
+        # Item 5: learned servo fails CLOSED when forgis.fk is missing and no explicit fk_checker is injected
+        fake = _ServoFakeCell()
+        r_no_fk = LiveCellPolicyRunner(cell=fake, policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0), require_forgis_fk=True)
+        res_fk = r_no_fk.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_fk.ok)
+        self.assertEqual(res_fk.error_kind, "fk_missing")
+        self.assertFalse(fake.servo_started)
+
+        # Medium 4: NaN policy output rejected BEFORE cell.servo(), servo_start() called, gripper_stop() called on E-STOP
+        fake2 = _ServoFakeCell()
+        r_nan = LiveCellPolicyRunner(
+            cell=fake2,
+            policy_fn=lambda o, t: (np.full((16, 6), np.nan), 0.0),
+            fk_checker=lambda _p: (True, "ok"),
+        )
+        res_nan = r_nan.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_nan.ok)
+        self.assertEqual(res_nan.error_kind, "invalid_policy_output")
+        self.assertTrue(fake2.servo_started)
+        self.assertFalse(fake2.servo_called)
+        self.assertIn("gripper_stop", fake2.stop_calls)
+
+        # Item 3: Stage-2 timeout returns ok=False (never ok=True!)
+        fake3 = _ServoFakeCell()
+        r_to = LiveCellPolicyRunner(
+            cell=fake3,
+            policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0),
+            fk_checker=lambda _p: (True, "ok"),
+            stage2_timeout_s=0.05,
+            every_s=0.01,
+        )
+        res_to = r_to.run_stage2("pick the blue terminal block and place it in the kit tray", RouteDecision.KIT, threading.Event())
+        self.assertFalse(res_to.ok)
+        self.assertEqual(res_to.error_kind, "timeout")
+
+        # Item 4 + Latched E-STOP: fk_violation NEVER hands off to scripted stage2; latched E-STOP blocks start until reset
+        scripted_called = []
+
+        class _TrackingFallback(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                scripted_called.append("s1")
+                return super().run_stage1(prompt, stop_event)
+            def run_stage2(self, prompt, decision, stop_event):
+                scripted_called.append("s2")
+                return super().run_stage2(prompt, decision, stop_event)
+
+        class _FkFailLearned(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                from forgis.orchestrator import StageResult
+                return StageResult(ok=False, reason="fk", error_kind="fk_violation")
+
+        orch = KittingOrchestrator(
+            runner=_FkFailLearned(step_delay_s=0.0),
+            fallback_runner=_TrackingFallback(step_delay_s=0.0),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+        )
+        orch.start()
+        orch.wait(timeout=2.0)
+        self.assertEqual(scripted_called, [])
+        self.assertEqual(orch.snapshot()["stage"], Stage.ERROR.value)
+
+        # Latched E-STOP refuses start() and go_home() until reset()
+        orch.emergency_stop()
+        with self.assertRaises(RuntimeError):
+            orch.start()
+        with self.assertRaises(RuntimeError):
+            orch.go_home()
+        orch.reset()
+        self.assertFalse(orch.snapshot()["estop_latched"])
 
 
 if __name__ == "__main__":

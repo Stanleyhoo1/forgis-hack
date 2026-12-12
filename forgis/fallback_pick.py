@@ -357,7 +357,7 @@ class BlockDetection:
 
 def detect_blocks(
     bgr: np.ndarray,
-    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.64),
+    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.55),
     min_area_frac: float = 0.0012,
     max_area_frac: float = 0.09,
     calib: FisheyeCalibration | None = None,
@@ -366,9 +366,8 @@ def detect_blocks(
 ) -> list[BlockDetection]:
     """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1).
 
-    Default ROI excludes the bottom 36% of cam2 where the dark Robotiq 2F-140 gripper fingers sit (fixing the
-    critical safety finding where dark fingers were detected as black blocks). When `empty_bin_bgr` is provided,
-    static background/finger pixels that differ by < bg_diff_thresh from the empty reference are masked out too.
+    Default ROI excludes the bottom 45% of cam2 (y <= 0.55) where the dark Robotiq 2F-140 fingers sit.
+    When `empty_bin_bgr` is provided, static background/finger pixels differing by < bg_diff_thresh are masked out.
     """
     if bgr is None or bgr.size == 0:
         return []
@@ -586,7 +585,24 @@ class FallbackPolicyRunner:
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
+        self._estop_latched = threading.Event()
         self._cell_lock = threading.Lock()
+
+    def clear_estop_latch(self) -> None:
+        self._estop_latched.clear()
+
+    def _effective_transit_z_m(self) -> float:
+        wall_clear = (self.floor.source_bin.wall_top_z_m + 0.12) if self.floor.source_bin is not None else 0.25
+        return max(self.safe_transit_z_m, wall_clear, 0.25)
+
+    def _require_live_calibration(self) -> str | None:
+        if self.dry_run_motions or self.allow_uncalibrated_floor:
+            return None
+        if self.floor.source == "default":
+            return "refused live fallback: config/floor.json not loaded"
+        if self.floor.source_bin is None:
+            return "refused live fallback: floor.json missing measured source_bin XY bounds"
+        return None
 
     def gripper_wall_clearance_m(self, opening_mm: float | None = None) -> float:
         """Half-width of open 2F-140 gripper + finger pad margin needed to clear the 120 mm source bin walls."""
@@ -619,12 +635,13 @@ class FallbackPolicyRunner:
         return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
 
     def _command_gripper_mm(self, actual_mm: float) -> None:
+        if self._estop_latched.is_set():
+            raise RuntimeError("E-STOP latched; reset before commanding gripper")
         cmd_m = self.gripper_calib.actual_mm_to_command_m(actual_mm)
         if self.dry_run_motions:
             self._planned_motions.append(f"dry-run: gripper_move({cmd_m:.4f} m <- {actual_mm:.1f} mm actual)")
             return
-        with self._cell_lock:
-            self.cell.gripper_move(cmd_m, force=self.gripper_force_n)
+        self.cell.gripper_move(cmd_m, self.gripper_force_n)
 
     def telemetry(self) -> RobotTelemetry:
         if self.cell is None:
@@ -691,18 +708,37 @@ class FallbackPolicyRunner:
     def _move_pose(self, pose_name: str) -> str:
         from forgis.cell import go_home as safe_go_home
 
+        if self._estop_latched.is_set():
+            raise RuntimeError("E-STOP latched; clear E-STOP before moving")
         if self.dry_run_motions:
             msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
             self._planned_motions.append(msg)
             return msg
-        with self._cell_lock:
-            res = safe_go_home(
-                self.cell, pose=pose_name, speed=self.move_j_speed, safe_z_m=self.safe_transit_z_m, verbose=False
-            )
+        # Do NOT hold a lock across blocking move_j so E-STOP and telemetry never stall.
+        res = safe_go_home(
+            self.cell, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+        )
         return f"moved to {pose_name} ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def go_home(self) -> str:
         return self._move_pose("home")
+
+    def lift_straight_up(self, min_z_m: float = 0.25) -> str:
+        """Emergency/recovery vertical lift only (never moves sideways)."""
+        if self._estop_latched.is_set():
+            return "skipped lift: E-STOP latched"
+        if self.dry_run_motions or self.cell is None:
+            self._planned_motions.append(f"dry-run: lift straight up to z >= {min_z_m:.3f} m")
+            return f"dry-run: lifted to {min_z_m:.3f} m"
+        st = self.cell.state()
+        if st.get("mode") != "ready":
+            return f"skipped lift: arm mode is {st.get('mode')}"
+        tcp = list(st["tcp_pose"])
+        target_z = max(float(min_z_m), self._effective_transit_z_m())
+        if tcp[2] >= target_z:
+            return f"already at safe z={tcp[2]:.3f} m"
+        pose = [tcp[0], tcp[1], target_z, tcp[3], tcp[4], tcp[5], tcp[6]]
+        return str(self.cell.move_l(pose, speed=0.05, acceleration=0.5))
 
     def _safe_move_l(
         self,
@@ -712,8 +748,8 @@ class FallbackPolicyRunner:
         speed: float | None = None,
         check_walls: bool = True,
     ) -> None:
-        if stop_event.is_set():
-            raise RuntimeError("stopped by operator")
+        if self._estop_latched.is_set() or stop_event.is_set():
+            raise RuntimeError("stopped by operator / E-STOP latched")
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
         if check_walls:
@@ -725,11 +761,8 @@ class FallbackPolicyRunner:
         if self.dry_run_motions:
             self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}")
             return
-        with self._cell_lock:
-            try:
-                self.cell.move_l(pose, speed=spd, accel=self.move_l_accel)
-            except TypeError:
-                self.cell.move_l(pose, speed=spd)
+        # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
+        self.cell.move_l(pose, speed=spd, acceleration=self.move_l_accel)
 
     def _guarded_descend(self, grasp_xyz: list[float], quat: list[float], stop_event: threading.Event) -> None:
         """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available."""
@@ -765,43 +798,37 @@ class FallbackPolicyRunner:
         stop_event: threading.Event,
         needed_colors: Sequence[str] = ("beige", "black", "blue"),
     ) -> StageResult:
-        """Survey source bin, rank candidates (new > open > needed > isolated), move to hover, and re-centre."""
+        """Survey source bin from source_above, restrict hits to source_bin, rank, hover & re-centre."""
         t0 = time.monotonic()
         self._target_xyz = None
         self._target_candidate = None
+        if self._estop_latched.is_set():
+            return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated")
         try:
             from forgis.cell import load_pose
 
-            try:
+            # Refuse to run without an explicit source_above pose (never silently use home!).
+            if not self.dry_run_motions:
                 load_pose(self.source_pose)
-                scan_pose = self.source_pose
-            except KeyError:
-                scan_pose = "home"
-            self._move_pose(scan_pose)
-            if stop_event.is_set():
-                return StageResult(ok=False, reason="stopped before scan", elapsed_s=time.monotonic() - t0)
+            self._move_pose(self.source_pose)
+            if stop_event.is_set() or self._estop_latched.is_set():
+                return StageResult(ok=False, reason="stopped before scan", error_kind="stopped",
+                                   elapsed_s=time.monotonic() - t0)
 
             self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm)
             bgr, _, st = self.capture_settled_cam2(stop_event)
             if bgr is None:
                 return StageResult(ok=False, reason="failed to decode cam2 survey image", elapsed_s=time.monotonic() - t0)
 
-            raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
-            ranked = rank_candidates(
-                raw_dets,
-                needed_colors=needed_colors,
-                image_size=(bgr.shape[1], bgr.shape[0]),
-                prev_detections=self._prev_detections,
-            )
-            self._prev_detections = raw_dets
-            if not ranked:
-                return StageResult(ok=False, reason="empty_survey: no block detected in cam2 source ROI",
-                                   error_kind="empty_survey", elapsed_s=time.monotonic() - t0)
-
             h, w = bgr.shape[:2]
-            chosen: BlockDetection | None = None
-            hit: np.ndarray | None = None
-            for cand in ranked:
+            raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
+            # Restrict detections strictly to hits inside source_bin + wall clearance BEFORE tracking prev_detections
+            # (so blocks placed in the kit/reject bin can NEVER count as 'newly appeared' on the next survey!).
+            in_bin: list[tuple[BlockDetection, np.ndarray]] = []
+            for cand in raw_dets:
                 proj = self.calib.pixel_to_plane_base(
                     cand.u, cand.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
                 )
@@ -811,17 +838,29 @@ class FallbackPolicyRunner:
                 wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand)
                 if not wall_ok:
                     continue
-                chosen = cand
-                hit = proj
-                break
+                in_bin.append((cand, proj))
 
-            if chosen is None or hit is None:
+            in_bin_dets = [pair[0] for pair in in_bin]
+            ranked = rank_candidates(
+                in_bin_dets,
+                needed_colors=needed_colors,
+                image_size=(w, h),
+                prev_detections=self._prev_detections,
+            )
+            self._prev_detections = in_bin_dets
+            if not ranked:
                 return StageResult(
                     ok=False,
                     reason="empty_survey: no candidate inside source bin with safe wall clearance",
                     error_kind="empty_survey",
                     elapsed_s=time.monotonic() - t0,
                 )
+
+            chosen = ranked[0]
+            # Recover exact projected XYZ for chosen candidate
+            hit = next(
+                proj for cand, proj in in_bin if cand.u == chosen.u and cand.v == chosen.v and cand.color == chosen.color
+            )
             self._target_candidate = chosen
 
             # Move to hover with cam2 centered over the candidate
@@ -872,16 +911,15 @@ class FallbackPolicyRunner:
         return inspect_fn(raw), raw
 
     def run_stage2(self, prompt: str, decision: RouteDecision, stop_event: threading.Event) -> StageResult:
-        """Pre-open via width map, guarded descent, grasp, lift before sideways transit, place/flip."""
+        """Pre-open via width map, guarded descent, grasp, lift above rim before transit, place/flip."""
         t0 = time.monotonic()
+        if self._estop_latched.is_set():
+            return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
         if self._target_xyz is None:
             return StageResult(ok=False, reason="no target from stage 1", elapsed_s=time.monotonic() - t0)
-        if not self.dry_run_motions and not self.allow_uncalibrated_floor and self.floor.source == "default":
-            return StageResult(
-                ok=False,
-                reason="refused live descent: config/floor.json not calibrated yet (pass allow_uncalibrated_floor=True to override)",
-                elapsed_s=time.monotonic() - t0,
-            )
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
         if decision == RouteDecision.KIT:
             dest_pose = self.kit_pose
         elif decision == RouteDecision.FLIP:
@@ -893,8 +931,7 @@ class FallbackPolicyRunner:
 
             if not self.dry_run_motions:
                 load_pose(dest_pose)
-            with self._cell_lock:
-                st = self.cell.state()
+            st = self.cell.state()
             if not self.dry_run_motions and st.get("mode") != "ready":
                 err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
                 return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
@@ -903,9 +940,10 @@ class FallbackPolicyRunner:
             hit = self._target_xyz
 
             grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]))
-            above = [float(hit[0]), float(hit[1]), grasp_z + self.approach_height_m]
+            transit_z = self._effective_transit_z_m()
+            above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
-            lift = [float(hit[0]), float(hit[1]), max(above[2], self.safe_transit_z_m)]
+            lift = [float(hit[0]), float(hit[1]), transit_z]
 
             # Pre-open to block width + 12-16 mm actual via width map (§6)
             self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm)
@@ -913,34 +951,34 @@ class FallbackPolicyRunner:
             self._guarded_descend(grasp, quat, stop_event)
 
             if self.dry_run_motions:
-                self._planned_motions.append(f"dry-run: gripper_close(force={self.gripper_force_n})")
+                self._planned_motions.append(f"dry-run: gripper_move(close, force={self.gripper_force_n})")
                 held_width = self.gripper_calib.actual_mm_to_command_m(self.block_grasp_width_mm)
             else:
-                with self._cell_lock:
-                    self.cell.gripper_close(force=self.gripper_force_n)
-                    gs = self.cell.gripper_state()
+                # cell-api 0.4.0: gripper_close() takes no args; gripper_move(width, force) gives force-limited close
+                self.cell.gripper_move(self.gripper_calib.empty_close_m, self.gripper_force_n)
+                gs = self.cell.gripper_state()
                 held_width = gs.get("width") if isinstance(gs, dict) else None
 
-            # Always lift clear before moving sideways (§6)
+            # Always lift clear above bin rim before moving sideways (§6)
             self._safe_move_l(lift, quat, stop_event)
 
             self._move_pose(dest_pose)
-            if stop_event.is_set():
-                return StageResult(ok=False, reason="stopped before release", min_gripper_width_m=held_width,
-                                   elapsed_s=time.monotonic() - t0)
+            if stop_event.is_set() or self._estop_latched.is_set():
+                return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
+                                   min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
 
             if self.dry_run_motions:
                 self._planned_motions.append("dry-run: gripper_open()")
                 after_width = self.gripper_calib.open_width_m
             else:
-                with self._cell_lock:
-                    self.cell.gripper_open()
-                    gs_after = self.cell.gripper_state()
+                self.cell.gripper_open()
+                gs_after = self.cell.gripper_state()
                 after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
 
+            reopened = after_width is not None and after_width >= 0.08
             return StageResult(
-                ok=True,
-                reason=f"placed in {dest_pose}",
+                ok=reopened,
+                reason=f"placed in {dest_pose}" if reopened else f"gripper did not reopen ({after_width})",
                 min_gripper_width_m=held_width,
                 last_gripper_width_m=after_width,
                 steps=6,
@@ -951,10 +989,16 @@ class FallbackPolicyRunner:
             return StageResult(ok=False, reason=f"fallback stage 2 failed: {exc}", elapsed_s=time.monotonic() - t0)
 
     def emergency_stop(self) -> str:
-        """LOCK-FREE immediate E-STOP: never waits for an active move_l/move_j to release _cell_lock!"""
+        """LOCK-FREE latched immediate E-STOP: calls stop() + gripper_stop() without acquiring any lock."""
+        self._estop_latched.set()
         if self.estop_cell is None or self.dry_run_motions:
-            return "dry-run: emergency stop"
-        try:
-            return f"stop={self.estop_cell.stop()}"
-        except Exception as exc:
-            return f"stop=err({type(exc).__name__})"
+            return "dry-run: emergency stop (latched)"
+        msgs = []
+        for fn_name in ("stop", "gripper_stop"):
+            fn = getattr(self.estop_cell, fn_name, None)
+            if callable(fn):
+                try:
+                    msgs.append(f"{fn_name}={fn()}")
+                except Exception as exc:
+                    msgs.append(f"{fn_name}=err({type(exc).__name__})")
+        return "; ".join(msgs) or "latched"
