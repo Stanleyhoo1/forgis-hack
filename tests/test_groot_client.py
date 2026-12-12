@@ -47,3 +47,14 @@ def test_gripper_width_scaled():
     assert abs(g.gripper_state({"gripper_width": 0.035}, 0.140, 0.0) - 0.75) < 1e-6
     assert g.gripper_state({"gripper": 0.3, "gripper_width": 0.0}, 0.140, 0.0) == 0.3
     assert g.gripper_state({"gripper_width": None}, 0.140, 0.0) == 0.0
+
+
+def test_jpeg_video_round_trip():
+    image = np.zeros((48, 64, 3), np.uint8)
+    image[..., 0] = 255  # blue in BGR
+    obs = {"position": np.zeros(6), "gripper": 0.0, "images": {"cam1": image, "cam2": image}}
+    sent = g.unpack(g.pack(g.observation(obs, "task", jpeg_quality=90)))
+    assert isinstance(sent["video"]["front"], bytes) and len(sent["video"]["front"]) < image.nbytes
+    video = g.decode_video(sent)["video"]
+    assert video["wrist"].shape == (1, 1, 48, 64, 3) and video["wrist"].dtype == np.uint8
+    assert video["front"][0, 0, 10, 10, 2] > 240 and video["front"][0, 0, 10, 10, 0] < 15  # still RGB

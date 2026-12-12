@@ -14,11 +14,15 @@ gripper is the 0..1 command of the chunk's step due now (from obs["at"], frames 
 Server, on the GPU box:  uv run python gr00t/eval/run_gr00t_server.py --model-path <checkpoint> \
     --embodiment-tag NEW_EMBODIMENT --modality-config-path <forgis-hack>/config/groot/ur12e_config.py --port 5555
 Round trip from here:   python -m forgis.groot_client --host <server> --port 5555
+
+Over a WAN (e.g. Brev), send JPEG frames instead of raw (GrootPolicy(..., jpeg_quality=90), ~20x fewer bytes) and start
+the server as scripts/groot_server.py, which takes run_gr00t_server.py's flags and decodes them.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import time
 from typing import Any
 
@@ -39,16 +43,37 @@ def unpack(message: bytes) -> Any:
     return msgpack.unpackb(message, object_hook=mnp.decode, raw=False)
 
 
-def observation(obs: dict, task: str, open_m: float | None = None, closed_m: float | None = None) -> dict:
+def jpeg(rgb: np.ndarray, quality: int) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def decode_video(observation: dict) -> dict:
+    """Server side of jpeg_quality: turn JPEG-bytes video entries back into (1, 1, H, W, 3) uint8 RGB, in place."""
+    from PIL import Image
+
+    video = observation.get("video", {})
+    for key, value in video.items():
+        if isinstance(value, (bytes, bytearray)):
+            video[key] = np.asarray(Image.open(io.BytesIO(value)).convert("RGB"))[None, None]
+    return observation
+
+
+def observation(obs: dict, task: str, open_m: float | None = None, closed_m: float | None = None,
+                jpeg_quality: int | None = None) -> dict:
     """The cell's observation as GR00T's batched one: video (1, 1, H, W, 3) uint8 RGB, state (1, 1, D) float32.
 
     The gripper state is obs["gripper"] (0..1), else obs["gripper_width"] (m, policy_loop.py's) scaled by open_m/closed_m.
+    With jpeg_quality each video entry is JPEG bytes instead, for scripts/groot_server.py to decode (decode_video).
     """
     missing = [cam for cam in VIDEO if cam not in obs["images"]]
     if missing:
         raise ValueError(f"no image from {missing}")
-    video = {key: np.ascontiguousarray(obs["images"][cam][..., ::-1], dtype=np.uint8)[None, None]
-             for cam, key in VIDEO.items()}
+    rgb = {key: np.ascontiguousarray(obs["images"][cam][..., ::-1], dtype=np.uint8) for cam, key in VIDEO.items()}
+    video = {key: jpeg(image, jpeg_quality) if jpeg_quality else image[None, None] for key, image in rgb.items()}
     state = {
         "single_arm": np.asarray(obs["position"], dtype=np.float32).reshape(1, 1, 6),
         "gripper": np.asarray([gripper_state(obs, open_m, closed_m)], dtype=np.float32).reshape(1, 1, 1),
@@ -69,9 +94,10 @@ class GrootPolicy:
     """policy_fn(obs, task) -> (targets (T, 6) rad, gripper) backed by a GR00T inference server."""
 
     def __init__(self, host: str = "localhost", port: int = 5555, timeout_ms: int = 5000, api_token: str | None = None,
-                 open_m: float | None = None, closed_m: float | None = None, fps: float = 15.0):
+                 open_m: float | None = None, closed_m: float | None = None, fps: float = 15.0,
+                 jpeg_quality: int | None = None):
         self.address, self.timeout_ms, self.api_token = f"tcp://{host}:{port}", timeout_ms, api_token
-        self.open_m, self.closed_m, self.fps = open_m, closed_m, fps
+        self.open_m, self.closed_m, self.fps, self.jpeg_quality = open_m, closed_m, fps, jpeg_quality
         self.context = zmq.Context.instance()
         self.socket = None
         self._connect()
@@ -112,7 +138,8 @@ class GrootPolicy:
         self.call("reset", {"options": None})
 
     def __call__(self, obs: dict, task: str) -> tuple[list[list[float]], float | None]:
-        action, _info = self.call("get_action", {"observation": observation(obs, task, self.open_m, self.closed_m), "options": None})
+        sent = observation(obs, task, self.open_m, self.closed_m, self.jpeg_quality)
+        action, _info = self.call("get_action", {"observation": sent, "options": None})
         targets = np.asarray(action["single_arm"], dtype=np.float64)[0].tolist()  # lists, as policy_loop.py checks them
         grips = np.asarray(action["gripper"]).reshape(-1)
         late = time.monotonic() - obs["at"] if "at" in obs else 0.0  # the chunk starts one frame after obs["at"]
@@ -134,8 +161,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--size", type=int, nargs=2, default=[640, 480], metavar=("W", "H"))
     parser.add_argument("--task", default="approach and inspect the terminal block")
     parser.add_argument("-n", type=int, default=10)
+    parser.add_argument("--jpeg", type=int, default=None, metavar="QUALITY",
+                        help="send JPEG frames (server must be scripts/groot_server.py)")
     args = parser.parse_args(argv)
-    policy = GrootPolicy(args.host, args.port, timeout_ms=30000, api_token=args.token)
+    policy = GrootPolicy(args.host, args.port, timeout_ms=30000, api_token=args.token, jpeg_quality=args.jpeg)
     w, h = args.size
     obs = {"position": np.radians([-90, -90, 90, -90, -90, 0]), "gripper": 0.0,
            "images": {cam: np.zeros((h, w, 3), np.uint8) for cam in VIDEO}}
