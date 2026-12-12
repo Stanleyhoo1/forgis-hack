@@ -24,9 +24,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 from forgis.anomaly import parse_capture_label  # noqa: E402
-from forgis.cell import ROOT, CellError, connect  # noqa: E402
 
 FRAME_HEADERS = set(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}  # a JPEG's start-of-frame markers
 
@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expect", default="1024x768", help="the image size to expect, WxH (PLAN.md: 1024x768)")
     args = ap.parse_args(argv)
     expect = tuple(int(v) for v in args.expect.lower().split("x"))
+
+    from forgis.cell import CellError, connect
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

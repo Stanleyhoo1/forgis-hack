@@ -424,6 +424,39 @@ class TestAnomalyInspectorAndCompositeIntegration(unittest.TestCase):
             self.assertAlmostEqual(verdict.anomaly_score, 0.61, places=2)
             self.assertAlmostEqual(verdict.anomaly_threshold, 2.4, places=2)
 
+    def test_composite_preserves_exact_065_center_crop_for_forgis_defect(self) -> None:
+        import types
+
+        import forgis
+        from forgis.inspector import center_crop_jpeg
+
+        full_bgr = _make_block_bgr("blue", "", np.random.default_rng(33), size=768)
+        full_bgr = cv2.resize(full_bgr, (1024, 768), interpolation=cv2.INTER_AREA)
+        full_jpg = _encode_jpeg(full_bgr)
+
+        expected_crop_bytes = center_crop_jpeg(full_jpg, 0.65, repair_tears=True)
+        expected_crop_bgr = cv2.imdecode(np.frombuffer(expected_crop_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(expected_crop_bgr.shape, (499, 665, 3))
+
+        seen_bgrs: list[np.ndarray] = []
+        fake_defect_mod = types.ModuleType("forgis.defect")
+
+        def _capture_inspect(bgr: np.ndarray) -> dict[str, Any]:
+            seen_bgrs.append(bgr)
+            return {"color": "blue", "intact": True, "confidence": 0.96, "face": "open", "outline_ok": True}
+
+        fake_defect_mod.inspect = _capture_inspect  # type: ignore[attr-defined]
+        with (
+            mock.patch.dict(sys.modules, {"forgis.defect": fake_defect_mod}),
+            mock.patch.object(forgis, "defect", fake_defect_mod, create=True),
+        ):
+            comp = CompositeInspector(defect_fn=None)
+            verdict = comp.inspect(full_jpg)
+            self.assertTrue(verdict.intact)
+            self.assertEqual(len(seen_bgrs), 1)
+            self.assertEqual(seen_bgrs[0].shape, (499, 665, 3))
+            self.assertTrue(np.array_equal(seen_bgrs[0], expected_crop_bgr))
+
 
 class TestCosmosReason2RefCompareAndSecurity(unittest.TestCase):
     def test_normalize_chat_url_and_parse_vlm_json(self) -> None:

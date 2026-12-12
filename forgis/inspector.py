@@ -893,31 +893,40 @@ class CompositeInspector:
         import cv2
 
         t0 = time.monotonic()
-        arr = np.frombuffer(image_jpeg, dtype=np.uint8) if image_jpeg else np.empty(0, dtype=np.uint8)
-        full_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size > 0 else None
-        if full_bgr is not None and full_bgr.size > 0:
-            full_bgr, _ = repair_torn_rows(full_bgr)
-            h, w = full_bgr.shape[:2]
-            if 0.1 <= self.crop_frac < 1.0:
-                cw, ch = max(1, int(w * self.crop_frac)), max(1, int(h * self.crop_frac))
-                x0, y0 = (w - cw) // 2, (h - ch) // 2
-                crop_bgr = full_bgr[y0 : y0 + ch, x0 : x0 + cw]
-            else:
-                crop_bgr = full_bgr
-            ok_crop, enc_crop = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            crop_bytes = enc_crop.tobytes() if ok_crop else image_jpeg
-            ok_full, enc_full = cv2.imencode(".jpg", full_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            repaired_full_bytes = enc_full.tobytes() if ok_full else image_jpeg
-        else:
+        # Keep exact bit-for-bit 0.65 centre-crop parity with forgis/defect.py:read_crop()
+        # and origin/main CompositeInspector (tears repaired before cropping).
+        crop_bytes = center_crop_jpeg(image_jpeg, self.crop_frac, repair_tears=True) if image_jpeg else b""
+        crop_bgr = (
+            cv2.imdecode(np.frombuffer(crop_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if crop_bytes
+            else None
+        )
+        if crop_bgr is not None and crop_bgr.size == 0:
             crop_bgr = None
-            crop_bytes = image_jpeg
-            repaired_full_bytes = image_jpeg
 
         hsv_color: str | None = None
         if crop_bgr is not None:
             hsv_color, _ = classify_color_hsv(crop_bgr)
 
         fn = self._resolve_defect_fn()
+        need_full = bool(
+            image_jpeg
+            and (
+                (fn is not None and getattr(fn, "expects_full_frame", False))
+                or isinstance(self.explainer, CosmosReason2Inspector)
+            )
+        )
+        full_bgr: np.ndarray | None = None
+        repaired_full_bytes: bytes = image_jpeg
+        if need_full:
+            arr = np.frombuffer(image_jpeg, dtype=np.uint8)
+            dec_full = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size > 0 else None
+            if dec_full is not None and dec_full.size > 0:
+                full_bgr, _ = repair_torn_rows(dec_full)
+                if isinstance(self.explainer, CosmosReason2Inspector):
+                    ok_full, enc_full = cv2.imencode(".jpg", full_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    repaired_full_bytes = enc_full.tobytes() if ok_full else image_jpeg
+
         if fn is None or crop_bgr is None:
             base = InspectionVerdict(
                 color=hsv_color,
