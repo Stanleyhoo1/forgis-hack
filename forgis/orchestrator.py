@@ -1148,6 +1148,7 @@ class KittingOrchestrator:
         pipeline_status_path: Path | str | None = None,
         protective_wait_s: float = 5.6,
         auto_recover_protective_stop: bool = False,
+        inspect_log_dir: Path | str | None = "data/inspect",
     ) -> None:
         if stage1_mode not in VALID_STAGE_MODES or stage2_mode not in VALID_STAGE_MODES:
             raise ValueError(f"stage modes must be in {VALID_STAGE_MODES}")
@@ -1172,6 +1173,7 @@ class KittingOrchestrator:
         self.pipeline_status_path = Path(pipeline_status_path) if pipeline_status_path else None
         self.protective_wait_s = float(protective_wait_s)
         self.auto_recover_protective_stop = bool(auto_recover_protective_stop)
+        self.inspect_log_dir = Path(inspect_log_dir) if inspect_log_dir else None
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1192,6 +1194,47 @@ class KittingOrchestrator:
         self._estopped: bool = False
         self._recoveries: int = 0
         self._recovery_log: list[dict[str, Any]] = []
+
+    def _save_inspect_image(
+        self, runner: Any, jpeg: bytes | None, verdict: Any, cand: Any, cycle: int, attempt: int
+    ) -> Path | None:
+        """Keep each hover close-up for the inspector (WS C): <inspect_log_dir>/<YYYYMMDD>/<time>_c<cycle>a<attempt>_
+        <target colour>.jpg plus a line in index.jsonl beside it. The label is read live from
+        <inspect_log_dir>/label.txt ("good", "defect", ...), so an operator can mark a window in which only known
+        good or only known defective blocks are in the bin. Dry runs save nothing. Never raises into the cycle."""
+        if not jpeg or self.inspect_log_dir is None:
+            return None
+        if isinstance(runner, DryRunPolicyRunner) or getattr(runner, "dry_run_motions", False):
+            return None
+        try:
+            now = time.time()
+            local = time.localtime(now)
+            day = self.inspect_log_dir / time.strftime("%Y%m%d", local)
+            day.mkdir(parents=True, exist_ok=True)
+            target = str(getattr(cand, "color", None) or "unknown")
+            name = f"{time.strftime('%H%M%S', local)}_{int(now * 1000) % 1000:03d}_c{cycle}a{attempt}_{target}.jpg"
+            path = day / name
+            path.write_bytes(jpeg)
+            label_p = self.inspect_log_dir / "label.txt"
+            label = label_p.read_text(encoding="utf-8").strip() if label_p.is_file() else ""
+            uv = [getattr(cand, "u", None), getattr(cand, "v", None)] if cand is not None else None
+            rec = {
+                "file": name,
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S", local),
+                "cycle": cycle,
+                "attempt": attempt,
+                "target_color": target,
+                "target_uv": uv,
+                "label": label or "unlabelled",
+                "verdict": verdict.to_dict() if hasattr(verdict, "to_dict") else None,
+                "episode": getattr(self.recorder, "_episode_id", None) if self.recorder is not None else None,
+                "data_engine": self.data_engine_mode,
+            }
+            with (day / "index.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, default=str) + "\n")
+            return path
+        except Exception:
+            return None
 
     def is_running(self) -> bool:
         t = self._thread
@@ -1589,6 +1632,7 @@ class KittingOrchestrator:
                         self._set_state(Stage.STOPPED, "Stopped during inspection", "", "")
                         return
                     cand = getattr(active_runner, "_target_candidate", None)
+                    self._save_inspect_image(active_runner, inspect_jpeg, verdict, cand, cycle, attempt)
                     judge_dropped = bool(getattr(cand, "newly_appeared", False))
                     color_key = verdict.normalized_color() or "unknown"
                     short_clock = self.demo_remaining_s() < self.short_clock_s

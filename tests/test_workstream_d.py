@@ -926,5 +926,57 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         self.assertFalse(move_j_called)
 
 
+class InspectImageLogTest(unittest.TestCase):
+    """The hover close-ups are kept for the inspector (WS C), labelled live from label.txt; dry runs keep nothing."""
+
+    class _LiveLikeRunner:  # neither DryRunPolicyRunner nor dry_run_motions: a real cell run
+        dry_run_motions = False
+
+    class _Cand:
+        color, u, v = "blue", 512.0, 380.0
+
+    def _orch(self, log_dir: Path | None) -> KittingOrchestrator:
+        return KittingOrchestrator(runner=DryRunPolicyRunner(step_delay_s=0.0), inspect_log_dir=log_dir)
+
+    def test_saves_jpeg_and_index_line_with_live_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = self._orch(Path(td))
+            (Path(td) / "label.txt").write_text("defect\n", encoding="utf-8")
+            verdict = InspectionVerdict("blue", False, 0.9, "crack", face="open")
+            path = orch._save_inspect_image(self._LiveLikeRunner(), b"\xff\xd8jpeg", verdict, self._Cand(), 3, 1)
+            self.assertIsNotNone(path)
+            self.assertEqual(path.read_bytes(), b"\xff\xd8jpeg")
+            self.assertTrue(path.name.endswith("_c3a1_blue.jpg"))
+            rec = json.loads((path.parent / "index.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(rec["file"], path.name)
+            self.assertEqual(rec["label"], "defect")
+            self.assertEqual(rec["target_color"], "blue")
+            self.assertEqual(rec["target_uv"], [512.0, 380.0])
+            self.assertEqual(rec["verdict"]["face"], "open")
+            self.assertFalse(rec["verdict"]["intact"])
+
+    def test_dry_runs_and_disabled_dir_save_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = self._orch(Path(td))
+            verdict = InspectionVerdict("blue", True, 0.9, face="open")
+            self.assertIsNone(orch._save_inspect_image(DryRunPolicyRunner(), b"x", verdict, None, 1, 1))
+
+            class _DryFallback:
+                dry_run_motions = True
+
+            self.assertIsNone(orch._save_inspect_image(_DryFallback(), b"x", verdict, None, 1, 1))
+            self.assertEqual(list(Path(td).iterdir()), [])
+            self.assertIsNone(self._orch(None)._save_inspect_image(self._LiveLikeRunner(), b"x", verdict, None, 1, 1))
+
+    def test_unwritable_dir_never_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            blocker = Path(td) / "file"
+            blocker.write_text("not a dir", encoding="utf-8")
+            orch = self._orch(blocker / "inspect")  # parent is a file: mkdir fails
+            verdict = InspectionVerdict("blue", True, 0.9, face="open")
+            self.assertIsNone(orch._save_inspect_image(self._LiveLikeRunner(), b"x", verdict, None, 1, 1))
+            self.assertEqual(orch._save_inspect_image(self._LiveLikeRunner(), None, verdict, None, 1, 1), None)
+
+
 if __name__ == "__main__":
     unittest.main()
