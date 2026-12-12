@@ -324,10 +324,10 @@ def fit_filter(width: int, height: int, size: tuple[int, int]) -> str | None:
         return None
     if width * h > height * w:
         keep = round(height * w / h)
-        crop = f"crop={keep}:{height}:{(width - keep) // 2}:0,"
+        crop = f"crop={keep}:{height}:{(width - keep) // 2}:0:exact=1,"
     elif width * h < height * w:
         keep = round(width * h / w)
-        crop = f"crop={width}:{keep}:0:{(height - keep) // 2},"
+        crop = f"crop={width}:{keep}:0:{(height - keep) // 2}:exact=1,"
     else:
         crop = ""
     return f"{crop}scale={w}:{h}:flags=area"

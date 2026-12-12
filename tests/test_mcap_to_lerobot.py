@@ -245,8 +245,8 @@ def test_subset_keeps_unselected_episodes(tmp_path):
 def test_fit_filter_matches_live_resize():
     assert m.fit_filter(640, 480, (640, 480)) is None
     assert m.fit_filter(1024, 768, (640, 480)) == "scale=640:480:flags=area"
-    assert m.fit_filter(1280, 720, (640, 480)) == "crop=960:720:160:0,scale=640:480:flags=area"
-    assert m.fit_filter(480, 480, (640, 480)) == "crop=480:360:0:60,scale=640:480:flags=area"
+    assert m.fit_filter(1280, 720, (640, 480)) == "crop=960:720:160:0:exact=1,scale=640:480:flags=area"
+    assert m.fit_filter(480, 480, (640, 480)) == "crop=480:360:0:60:exact=1,scale=640:480:flags=area"
 
 
 def test_recorded_size_trains_at_the_live_size(tmp_path):
