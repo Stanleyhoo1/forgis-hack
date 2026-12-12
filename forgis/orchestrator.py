@@ -641,7 +641,7 @@ class LiveCellPolicyRunner:
                 times, positions = [], []
                 for idx, row in enumerate(targets_arr):
                     t_rel = (idx + 1) * self.step_s - elapsed
-                    if t_rel <= 0.02:
+                    if t_rel <= 0.02 or t_rel > 2.95:
                         continue
                     clamped = np.clip(row, low, high)
                     times.append(round(t_rel, 4))
@@ -753,6 +753,7 @@ class LiveCellPolicyRunner:
                         pass
                     time.sleep(0.35)
                 if stop_event.is_set():
+                    self._safe_servo_stop()
                     return (
                         InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0),
                         frame,

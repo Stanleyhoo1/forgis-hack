@@ -546,6 +546,7 @@ class FallbackPolicyRunner:
         settle_s: float = DEFAULT_SETTLE_S,
         empty_bin_bgr: np.ndarray | None = None,
         dry_run_motions: bool = False,
+        allow_uncalibrated_floor: bool = False,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -567,11 +568,11 @@ class FallbackPolicyRunner:
         self.approach_height_m = float(approach_height_m)
         self.safe_transit_z_m = float(safe_transit_z_m)
         self.guarded_step_m = float(guarded_step_m)
-        self.guarded_speed_m_s = float(guarded_speed_m_s)
+        self.guarded_speed_m_s = min(0.025, max(0.002, float(guarded_speed_m_s)))
         self.guarded_fz_n = float(guarded_fz_n)
-        self.move_l_speed = float(move_l_speed)
-        self.move_l_accel = float(move_l_accel)
-        self.move_j_speed = float(move_j_speed)
+        self.move_l_speed = min(0.15, max(0.01, float(move_l_speed)))
+        self.move_l_accel = min(1.2, max(0.1, float(move_l_accel)))
+        self.move_j_speed = min(0.30, max(0.02, float(move_j_speed)))
         self.source_pose = source_pose
         self.kit_pose = kit_pose
         self.reject_pose = reject_pose
@@ -580,6 +581,7 @@ class FallbackPolicyRunner:
         self.settle_s = float(settle_s)
         self.empty_bin_bgr = empty_bin_bgr
         self.dry_run_motions = bool(dry_run_motions)
+        self.allow_uncalibrated_floor = bool(allow_uncalibrated_floor)
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
@@ -843,7 +845,10 @@ class FallbackPolicyRunner:
                         st_h["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
                     )
                     if refined is not None and self.workspace.contains(refined):
-                        hit = refined
+                        ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
+                        ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z)
+                        if ref_wall_ok:
+                            hit = refined
             self._target_xyz = hit
             return StageResult(
                 ok=True,
@@ -871,9 +876,29 @@ class FallbackPolicyRunner:
         t0 = time.monotonic()
         if self._target_xyz is None:
             return StageResult(ok=False, reason="no target from stage 1", elapsed_s=time.monotonic() - t0)
+        if not self.dry_run_motions and not self.allow_uncalibrated_floor and self.floor.source == "default":
+            return StageResult(
+                ok=False,
+                reason="refused live descent: config/floor.json not calibrated yet (pass allow_uncalibrated_floor=True to override)",
+                elapsed_s=time.monotonic() - t0,
+            )
+        if decision == RouteDecision.KIT:
+            dest_pose = self.kit_pose
+        elif decision == RouteDecision.FLIP:
+            dest_pose = self.staging_pose
+        else:
+            dest_pose = self.reject_pose
         try:
+            from forgis.cell import load_pose
+
+            if not self.dry_run_motions:
+                load_pose(dest_pose)
             with self._cell_lock:
                 st = self.cell.state()
+            if not self.dry_run_motions and st.get("mode") != "ready":
+                err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
+                return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
+                                   elapsed_s=time.monotonic() - t0)
             quat = list(st["tcp_pose"][3:])
             hit = self._target_xyz
 
@@ -898,13 +923,6 @@ class FallbackPolicyRunner:
 
             # Always lift clear before moving sideways (§6)
             self._safe_move_l(lift, quat, stop_event)
-
-            if decision == RouteDecision.KIT:
-                dest_pose = self.kit_pose
-            elif decision == RouteDecision.FLIP:
-                dest_pose = self.staging_pose
-            else:
-                dest_pose = self.reject_pose
 
             self._move_pose(dest_pose)
             if stop_event.is_set():
