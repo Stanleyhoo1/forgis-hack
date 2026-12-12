@@ -22,3 +22,8 @@ assets/cad/**/*.step
 
 # Local data (calibration captures, episodes)
 data/
+
+# Organisers' GCS key for episode downloads, and downloaded episodes (keep the key outside the repo, e.g. ~/.config/forgis/)
+team_key.json
+*team_key*.json
+episodes/
