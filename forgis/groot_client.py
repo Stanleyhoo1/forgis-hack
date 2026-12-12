@@ -39,8 +39,11 @@ def unpack(message: bytes) -> Any:
     return msgpack.unpackb(message, object_hook=mnp.decode, raw=False)
 
 
-def observation(obs: dict, task: str) -> dict:
-    """The cell's observation as GR00T's batched one: video (1, 1, H, W, 3) uint8 RGB, state (1, 1, D) float32."""
+def observation(obs: dict, task: str, open_m: float | None = None, closed_m: float | None = None) -> dict:
+    """The cell's observation as GR00T's batched one: video (1, 1, H, W, 3) uint8 RGB, state (1, 1, D) float32.
+
+    The gripper state is obs["gripper"] (0..1), else obs["gripper_width"] (m, policy_loop.py's) scaled by open_m/closed_m.
+    """
     missing = [cam for cam in VIDEO if cam not in obs["images"]]
     if missing:
         raise ValueError(f"no image from {missing}")
@@ -48,9 +51,18 @@ def observation(obs: dict, task: str) -> dict:
              for cam, key in VIDEO.items()}
     state = {
         "single_arm": np.asarray(obs["position"], dtype=np.float32).reshape(1, 1, 6),
-        "gripper": np.asarray([obs.get("gripper") or 0.0], dtype=np.float32).reshape(1, 1, 1),
+        "gripper": np.asarray([gripper_state(obs, open_m, closed_m)], dtype=np.float32).reshape(1, 1, 1),
     }
     return {"video": video, "state": state, "language": {LANGUAGE_KEY: [[task]]}}
+
+
+def gripper_state(obs: dict, open_m: float | None, closed_m: float | None) -> float:
+    if obs.get("gripper") is not None:
+        return float(obs["gripper"])
+    width = obs.get("gripper_width")
+    if width is None or open_m is None or closed_m is None:
+        return 0.0
+    return float(np.clip((open_m - width) / (open_m - closed_m), 0.0, 1.0))
 
 
 class GrootPolicy:
@@ -100,7 +112,7 @@ class GrootPolicy:
         self.call("reset", {"options": None})
 
     def __call__(self, obs: dict, task: str) -> tuple[list[list[float]], float | None]:
-        action, _info = self.call("get_action", {"observation": observation(obs, task), "options": None})
+        action, _info = self.call("get_action", {"observation": observation(obs, task, self.open_m, self.closed_m), "options": None})
         targets = np.asarray(action["single_arm"], dtype=np.float64)[0].tolist()  # lists, as policy_loop.py checks them
         grip = float(np.clip(np.asarray(action["gripper"]).reshape(-1)[0], 0.0, 1.0))
         if self.open_m is not None and self.closed_m is not None:

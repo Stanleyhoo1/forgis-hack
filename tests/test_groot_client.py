@@ -39,3 +39,9 @@ def test_round_trip():
     assert np.allclose(targets[0], obs["position"], atol=1e-6)
     assert abs(width - 0.035) < 1e-6
     socket.close(linger=0)
+
+
+def test_gripper_width_scaled():
+    assert abs(g.gripper_state({"gripper_width": 0.035}, 0.140, 0.0) - 0.75) < 1e-6
+    assert g.gripper_state({"gripper": 0.3, "gripper_width": 0.0}, 0.140, 0.0) == 0.3
+    assert g.gripper_state({"gripper_width": None}, 0.140, 0.0) == 0.0
