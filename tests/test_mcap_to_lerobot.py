@@ -48,6 +48,9 @@ def test_inspection_pause():
     assert m.inspection_pause(tail, np.zeros(40), FPS, moving_last)[1] == 39
     jitter = np.vstack([0.001 * (np.arange(100) % 2)[:, None].repeat(6, 1), tail])  # idle encoder noise first
     assert m.inspection_pause(jitter, np.zeros(140), FPS)[0] >= 100
+    back = np.vstack([np.linspace(0, 0.3, 10)[:, None].repeat(6, 1), np.linspace(0.3, 0.01, 10)[:, None].repeat(6, 1),
+                      np.full((20, 6), 0.01)])  # moves away, then holds near the start
+    assert m.inspection_pause(back, np.zeros(40), FPS) is not None
     # stage 1's last action (the next step's joints) must not include stage 2's motion
     assert np.allclose(s["action"][end - 1, :6], s["joints"][end - 1])
 
