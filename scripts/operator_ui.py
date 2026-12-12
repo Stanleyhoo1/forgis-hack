@@ -57,6 +57,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--groot-token", default="", help="optional GR00T server token (defaults to GROOT_API_TOKEN)")
     ap.add_argument("--groot-jpeg", type=int, default=90, help="JPEG quality for GR00T transport (0 = raw, default 90)")
     ap.add_argument("--no-parallel-cams", action="store_true", help="fetch cam1/cam2 sequentially on one Cell handle")
+    ap.add_argument(
+        "--stop-and-go",
+        action="store_true",
+        help="learned stages hold still while the cameras are read, then run one whole chunk (for a slow camera link)",
+    )
+    ap.add_argument("--stop-and-go-steps", type=int, default=16, help="chunk steps run per stop-and-go cycle (default 16)")
+    ap.add_argument(
+        "--frame-server",
+        default="",
+        help="learned stages read both cameras from scripts/jetson_frame_server.py at this URL (e.g. "
+        "http://192.168.252.41:5570; token: CELL_TOKEN) instead of cell.image()",
+    )
     ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
     ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
     ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
@@ -96,9 +108,21 @@ def main(argv: list[str] | None = None) -> int:
                 kwargs["jpeg_quality"] = args.groot_jpeg
             policy_fn = GrootPolicy(**kwargs)
 
+        frame_source = None
+        if args.frame_server:
+            from forgis.frame_client import FrameServerCams
+
+            frame_source = FrameServerCams(args.frame_server, token=os.environ.get("CELL_TOKEN", ""))
         learned_runner = LiveCellPolicyRunner(
-            cell=ctrl_cell, policy_fn=policy_fn, estop_cell=estop_cell, cam_cells=cam_cells,
-            stage1_timeout_s=args.stage1_timeout, stage1_handover=args.stage1_handover,
+            cell=ctrl_cell,
+            policy_fn=policy_fn,
+            estop_cell=estop_cell,
+            cam_cells=cam_cells,
+            stop_and_go=args.stop_and_go,
+            stop_and_go_steps=args.stop_and_go_steps,
+            frame_source=frame_source,
+            stage1_timeout_s=args.stage1_timeout,
+            stage1_handover=args.stage1_handover,
         )
         fallback_runner = FallbackPolicyRunner(
             cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
