@@ -63,9 +63,16 @@ CURRENT=2; if ! skip 2; then
 import json, sys
 from pathlib import Path
 failed = {"fail", "failed", "failure", "discard", "discarded"}  # as mcap_to_lerobot.FAILED
+def demo(task):  # as mcap_to_lerobot's not-demo check: no task "kind", no stage2 spread_pick_drop
+    try:
+        data = json.loads(task) if task else None
+    except ValueError:
+        return True
+    return not (isinstance(data, dict) and (data.get("kind") or data.get("stage2") == "spread_pick_drop"))
 def usable(path):
     try:
-        return str(json.loads(path.read_text()).get("outcome") or "").lower() not in failed
+        info = json.loads(path.read_text())
+        return str(info.get("outcome") or "").lower() not in failed and demo(info.get("task"))
     except (OSError, ValueError, AttributeError):
         return False  # the converter skips it too
 eps = sorted(p.parent.name for p in Path(sys.argv[1]).rglob("episode.json") if usable(p))
