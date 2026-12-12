@@ -68,13 +68,18 @@ def main(argv: list[str] | None = None) -> int:
         from forgis.cell import connect
         from forgis.fallback_pick import FallbackPolicyRunner
 
-        # Dedicated Cell handles: control (2s), lock-free E-STOP (1.5s), and parallel cameras (5s)
-        ctrl_cell = connect(timeout_s=2.0)
+        # Dedicated Cell handles:
+        #   move_cell (60s): blocking move_l/move_j in FallbackPolicyRunner & go_home (never time out mid-move!)
+        #   ctrl_cell (15s): servo + state polling (tolerates venue Wi-Fi spikes while estop_cell stays at 1.5s)
+        #   estop_cell (1.5s): dedicated lock-free E-STOP handle
+        #   cam_cells (15s): parallel cam1/cam2 handles matching cell_monitor's 15s timeout for 3-8s Wi-Fi JPEGs
+        move_cell = connect(timeout_s=60.0)
+        ctrl_cell = connect(timeout_s=15.0)
         estop_cell = connect(timeout_s=1.5)
         cam_cells = (
             None
             if args.no_parallel_cams
-            else {"cam1": connect(timeout_s=5.0), "cam2": connect(timeout_s=5.0)}
+            else {"cam1": connect(timeout_s=15.0), "cam2": connect(timeout_s=15.0)}
         )
         policy_fn = None
         if args.groot_host:
@@ -90,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
             cell=ctrl_cell, policy_fn=policy_fn, estop_cell=estop_cell, cam_cells=cam_cells
         )
         fallback_runner = FallbackPolicyRunner(
-            cell=ctrl_cell, estop_cell=estop_cell, dry_run_motions=args.dry_run_motions
+            cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
         )
         explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
         inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)

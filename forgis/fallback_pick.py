@@ -646,6 +646,7 @@ class FallbackPolicyRunner:
         self,
         cell: Any,
         estop_cell: Any | None = None,
+        cam_cells: dict[str, Any] | None = None,
         calib: FisheyeCalibration | None = None,
         floor: FloorConfig | None = None,
         gripper_calib: GripperCalibration | None = None,
@@ -679,6 +680,7 @@ class FallbackPolicyRunner:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
         self.estop_cell = estop_cell if estop_cell is not None else cell
+        self.cam_cells = dict(cam_cells) if cam_cells else {}
         self.calib = calib or FisheyeCalibration.load()
         self.floor = (
             FloorConfig(
@@ -868,8 +870,12 @@ class FallbackPolicyRunner:
                 return (_flip_jpeg_180(cached) if flip_180 else cached) if cached else None
             self._fetching.add(camera)
         try:
-            with self._cell_lock:
-                data = self.cell.image(camera)
+            cam_cell = self.cam_cells.get(camera, self.cell)
+            if cam_cell is self.cell:
+                with self._cell_lock:
+                    data = cam_cell.image(camera)
+            else:
+                data = cam_cell.image(camera)
             if data:
                 with self._cache_lock:
                     self._cached_frames[camera] = data
@@ -897,9 +903,15 @@ class FallbackPolicyRunner:
         best_torn = 10**9
         st_final: dict = {}
         for _ in range(max(1, retries)):
+            cam2_cell = self.cam_cells.get("cam2", self.cell)
             with self._cell_lock:
                 st_final = self.cell.state()
-                raw = self.cell.image("cam2")
+                if cam2_cell is self.cell:
+                    raw = cam2_cell.image("cam2")
+                else:
+                    raw = b""
+            if cam2_cell is not self.cell:
+                raw = cam2_cell.image("cam2")
             bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
             if bgr is None:
                 continue
