@@ -1,7 +1,43 @@
 {
   "_about": "Named joint poses for our cell (UR12e_2), in degrees, in the order shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3. Move to one with scripts/go_home.py [--pose NAME].",
   "home": {
-    "joints_deg": [-90, -90, 90, -90, -90, 0],
-    "note": "2026-12-12: the pose the arm was left in after freedrive ([-89.4, -91.4, 89.3, -89.1, -88.9, 3.3] deg), rounded to the nearest 90 deg. Tool there was about [-0.19, 0.68, 0.46] m in the base frame."
+    "joints_deg": [
+      -134.89,
+      -110.01,
+      105.48,
+      -85.73,
+      -89.86,
+      -44.93
+    ],
+    "tcp_pose": [
+      0.2175,
+      0.4631,
+      0.4448,
+      -1.0,
+      -0.0004,
+      -0.0033,
+      0.0002
+    ],
+    "note": "2026-12-12: saved by save_pose.py; new home after the bin/table move, 2026-12-12"
+  },
+  "source_above": {
+    "joints_deg": [
+      -130.0,
+      -104.05,
+      106.14,
+      -92.54,
+      -92.41,
+      -21.81
+    ],
+    "tcp_pose": [
+      0.23,
+      0.5183,
+      0.3983,
+      0.9872,
+      -0.1576,
+      0.0232,
+      0.009
+    ],
+    "note": "2026-12-12: saved by save_pose.py; survey: cam2 sees the whole grey bin"
   }
 }
