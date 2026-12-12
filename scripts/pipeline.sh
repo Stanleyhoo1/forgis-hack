@@ -92,7 +92,9 @@ if [ -n "${TRANSFER_DATASET:-}" ] && [ -d "$TRANSFER_DATASET" ]; then DATASETS="
 note datasets="$DATASETS"
 CURRENT=6
 cd "$GR00T_DIR"
-for d in ${DATASETS//:/ } $([ -s "$WORK/heldout.txt" ] && echo "$WORK/heldout"); do
+IFS=: read -ra STATS_FOR <<< "$DATASETS"
+[ -s "$WORK/heldout.txt" ] && STATS_FOR+=("$WORK/heldout")
+for d in "${STATS_FOR[@]}"; do
   uv run python gr00t/data/stats.py --dataset-path "$d" --embodiment-tag NEW_EMBODIMENT --modality-config-path "$CONFIG"
 done
 if ! skip 6; then
