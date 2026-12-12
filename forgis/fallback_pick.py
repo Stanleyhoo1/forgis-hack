@@ -3654,11 +3654,13 @@ class FallbackPolicyRunner:
                 if best is not None:
                     self._staging_target_xyz = best
                     return best
+        # Fail closed on a live raised platform when cam2 returned a valid frame showing NO block on the pad top
+        # (never reuse a stale _staging_target_xyz from an earlier flip attempt!).
+        if raised and got_valid_frame and not self.dry_run_motions:
+            self._staging_target_xyz = None
+            return None
         if self._staging_target_xyz is not None and self.workspace.contains(self._staging_target_xyz):
             return self._staging_target_xyz
-        # Fail closed on a live raised platform when cam2 returned a valid frame showing NO block on the pad top
-        if raised and got_valid_frame and not self.dry_run_motions:
-            return None
         pad_rx, pad_ry = self.staging_pad_release_xy(tcp)
         center = np.array([pad_rx, pad_ry, pad_z + self.h_c_m], dtype=np.float64)
         return center if self.workspace.contains(center) else None
@@ -3673,6 +3675,8 @@ class FallbackPolicyRunner:
         """Position cam2 over the flipped block at the exact inspection hover distance (`pad_top_z + inspect_height_m`,
         ~26 cm camera-to-block), re-survey on the platform top plane `z = pad_top_z` (covering >= 10 cm tumble toward
         the base), and re-centre over the detected block before `hold_and_inspect()` and staging re-pick."""
+        # Always clear any prior flip attempt's staging target before starting a fresh post-flip survey!
+        self._staging_target_xyz = None
         if not self._has_raised_platform() or self.cell is None:
             return {"moved": False, "target_xyz": None, "reason": "no raised staging platform"}
         self._check_not_stopped(stop_event)
@@ -3954,6 +3958,8 @@ class FallbackPolicyRunner:
                                    min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
 
             if decision == RouteDecision.FLIP:
+                # Any prior staging target is invalidated as soon as a new flip executes.
+                self._staging_target_xyz = None
                 self._check_not_stopped(stop_event)
                 st_stage = self.cell.state()
                 if not self.dry_run_motions and st_stage.get("mode") != "ready":
@@ -4113,10 +4119,9 @@ class FallbackPolicyRunner:
                 self.emergency_stop()
             return StageResult(ok=False, reason=f"fallback stage 2 failed: {exc}", elapsed_s=time.monotonic() - t0)
         finally:
-            # Always clear target after Stage 2 so the next cycle can NEVER reuse a stale target!
+            # Always clear targets after Stage 2 so neither next cycle nor flip retry can reuse a stale target!
             self._target_xyz = None
-            if decision != RouteDecision.FLIP:
-                self._staging_target_xyz = None
+            self._staging_target_xyz = None
             self._target_candidate = None
 
     def soft_stop(self) -> str:

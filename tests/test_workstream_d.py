@@ -3815,6 +3815,7 @@ class TestRaisedStagingPlatformFlipPlan(unittest.TestCase):
         self.assertLess(min_grasp_z, pad_top + 0.050)
 
         # 3. Live raised platform with EMPTY cam2 frame fails closed (error_kind='no_target', never slams into empty pad!)
+        #    — EVEN when a stale _staging_target_xyz remains from flip #1 before a retry flip!
         cell_empty = _StagingSurveyCell(tcp40_pad, empty=True)
         fb_empty = FallbackPolicyRunner(
             cell=cell_empty,
@@ -3827,12 +3828,19 @@ class TestRaisedStagingPlatformFlipPlan(unittest.TestCase):
             flip_tilt_deg=115.0,
             settle_s=0.0,
         )
+        fb_empty._staging_target_xyz = np.array([tumbled_xy[0], tumbled_xy[1], pad_top + fb_empty.h_c_m])
+        prep_empty = fb_empty.prepare_post_flip_inspection(threading.Event(), expected_color="blue")
+        self.assertIsNone(prep_empty["target_xyz"])
+        self.assertIsNone(fb_empty._staging_target_xyz)
+        # Even if caller skips prepare_post_flip_inspection and stale target lingers, live empty cam2 frame STILL fails closed!
+        fb_empty._staging_target_xyz = np.array([tumbled_xy[0], tumbled_xy[1], pad_top + fb_empty.h_c_m])
         with mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_kit):
             res_empty = fb_empty.pick_from_staging_and_place(RouteDecision.KIT, threading.Event(), expected_color="blue")
         self.assertFalse(res_empty.ok)
         self.assertEqual(res_empty.error_kind, "no_target")
 
-        # 4. Orchestrator calls prepare_post_flip_inspection() right before post-flip hold_and_inspect()!
+        # 4. Orchestrator calls prepare_post_flip_inspection() right before post-flip hold_and_inspect(),
+        #    AND Soft Stop raised inside prepare_post_flip_inspection enters Stage.STOPPED cleanly (no E-STOP latch)!
         prep_calls: list[str | None] = []
 
         class _PrepTrackingRunner(DryRunPolicyRunner):
@@ -3858,6 +3866,38 @@ class TestRaisedStagingPlatformFlipPlan(unittest.TestCase):
         orch.start()
         orch.wait(timeout=3.0)
         self.assertEqual(prep_calls, ["blue"])
+
+        class _SoftStopInPrepRunner(DryRunPolicyRunner):
+            def __init__(self) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.estop_calls = 0
+
+            def emergency_stop(self) -> str:
+                self.estop_calls += 1
+                return super().emergency_stop()
+
+            def prepare_post_flip_inspection(self, stop_event, expected_color=None, **_kw):
+                stop_event.set()
+                raise RuntimeError("stopped by operator")
+
+        r_stop = _SoftStopInPrepRunner()
+        orch_stop = KittingOrchestrator(
+            runner=r_stop,
+            fallback_runner=r_stop,
+            inspector=MockInspector(
+                script=[InspectionVerdict("blue", True, 0.96, face="closed")],
+                delay_s=0.0,
+            ),
+            instruction="1 blue, 2 black, 2 beige",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_stop.start()
+        orch_stop.wait(timeout=3.0)
+        snap_stop = orch_stop.snapshot()
+        self.assertEqual(snap_stop["stage"], "stopped")
+        self.assertFalse(snap_stop["estopped"])
+        self.assertEqual(r_stop.estop_calls, 0)
 
     def test_operator_ui_raised_platform_cli_flags(self) -> None:
         import importlib.util

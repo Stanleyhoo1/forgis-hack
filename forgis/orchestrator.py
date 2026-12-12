@@ -1957,7 +1957,19 @@ class KittingOrchestrator:
                     # and re-survey/re-centre on the tumbled block before re-inspection (PLAN.md §5.3).
                     prep_fn = getattr(self.fallback_runner, "prepare_post_flip_inspection", None)
                     if callable(prep_fn):
-                        prep_fn(self._stop_event, expected_color=verdict.normalized_color())
+                        try:
+                            prep_fn(self._stop_event, expected_color=verdict.normalized_color())
+                        except Exception as exc:
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            if self._stop_event.is_set() or self._estop_latched.is_set():
+                                self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            else:
+                                self.emergency_stop()
+                                self._set_state(Stage.ERROR, f"Post-flip hover failed: {exc}", "", "")
+                            return
                         if self._stop_event.is_set() or self._estop_latched.is_set():
                             if self.recorder is not None:
                                 self.recorder.end_cycle(success=False)
