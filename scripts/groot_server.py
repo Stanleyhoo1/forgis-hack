@@ -2,10 +2,13 @@
 bytes, as GrootPolicy(..., jpeg_quality=90) sends them: two 640x480 frames are ~60-90 KB instead of 1.8 MB raw.
 
 From the Isaac-GR00T checkout on the GPU box:
-    uv run python <forgis-hack>/scripts/groot_server.py --model-path <checkpoint> --embodiment-tag NEW_EMBODIMENT \
-        --modality-config-path <forgis-hack>/config/groot/ur12e_config.py --port 5555
+    GROOT_API_TOKEN=<secret> uv run python <forgis-hack>/scripts/groot_server.py --model-path <checkpoint> \
+        --embodiment-tag NEW_EMBODIMENT --modality-config-path <forgis-hack>/config/groot/ur12e_config.py --port 5555
+With GROOT_API_TOKEN set, requests without that token (GrootPolicy(api_token=...)) are refused, so a WAN-reachable port
+can't be used or stopped by others. The token travels in plaintext, as in Isaac-GR00T's client; tunnel over SSH if needed.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -32,6 +35,7 @@ class JpegVideo:
 
 class JpegPolicyServer(run.PolicyServer):
     def __init__(self, policy, **kwargs):
+        kwargs.setdefault("api_token", os.environ.get("GROOT_API_TOKEN") or None)
         super().__init__(policy=JpegVideo(policy), **kwargs)
 
 
