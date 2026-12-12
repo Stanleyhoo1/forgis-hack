@@ -1953,6 +1953,19 @@ class KittingOrchestrator:
                     with self._lock:
                         self.kit.flipped += 1
 
+                    # Position cam2 at exact post-flip inspection hover over platform top plane (z = pad_top_z)
+                    # and re-survey/re-centre on the tumbled block before re-inspection (PLAN.md §5.3).
+                    prep_fn = getattr(self.fallback_runner, "prepare_post_flip_inspection", None)
+                    if callable(prep_fn):
+                        prep_fn(self._stop_event, expected_color=verdict.normalized_color())
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            return
+
                     # Re-inspect opposite face at staging_above using hold_and_inspect() (saves post-flip close-up too)
                     verdict, inspect_jpeg, action, _ = self._inspect_and_decide(
                         self.fallback_runner,

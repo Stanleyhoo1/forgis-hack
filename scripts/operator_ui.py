@@ -30,7 +30,7 @@ from forgis.orchestrator import (  # noqa: E402
 from forgis.ui import start_server  # noqa: E402
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="run offline with simulated arm & cameras (default)")
@@ -54,6 +54,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-parallel-cams", action="store_true", help="fetch cam1/cam2 sequentially on one Cell handle")
     ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
     ap.add_argument(
+        "--staging-pad-height-m",
+        type=float,
+        default=None,
+        help="raised staging flip platform height above table in m (e.g. 0.22-0.24; overrides floor.json)",
+    )
+    ap.add_argument(
+        "--pad-overhang-clear",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable/disable overhang edge release past the raised staging platform far edge",
+    )
+    ap.add_argument(
+        "--flip-tilt-deg",
+        type=float,
+        default=None,
+        help="staging-pad flip tilt angle in deg [85..125] (default 115.0 or floor.json staging_platform)",
+    )
+    ap.add_argument(
+        "--staging-pad-xy",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        default=None,
+        help="staging flip platform centre XY in UR12e base frame (m), e.g. --staging-pad-xy 0.561 0.343",
+    )
+    ap.add_argument(
         "--hover-only",
         action="store_true",
         help="run Stage 1 hover + inspection + image logging only (skip Stage 2 grasp/place)",
@@ -63,6 +89,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
     ap.add_argument("--pipeline-status", default="", help="path to scripts/pipeline.sh pipeline_status.json")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
+    return ap
+
+
+def _fallback_platform_kwargs(args: argparse.Namespace) -> dict[str, object]:
+    """Extract optional raised-platform Flip Plan kwargs from parsed CLI args (None defers to floor.json/defaults)."""
+    return {
+        "staging_pad_height_m": args.staging_pad_height_m,
+        "pad_overhang_clear": args.pad_overhang_clear,
+        "flip_tilt_deg": args.flip_tilt_deg,
+        "staging_pad_xy": tuple(args.staging_pad_xy) if args.staging_pad_xy is not None else None,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_arg_parser()
     args = ap.parse_args(argv)
 
     stage1_mode = "scripted" if args.fallback else args.stage1
@@ -100,7 +141,11 @@ def main(argv: list[str] | None = None) -> int:
             cell=ctrl_cell, policy_fn=policy_fn, estop_cell=estop_cell, cam_cells=cam_cells
         )
         fallback_runner = FallbackPolicyRunner(
-            cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
+            cell=move_cell,
+            estop_cell=estop_cell,
+            cam_cells=cam_cells,
+            dry_run_motions=args.dry_run_motions,
+            **_fallback_platform_kwargs(args),
         )
         explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
         inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)

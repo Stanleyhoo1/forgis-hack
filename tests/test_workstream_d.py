@@ -7,6 +7,7 @@ Run with standard library unittest (or pytest if installed):
 from __future__ import annotations
 
 import json
+import math
 import sys
 import tempfile
 import threading
@@ -2726,7 +2727,8 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
             self.assertGreaterEqual(wp.xyz[2], min_safe_pad - 1e-9)
 
         # Raised pedestal edge release (staging_pad_height_m=0.225, pad_overhang_clear=True):
-        # fingertips/blocks clear the raised pad while overhanging body/wrist clear the flat table!
+        # old low staging_above (z=0.2972 m) MUST be refused fail-closed; re-saved z=0.40 m passes cleanly with
+        # fingertips/blocks clearing the raised pad while overhanging body/wrist clear the flat table & side walls!
         ped_runner = FallbackPolicyRunner(
             cell=None,
             floor=fc,
@@ -2735,7 +2737,10 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
             staging_pad_height_m=0.225,
             staging_pad_overhang_clear=True,
         )
-        wps_ped = ped_runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=115.0, release_height_m=0.015)
+        with self.assertRaisesRegex(ValueError, "re-save staging_above at TCP z ~0.40 m"):
+            ped_runner.plan_tilt_release_flip(staging_tcp, flip_tilt_deg=115.0, release_height_m=0.015)
+        staging_tcp_40 = [0.05, 0.40, 0.40, 1.0, 0.0, 0.0, 0.0]
+        wps_ped = ped_runner.plan_tilt_release_flip(staging_tcp_40, flip_tilt_deg=115.0, release_height_m=0.015)
         self.assertGreaterEqual(wps_ped[1].tips_xyz[2], ped_runner.staging_pad_z_m() + ped_runner.min_floor_clearance_m - 1e-9)
         R_ped = quat_xyzw_to_rotmat(*wps_ped[1].quat)
         self.assertGreaterEqual(
@@ -2744,7 +2749,7 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         )
         # Much lower than requiring wrist_2 to clear a 22.5 cm wide pad!
         wps_wide_225 = ped_runner.plan_tilt_release_flip(
-            staging_tcp, flip_tilt_deg=115.0, release_height_m=0.015, pad_overhang_clear=False
+            staging_tcp_40, flip_tilt_deg=115.0, release_height_m=0.015, pad_overhang_clear=False
         )
         self.assertLess(wps_ped[1].xyz[2], wps_wide_225[1].xyz[2] - 0.15)
 
@@ -3223,11 +3228,26 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                         "flip blue", RouteDecision.FLIP, threading.Event(), expected_color="blue"
                     )
                 self.assertTrue(res_fik.ok, res_fik.reason)
-                # All 4 flip waypoints targeted pad centre (0.561, 0.343) & fell back cleanly to segmented IK move_j!
+                # All 4 flip waypoints fell back cleanly to segmented IK move_j!
+                # On flush pads, TCP targets pad centre (0.561, 0.343); on raised overhang pads, TCP shifts outward so
+                # the pink fingertips stay >= 3.5 cm inside the platform while 2F-140 body clears the vertical side wall!
                 self.assertEqual(len(cell_fik.flip_move_l_poses), 4)
-                for fp in cell_fik.flip_move_l_poses:
-                    self.assertAlmostEqual(fp[0], 0.561, places=3)
-                    self.assertAlmostEqual(fp[1], 0.343, places=3)
+                if pad_h > 0.02 and overhang:
+                    R_rel_chk = quat_xyzw_to_rotmat(*cell_fik.flip_move_l_poses[1][3:7])
+                    tips_rel = np.asarray(cell_fik.flip_move_l_poses[1][:3], dtype=float) + R_rel_chk @ np.array(
+                        [0.0, 0.0, FINGERTIP_BELOW_TCP_M]
+                    )
+                    self.assertIsNotNone(fb_fik.staging_platform)
+                    self.assertLessEqual(
+                        fb_fik.staging_platform.footprint_distance_m(float(tips_rel[0]), float(tips_rel[1])), -0.034
+                    )
+                    # Final restore_vertical returns cleanly over pad centre (0.561, 0.343)
+                    self.assertAlmostEqual(cell_fik.flip_move_l_poses[3][0], 0.561, places=3)
+                    self.assertAlmostEqual(cell_fik.flip_move_l_poses[3][1], 0.343, places=3)
+                else:
+                    for fp in cell_fik.flip_move_l_poses:
+                        self.assertAlmostEqual(fp[0], 0.561, places=3)
+                        self.assertAlmostEqual(fp[1], 0.343, places=3)
                 # Tilted release orientation points AWAY from blue reject box (0.5433, 0.5781) with horizontal jaws
                 # (within staging_above's 0.8 deg hand-taught verticality: |R_rel[2,0]| <= 0.02)!
                 R_rel = quat_xyzw_to_rotmat(*cell_fik.flip_move_l_poses[1][3:7])
@@ -3300,6 +3320,587 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertIn("double", snap_fw["kit"]["history"][0]["grasp_note"])
         self.assertTrue(snap_fw["kit"]["history"][1]["grasp_ok"])
         self.assertIn("single_flat", snap_fw["kit"]["history"][1]["grasp_note"])
+
+
+class TestRaisedStagingPlatformFlipPlan(unittest.TestCase):
+    """Comprehensive tests for Stanley's H=22-24 cm raised-platform Flip Plan (#78 + #80)."""
+
+    _ROOT = Path(__file__).resolve().parents[1]
+
+    def _real_configs(self):
+        fc = FloorConfig.load(self._ROOT / "config" / "floor.json")
+        gc = GripperCalibration.load(self._ROOT / "config" / "gripper.json")
+        poses = json.loads((self._ROOT / "config" / "poses.json").read_text(encoding="utf-8"))
+        return fc, gc, poses
+
+    def _resaved_staging_40(self, poses: dict, fc: FloorConfig, xy: tuple[float, float] = (0.561, 0.343)):
+        from forgis import fk, ik_move
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        q_old = np.radians(poses["staging_above"]["joints_deg"])
+        R_old = fk.fk(q_old)[:3, :3]
+        q_vert = rotmat_to_quat_xyzw(R_old)
+        pl = ik_move.plan_segmented_ik_path(
+            q_old,
+            [float(xy[0]), float(xy[1]), 0.40, *q_vert],
+            floor=fc.to_fk_floor_dict(),
+            min_fingertip_floor_m=0.005,
+            workspace_x_m=(-0.75, 0.90),
+        )
+        q40 = np.asarray(pl.joint_waypoints[-1], dtype=float)
+        T40 = fk.fk(q40)
+        tcp40 = list(T40[:3, 3]) + rotmat_to_quat_xyzw(T40[:3, :3])
+        return q40, tcp40
+
+    def test_floor_json_staging_platform_parsing_kwarg_override_and_corrupt_refusal(self) -> None:
+        fc_real, gc_real, _ = self._real_configs()
+        with tempfile.TemporaryDirectory() as td:
+            raw = json.loads((self._ROOT / "config" / "floor.json").read_text(encoding="utf-8"))
+            raw["staging_platform"] = {
+                "height_m": 0.23,
+                "center_xy_m": [0.561, 0.343],
+                "far_edge_m": 0.08,
+                "near_extent_m": 0.14,
+                "half_width_m": 0.12,
+                "overhang_clear": True,
+                "flip_tilt_deg": 115.0,
+                "measured": "2026-12-12 20:40:00 UTC",
+            }
+            p_ok = Path(td) / "floor_plat.json"
+            p_ok.write_text(json.dumps(raw), encoding="utf-8")
+
+            fc_plat = FloorConfig.load(p_ok)
+            self.assertIsNotNone(fc_plat.staging_platform)
+            assert fc_plat.staging_platform is not None
+            self.assertTrue(fc_plat.staging_platform.is_raised)
+            self.assertAlmostEqual(fc_plat.staging_platform.height_m, 0.23, places=6)
+            self.assertEqual(fc_plat.staging_platform.center_xy_m, (0.561, 0.343))
+            self.assertTrue(fc_plat.staging_platform.overhang_clear)
+
+            # Runner inherits staging_platform from floor.json cleanly
+            r_cfg = FallbackPolicyRunner(cell=None, floor=fc_plat, gripper_calib=gc_real, dry_run_motions=True)
+            self.assertAlmostEqual(r_cfg.staging_pad_height_m, 0.23, places=6)
+            self.assertTrue(r_cfg.pad_overhang_clear)
+            self.assertTrue(r_cfg.staging_pad_overhang_clear)
+            self.assertEqual(r_cfg.staging_pad_xy, (0.561, 0.343))
+            self.assertEqual(r_cfg.flip_tilt_deg, 115.0)
+
+            # Explicit kwargs override floor.json cleanly (including pad_overhang_clear alias)
+            r_ovr = FallbackPolicyRunner(
+                cell=None,
+                floor=fc_plat,
+                gripper_calib=gc_real,
+                dry_run_motions=True,
+                staging_pad_height_m=0.24,
+                pad_overhang_clear=False,
+                flip_tilt_deg=110.0,
+                staging_pad_xy=(0.55, 0.35),
+            )
+            self.assertAlmostEqual(r_ovr.staging_pad_height_m, 0.24, places=6)
+            self.assertFalse(r_ovr.pad_overhang_clear)
+            self.assertFalse(r_ovr.staging_pad_overhang_clear)
+            self.assertEqual(r_ovr.flip_tilt_deg, 110.0)
+            self.assertEqual(r_ovr.staging_pad_xy, (0.55, 0.35))
+
+            # Conflicting alias kwargs raise ValueError
+            with self.assertRaises(ValueError):
+                FallbackPolicyRunner(
+                    cell=None,
+                    floor=fc_real,
+                    gripper_calib=gc_real,
+                    pad_overhang_clear=True,
+                    staging_pad_overhang_clear=False,
+                )
+
+            # Corrupt staging_platform fields mark floor.source = "corrupt:..." and refuse live calibration!
+            for bad_sp in (
+                "not_a_dict",
+                {"height_m": -0.05},
+                {"height_m": float("nan")},
+                {"height_m": 0.24, "overhang_clear": "yes"},
+                {"height_m": 0.24, "flip_tilt_deg": 140.0},
+                {"height_m": 0.24, "far_edge_m": 0.0},
+            ):
+                bad_raw = dict(raw)
+                bad_raw["staging_platform"] = bad_sp
+                p_bad = Path(td) / "floor_bad.json"
+                p_bad.write_text(json.dumps(bad_raw, allow_nan=True), encoding="utf-8")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    fc_bad = FloorConfig.load(p_bad)
+                self.assertTrue(fc_bad.source.startswith("corrupt:"), f"expected corrupt for {bad_sp!r}")
+                r_bad = FallbackPolicyRunner(cell=None, floor=fc_bad, gripper_calib=gc_real, dry_run_motions=False)
+                self.assertIsNotNone(r_bad._require_live_calibration())
+
+        # Live fail-closed refusal when raised-platform overhang flip / re-grasp is requested without calibrated height
+        r_uncal = FallbackPolicyRunner(
+            cell=None,
+            floor=fc_real,
+            gripper_calib=gc_real,
+            dry_run_motions=False,
+            pad_overhang_clear=True,
+        )
+        res_flip = r_uncal.run_stage2("flip blue", RouteDecision.FLIP, threading.Event(), expected_color="blue")
+        self.assertFalse(res_flip.ok)
+        self.assertEqual(res_flip.error_kind, "uncalibrated")
+        self.assertIn("staging_platform", res_flip.reason)
+        res_repick = r_uncal.pick_from_staging_and_place(RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertFalse(res_repick.ok)
+        self.assertEqual(res_repick.error_kind, "uncalibrated")
+
+    def test_raised_platform_heights_refuse_old_staging_above_and_use_pad_top_everywhere(self) -> None:
+        from forgis import fk
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        q_old = np.radians(poses["staging_above"]["joints_deg"])
+        T_old = fk.fk(q_old)
+        tcp_old = list(T_old[:3, 3]) + rotmat_to_quat_xyzw(T_old[:3, :3])
+
+        for H in (0.22, 0.24):
+            with self.subTest(H=H):
+                r = FallbackPolicyRunner(
+                    cell=None,
+                    floor=fc,
+                    gripper_calib=gc,
+                    staging_pad_height_m=H,
+                    pad_overhang_clear=True,
+                    staging_pad_xy=(0.561, 0.343),
+                    flip_tilt_deg=115.0,
+                )
+                pad_top = fc.table_z_m + H
+
+                # 1. Transit z clears pad_top + FINGERTIP_BELOW_TCP_M + 0.08 (and >= +0.10) within workspace ceiling
+                tr_z = r._effective_transit_z_m()
+                self.assertGreaterEqual(tr_z, pad_top + FINGERTIP_BELOW_TCP_M + 0.08)
+                self.assertLessEqual(tr_z, r.workspace.z_max - 0.02 + 1e-9)
+
+                # 2. floor_under_m, safe_grasp_z_m, safe_release_z_m, hover_xyz ALL use pad_top_z over the platform!
+                self.assertAlmostEqual(r.floor_under_m(0.561, 0.343), pad_top, places=5)
+                self.assertGreaterEqual(
+                    r.safe_grasp_z_m(0.561, 0.343) - FINGERTIP_BELOW_TCP_M,
+                    pad_top + r.min_floor_clearance_m - 1e-9,
+                )
+                self.assertGreaterEqual(
+                    r.safe_release_z_m(0.561, 0.343, RouteDecision.KIT) - FINGERTIP_BELOW_TCP_M,
+                    pad_top + r.release_tips_above_table_m - 1e-9,
+                )
+                # Even if a caller accidentally passes raw bin/table z inside hit[2], hover_xyz clamps to pad_top!
+                h_pad = r.hover_xyz([0.561, 0.343, fc.bin_floor_z_m], tcp_old)
+                self.assertGreaterEqual(h_pad[2], pad_top + r.inspect_height_m - 1e-6)
+                # Outside platform (source_bin & kit_above) still use bin floor / table!
+                cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+                cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+                self.assertAlmostEqual(r.floor_under_m(cx, cy), fc.z_at(cx, cy), places=5)
+                self.assertLess(r.safe_grasp_z_m(cx, cy), 0.05)
+
+                # 3. Old staging_above (z=0.3136 m) is REFUSED fail-closed by BOTH plan_tilt_release_flip /
+                #    tilt_release_on_staging_pad AND live run_stage2(FLIP) BEFORE picking any block!
+                with self.assertRaisesRegex(ValueError, "re-save staging_above at TCP z ~0.40 m"):
+                    r.tilt_release_on_staging_pad(tcp_old, q_start=q_old, require_fk=True)
+                res_preflight = r.run_stage2("flip blue", RouteDecision.FLIP, threading.Event(), expected_color="blue")
+                self.assertFalse(res_preflight.ok)
+                self.assertEqual(res_preflight.error_kind, "unsafe_pose")
+                self.assertIn("~0.40 m", res_preflight.reason)
+
+    def test_3d_platform_keepout_refuses_collisions_and_clears_all_10_real_transits(self) -> None:
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        q40, tcp40 = self._resaved_staging_40(poses, fc, xy=(0.561, 0.343))
+        r24 = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            flip_tilt_deg=115.0,
+            dry_run_motions=True,
+        )
+
+        # 1. ALL 10 real pairwise transits clear the 3D platform keep-out box with >= +70 mm clearance!
+        pose_map = {
+            "home": np.radians(poses["home"]["joints_deg"]),
+            "source_above": np.radians(poses["source_above"]["joints_deg"]),
+            "kit_above": np.radians(poses["kit_above"]["joints_deg"]),
+            "reject_above": np.radians(poses["reject_above"]["joints_deg"]),
+            "staging_above@0.40": q40,
+        }
+        names = list(pose_map.keys())
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                ok, clr, msg = r24.check_platform_transit_clear_joints(pose_map[names[i]], pose_map[names[j]])
+                self.assertTrue(ok, f"{names[i]} <-> {names[j]} failed: {msg}")
+                self.assertGreaterEqual(clr, 0.070, f"{names[i]} <-> {names[j]} tight clr={clr:.4f}")
+
+        # 2. _safe_move_l refuses a sideways move crossing straight through the raised platform at z=0.18 m!
+        class _StaticCell:
+            def __init__(self, tcp: list[float], q: np.ndarray | None = None) -> None:
+                self._tcp = list(tcp)
+                self._q = q
+
+            def state(self) -> dict:
+                st = {"mode": "ready", "tcp_pose": list(self._tcp), "moving": False}
+                if self._q is not None:
+                    st["position"] = self._q.tolist()
+                return st
+
+        quat_down = list(tcp40[3:7])
+        r24_cross = FallbackPolicyRunner(
+            cell=_StaticCell([0.40, 0.343, 0.18, *quat_down]),
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            dry_run_motions=True,
+        )
+        with self.assertRaisesRegex(ValueError, "staging platform keep-out refused"):
+            r24_cross._safe_move_l([0.70, 0.343, 0.18], quat_down, threading.Event(), check_walls=False)
+
+        # 3. _move_pose refuses moving to a synthetic bad pose that intersects the raised platform box!
+        from forgis import ik_move
+
+        bad_pl = ik_move.plan_segmented_ik_path(
+            q40,
+            [0.561, 0.343, 0.18, *quat_down],
+            floor=fc.to_fk_floor_dict(),
+            min_fingertip_floor_m=0.005,
+            workspace_x_m=(-0.75, 0.90),
+        )
+        q_bad = np.asarray(bad_pl.joint_waypoints[-1], dtype=float)
+        r24_live = FallbackPolicyRunner(
+            cell=_StaticCell(tcp40, q=q40),
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            dry_run_motions=False,
+        )
+        with mock.patch.object(cellmod, "load_pose", return_value=np.degrees(q_bad).tolist()):
+            with self.assertRaisesRegex(ValueError, "staging platform keep-out refused"):
+                r24_live._move_pose("bad_low_pad_pose")
+
+        # 4. lift_straight_up refuses if the arm is somehow embedded inside the platform keep-out laterally
+        r24_lift = FallbackPolicyRunner(
+            cell=_StaticCell([0.561, 0.343, 0.18, *quat_down]),
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            dry_run_motions=False,
+        )
+        with self.assertRaisesRegex(ValueError, "staging platform keep-out refused"):
+            r24_lift.lift_straight_up(0.25)
+
+    def test_real_ur12e_raised_platform_115deg_flip_clearances_and_wide_wall_refusal(self) -> None:
+        fc, gc, poses = self._real_configs()
+        q40_pad, tcp40_pad = self._resaved_staging_40(poses, fc, xy=(0.561, 0.343))
+        q40_old, tcp40_old = self._resaved_staging_40(poses, fc, xy=(0.5389, 0.3398))
+
+        for H, min_expected_wall_mm in ((0.22, 15.0), (0.24, 8.0)):
+            for start_name, q40, tcp40 in (("pad_xy", q40_pad, tcp40_pad), ("old_xy", q40_old, tcp40_old)):
+                with self.subTest(H=H, start=start_name):
+                    r = FallbackPolicyRunner(
+                        cell=None,
+                        floor=fc,
+                        gripper_calib=gc,
+                        staging_pad_height_m=H,
+                        pad_overhang_clear=True,
+                        staging_pad_xy=(0.561, 0.343),
+                        flip_tilt_deg=115.0,
+                    )
+                    wps = r.plan_tilt_release_flip(tcp40, q_start=q40, require_fk=True)
+                    self.assertEqual([w.name for w in wps], ["tilt_above_pad", "release_tilted", "retreat_tilted", "restore_vertical"])
+                    info = r._last_flip_plan_info
+                    self.assertGreaterEqual(info["min_wall_clearance_m"] * 1000.0, min_expected_wall_mm)
+                    self.assertGreaterEqual(info["min_reject_clearance_m"], 0.18)
+                    self.assertGreaterEqual(info["min_table_clearance_m"], 0.045)
+                    self.assertGreaterEqual(info["min_pad_clearance_m"], 0.005)
+                    self.assertLessEqual(info["wrist_1_max_deg"], -1.0 + 1e-6)
+                    self.assertLessEqual(info["wrist_3_from_home_deg"], 60.0)
+                    # Release fingertips sit safely inside platform top (>= 3.5 cm from edge)
+                    assert r.staging_platform is not None
+                    self.assertLessEqual(
+                        r.staging_platform.footprint_distance_m(wps[1].tips_xyz[0], wps[1].tips_xyz[1]), -0.034
+                    )
+                    # Final restore_vertical returns to >= 0.40 m vertical over pad centre
+                    self.assertGreaterEqual(wps[3].xyz[2], 0.399)
+                    self.assertAlmostEqual(wps[3].xyz[0], 0.561, places=3)
+                    self.assertAlmostEqual(wps[3].xyz[1], 0.343, places=3)
+
+        # Oversized far_edge_m=0.25 m (gripper_body would clip the vertical platform wall!) MUST fail closed!
+        r_wide_wall = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            staging_pad_far_edge_m=0.25,
+            flip_tilt_deg=115.0,
+        )
+        with self.assertRaisesRegex(ValueError, "side wall|no IK/FK-safe"):
+            r_wide_wall.plan_tilt_release_flip(tcp40_pad, q_start=q40_pad, require_fk=True)
+
+    def test_post_flip_hover_reachability_platform_top_resurvey_and_repick(self) -> None:
+        from forgis import cell as cellmod, fk, ik_move
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        q40_pad, tcp40_pad = self._resaved_staging_40(poses, fc, xy=(0.561, 0.343))
+        q_vert = list(tcp40_pad[3:7])
+        home_w3_deg = float(poses["home"]["joints_deg"][5])
+
+        # 1. Verify post-flip hover IK/FK reachability & wrist_3 margin for BOTH H=0.22 m & H=0.24 m
+        #    (at exact ~26 cm cam2-to-block staging_hover_xyz AND at high TCP z=0.50 m / 0.52 m)
+        for H in (0.22, 0.24):
+            r = FallbackPolicyRunner(
+                cell=None,
+                floor=fc,
+                gripper_calib=gc,
+                staging_pad_height_m=H,
+                pad_overhang_clear=True,
+                staging_pad_xy=(0.561, 0.343),
+                flip_tilt_deg=115.0,
+            )
+            hxyz = r.staging_hover_xyz(tcp40_pad)
+            pad_top = r.staging_pad_z_m()
+            for hz in (hxyz[2], 0.50, 0.52):
+                pl = ik_move.plan_segmented_ik_path(
+                    q40_pad,
+                    [hxyz[0], hxyz[1], hz, *q_vert],
+                    floor=fc.to_fk_floor_dict(),
+                    min_fingertip_floor_m=0.005,
+                    workspace_x_m=(-0.75, 0.90),
+                )
+                qf = np.asarray(pl.joint_waypoints[-1], dtype=float)
+                pts = fk.link_points(qf)
+                self.assertLessEqual(abs(math.degrees(float(qf[5])) - home_w3_deg), 45.0)
+                ok_p, clr_p, _ = r.check_platform_transit_clear_joints(q40_pad, pl.sampled_joints)
+                self.assertTrue(ok_p)
+                self.assertGreaterEqual(clr_p, 0.080)
+                if abs(hz - hxyz[2]) < 1e-6:
+                    # cam2 sits ~30.5 cm above pad_top (~26-28 cm above block, matching Stage-1 tau calibration!)
+                    cam_above_pad = float(pts["camera"][2]) - pad_top
+                    self.assertAlmostEqual(cam_above_pad, 0.305, delta=0.010)
+
+        # 2. Synthesize a cam2 image with:
+        #    - Target blue block tumbled 11 cm toward base on the platform top plane z = pad_top_z (H=0.24 m)
+        #    - Distractor blue block sitting OUTSIDE the platform footprint (toward reject box)
+        #    Verify prepare_post_flip_inspection + pick_from_staging_and_place deprojects onto z = pad_top_z,
+        #    ignores the distractor, re-centres hover, grasps at pad_top_z + 0.037 m (NEVER bin floor!), and places!
+        r24_cal = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            flip_tilt_deg=115.0,
+        )
+        pad_top = r24_cal.staging_pad_z_m()
+        assert r24_cal.staging_platform is not None
+        (ux, uy), (lx, ly) = r24_cal.staging_platform.axes_xy()
+        tumbled_xy = (0.561 - 0.11 * ux, 0.343 - 0.11 * uy)  # 11 cm toward base on platform top!
+        distractor_xy = (0.561 + 0.22 * lx, 0.343 + 0.22 * ly)  # outside platform footprint (near reject box)!
+
+        calib = r24_cal.calib
+        img_w, img_h = 1024, 768
+
+        def _render_cam2_for_tcp(tcp_pose: list[float], *, empty: bool = False) -> bytes:
+            canvas = np.full((img_h, img_w, 3), 245, dtype=np.uint8)
+            if not empty:
+                R_tcp = quat_xyzw_to_rotmat(*tcp_pose[3:7])
+                base_T_tcp = np.eye(4)
+                base_T_tcp[:3, :3] = R_tcp
+                base_T_tcp[:3, 3] = tcp_pose[:3]
+                cam_T_base = np.linalg.inv(base_T_tcp @ calib.tcp_T_camera)
+                K_sc = calib.scaled_K(img_w, img_h)
+                for bxy, bz in ((tumbled_xy, pad_top + r24_cal.h_c_m), (distractor_xy, pad_top + r24_cal.h_c_m)):
+                    p_cam = cam_T_base @ np.array([bxy[0], bxy[1], bz, 1.0])
+                    if p_cam[2] > 0.05:
+                        pts_proj, _ = cv2.fisheye.projectPoints(
+                            np.array([[[p_cam[0], p_cam[1], p_cam[2]]]], dtype=np.float64),
+                            np.zeros(3),
+                            np.zeros(3),
+                            K_sc,
+                            calib.D,
+                        )
+                        u, v = int(round(float(pts_proj[0, 0, 0]))), int(round(float(pts_proj[0, 0, 1])))
+                        if 30 <= u < img_w - 30 and 30 <= v < img_h - 30:
+                            cv2.rectangle(canvas, (u - 22, v - 16), (u + 22, v + 16), (220, 70, 20), -1)  # BGR blue
+            ok_enc, enc = cv2.imencode(".jpg", canvas)
+            assert ok_enc
+            return enc.tobytes()
+
+        class _StagingSurveyCell:
+            def __init__(self, start_tcp: list[float], *, empty: bool = False) -> None:
+                self.tcp = list(start_tcp)
+                self.width = gc.open_width_m
+                self.empty = empty
+                self.move_l_targets: list[list[float]] = []
+
+            def state(self) -> dict:
+                return {"mode": "ready", "tcp_pose": list(self.tcp), "moving": False}
+
+            def image(self, cam: str) -> bytes:
+                return _render_cam2_for_tcp(self.tcp, empty=self.empty)
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                self.tcp = [float(v) for v in pose]
+                self.move_l_targets.append(list(self.tcp))
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                self.width = 0.0692 if width <= gc.empty_close_m + 1e-4 else float(width)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.width = gc.open_width_m
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        cell_ok = _StagingSurveyCell(tcp40_pad, empty=False)
+        fb_ok = FallbackPolicyRunner(
+            cell=cell_ok,
+            estop_cell=cell_ok,
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            flip_tilt_deg=115.0,
+            settle_s=0.0,
+        )
+        prep = fb_ok.prepare_post_flip_inspection(threading.Event(), expected_color="blue")
+        self.assertTrue(prep["moved"])
+        self.assertIsNotNone(prep["target_xyz"])
+        # Deprojected onto platform top plane z = pad_top + h_c_m at tumbled XY (~11 cm toward base), NOT distractor!
+        self.assertAlmostEqual(prep["target_xyz"][0], tumbled_xy[0], delta=0.015)
+        self.assertAlmostEqual(prep["target_xyz"][1], tumbled_xy[1], delta=0.015)
+        self.assertAlmostEqual(prep["target_xyz"][2], pad_top + fb_ok.h_c_m, places=5)
+
+        q_kit = np.radians(poses["kit_above"]["joints_deg"])
+        T_kit = fk.fk(q_kit)
+        kit_tcp = list(T_kit[:3, 3]) + rotmat_to_quat_xyzw(T_kit[:3, :3])
+
+        def _fake_go_home_kit(_cell, *, pose="home", **_kw):
+            cell_ok.tcp = list(kit_tcp)
+            return {"final_deg": poses["kit_above"]["joints_deg"]}
+
+        with mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_kit):
+            res_repick = fb_ok.pick_from_staging_and_place(RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertTrue(res_repick.ok, res_repick.reason)
+        # Grasp descent over tumbled block stopped safely at pad_top + min_floor_clearance + 0.032 (~0.257 m), NEVER bin floor!
+        grasp_moves = [
+            p for p in cell_ok.move_l_targets
+            if math.hypot(p[0] - tumbled_xy[0], p[1] - tumbled_xy[1]) < 0.02
+        ]
+        self.assertGreaterEqual(len(grasp_moves), 2)
+        min_grasp_z = min(p[2] for p in grasp_moves)
+        self.assertGreaterEqual(min_grasp_z, pad_top + fb_ok.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M - 1e-4)
+        self.assertLess(min_grasp_z, pad_top + 0.050)
+
+        # 3. Live raised platform with EMPTY cam2 frame fails closed (error_kind='no_target', never slams into empty pad!)
+        cell_empty = _StagingSurveyCell(tcp40_pad, empty=True)
+        fb_empty = FallbackPolicyRunner(
+            cell=cell_empty,
+            estop_cell=cell_empty,
+            floor=fc,
+            gripper_calib=gc,
+            staging_pad_height_m=0.24,
+            pad_overhang_clear=True,
+            staging_pad_xy=(0.561, 0.343),
+            flip_tilt_deg=115.0,
+            settle_s=0.0,
+        )
+        with mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home_kit):
+            res_empty = fb_empty.pick_from_staging_and_place(RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertFalse(res_empty.ok)
+        self.assertEqual(res_empty.error_kind, "no_target")
+
+        # 4. Orchestrator calls prepare_post_flip_inspection() right before post-flip hold_and_inspect()!
+        prep_calls: list[str | None] = []
+
+        class _PrepTrackingRunner(DryRunPolicyRunner):
+            def prepare_post_flip_inspection(self, stop_event, expected_color=None, **_kw):
+                prep_calls.append(expected_color)
+                return {"moved": True, "target_xyz": [0.561, 0.343, 0.22]}
+
+        r_track = _PrepTrackingRunner(step_delay_s=0.0)
+        orch = KittingOrchestrator(
+            runner=r_track,
+            fallback_runner=r_track,
+            inspector=MockInspector(
+                script=[
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="open"),
+                ],
+                delay_s=0.0,
+            ),
+            instruction="1 blue, 2 black, 2 beige",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch.start()
+        orch.wait(timeout=3.0)
+        self.assertEqual(prep_calls, ["blue"])
+
+    def test_operator_ui_raised_platform_cli_flags(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("operator_ui_cli_test", self._ROOT / "scripts" / "operator_ui.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ap = mod._build_arg_parser()
+        # Omitted flags default to None so floor.json staging_platform config takes effect
+        args_default = ap.parse_args(["--dry-run"])
+        self.assertEqual(
+            mod._fallback_platform_kwargs(args_default),
+            {
+                "staging_pad_height_m": None,
+                "pad_overhang_clear": None,
+                "flip_tilt_deg": None,
+                "staging_pad_xy": None,
+            },
+        )
+        # Explicit Stanley raised-platform Flip Plan CLI flags
+        args_raised = ap.parse_args(
+            [
+                "--live",
+                "--staging-pad-height-m", "0.24",
+                "--pad-overhang-clear",
+                "--flip-tilt-deg", "115",
+                "--staging-pad-xy", "0.561", "0.343",
+            ]
+        )
+        self.assertEqual(
+            mod._fallback_platform_kwargs(args_raised),
+            {
+                "staging_pad_height_m": 0.24,
+                "pad_overhang_clear": True,
+                "flip_tilt_deg": 115.0,
+                "staging_pad_xy": (0.561, 0.343),
+            },
+        )
+        # --no-pad-overhang-clear explicitly overrides floor.json to False
+        args_no_ov = ap.parse_args(["--dry-run", "--no-pad-overhang-clear"])
+        self.assertIs(mod._fallback_platform_kwargs(args_no_ov)["pad_overhang_clear"], False)
 
 
 if __name__ == "__main__":
