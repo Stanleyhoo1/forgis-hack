@@ -60,6 +60,7 @@ JOINTS = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist
 VIDEO_NAMES = {"cam2": "wrist", "cam1": "front"}  # modality.json keys GR00T sees: video.wrist, video.front
 FAILED = {"fail", "failed", "failure", "discard", "discarded"}
 SKIP_S = 1.0  # dropped from each episode's start (PLAN.md 7.2)
+NOT_DEMO_SKILLS = {"spread_pick_drop"}  # scripted non-kitting moves the orchestrator records; not policy demos
 
 
 def task_prompts(task: str | None) -> tuple[str | None, str | None]:
@@ -74,6 +75,15 @@ def task_prompts(task: str | None) -> tuple[str | None, str | None]:
     if isinstance(data, dict):
         return data.get("stage1"), data.get("stage2")
     return None, task
+
+
+def task_kind(task: str | None) -> str | None:
+    """record_start's task JSON "kind" (e.g. "spread_pick_drop" for a non-kitting cycle), else None."""
+    try:
+        data = json.loads(task) if task else None
+    except ValueError:
+        return None
+    return str(data["kind"]) if isinstance(data, dict) and data.get("kind") else None
 
 
 def load_tasks(path: Path | str | None = None) -> dict[str, str]:
@@ -531,6 +541,10 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
                 report["skipped"].append(f"{folder.name}: skill log: {e}")
                 continue
             log = []  # only consulted for a stage-1-only check here; the task JSON still applies
+        not_demo = task_kind(task_json) or next((e["skill"] for e in log if e.get("skill") in NOT_DEMO_SKILLS), None)
+        if not_demo:
+            report["skipped"].append(f"{folder.name}: {not_demo} episode, not a demo")
+            continue
         stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
         logged1 = [entry["prompt"] for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
         # a stage-1-only demo (task JSON with "stage1" and no "stage2", no stage-2 skill): one segment, its own prompt
