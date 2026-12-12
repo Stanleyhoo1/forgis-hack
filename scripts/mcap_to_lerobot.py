@@ -87,7 +87,7 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, still_
         if still and run_start is None:
             run_start = k
         if (not still or k == len(speed) - 1) and run_start is not None:
-            end = k + 1 if still else k
+            end = k + 2 if still else k  # still to the last diff: the final sample is part of the pause
             if end - run_start >= need:
                 return run_start, end  # the last stage-1 step (end - 1) is still, so its action stays put
             run_start = None

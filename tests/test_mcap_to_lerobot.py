@@ -42,6 +42,8 @@ def test_inspection_pause():
     first, end = m.inspection_pause(s["joints"], s["gripper"], FPS)
     assert 28 <= first <= 31 and 43 <= end <= 47
     assert m.inspection_pause(np.zeros((50, 6)), np.zeros(50), FPS) is None
+    tail = np.vstack([np.linspace(0, 0.3, 20)[:, None].repeat(6, 1), np.full((20, 6), 0.3)])
+    assert m.inspection_pause(tail, np.zeros(40), FPS)[1] == 40  # pause to the end keeps the final sample
     # stage 1's last action (the next step's joints) must not include stage 2's motion
     assert np.allclose(s["action"][end - 1, :6], s["joints"][end - 1])
 
