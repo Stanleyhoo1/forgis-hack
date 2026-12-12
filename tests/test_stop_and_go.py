@@ -328,3 +328,91 @@ class StopAndGoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class StopRaceTest(unittest.TestCase):
+    def test_stop_during_servo_start_round_trip_sends_no_chunk(self) -> None:
+        """Review finding (critical): a stop that lands while servo_start is in flight must not let the chunk run."""
+        stop = threading.Event()
+
+        class Cell(TimedServoCell):
+            def servo_start(self):
+                out = super().servo_start()
+                stop.set()  # the operator's stop arrives during the round trip; the cell has already said yes
+                return out
+
+        cell = Cell(cam_delay_s=0.01)
+        res = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True,
+                     stop_and_go_settle_s=0.03).run_stage1(PROMPT, stop)
+        self.assertEqual(cell.batches, [])
+        self.assertEqual(res.error_kind, "stopped", res.reason)
+        self.assertIn("servo_stop", cell.events)
+
+    def test_a_servo_the_cell_ended_by_itself_ends_the_run(self) -> None:
+        class Cell(TimedServoCell):
+            def servo_stop(self):
+                super().servo_stop()
+                return "not servoing: servo ended (protective stop)"
+
+        cell = Cell(cam_delay_s=0.01)
+        res = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True,
+                     stop_and_go_settle_s=0.03).run_stage1(PROMPT, threading.Event())
+        self.assertEqual(res.error_kind, "servo_ended", res.reason)
+        self.assertEqual(len(cell.batches), 1)
+
+    def test_the_cells_idle_end_after_a_finished_chunk_is_fine(self) -> None:
+        """2026-12-12 live: a slow servo_stop reached the cell after its 1 s idle end; the run must go on."""
+
+        class Cell(TimedServoCell):
+            def servo_stop(self):
+                super().servo_stop()
+                return "not servoing: servo ended (no batch for 1 s): 270 periods: mean 8.0 ms"
+
+        cell = Cell(cam_delay_s=0.01)
+        r = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True, stop_and_go_settle_s=0.03)
+        res = r.run_stage1(PROMPT, threading.Event())
+        self.assertEqual(res.error_kind, "timeout", res.reason)
+        self.assertEqual(len(cell.batches), 3)
+        self.assertEqual(r.idle_ended_chunks, 3)
+
+
+class LateBatchTest(unittest.TestCase):
+    """2026-12-12 live: a Wi-Fi delay between servo_start and the chunk let the cell's 1 s idle end refuse it."""
+
+    def make(self, refusal: str, times_refused: int):
+        class Cell(TimedServoCell):
+            refused = 0
+
+            def servo(self, times, positions):
+                if Cell.refused < times_refused:
+                    Cell.refused += 1
+                    with self.lock:
+                        self.mode = "ready"  # the cell ended the servo by itself
+                    raise CellError(refusal)
+                return super().servo(times, positions)
+
+        return Cell(cam_delay_s=0.01)
+
+    def test_one_late_first_batch_is_resent_and_the_run_goes_on(self) -> None:
+        cell = self.make("not servoing: servo ended (no batch for 1 s): 124 periods", 1)
+        r = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True, stop_and_go_settle_s=0.03)
+        res = r.run_stage1(PROMPT, threading.Event())
+        self.assertEqual(res.error_kind, "timeout", res.reason)
+        self.assertEqual(len(cell.batches), 3)
+        self.assertEqual(r.last_resent_chunks, 1)
+        self.assertFalse(r._estop_latched.is_set())
+
+    def test_two_refusals_in_a_row_still_stop_the_run(self) -> None:
+        cell = self.make("not servoing: servo ended (no batch for 1 s)", 2)
+        res = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True,
+                     stop_and_go_settle_s=0.03).run_stage1(PROMPT, threading.Event())
+        self.assertEqual(res.error_kind, "error", res.reason)
+        self.assertEqual(cell.batches, [])
+
+    def test_other_refusals_are_not_retried(self) -> None:
+        cell = self.make("servo refused: target outside the joint limits", 1)
+        res = runner(cell, creeping_policy(), stage1_timeout_s=0.45, stop_and_go=True,
+                     stop_and_go_settle_s=0.03).run_stage1(PROMPT, threading.Event())
+        self.assertEqual(res.error_kind, "error", res.reason)
+        self.assertEqual(cell.batches, [])

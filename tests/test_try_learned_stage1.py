@@ -90,3 +90,29 @@ class TrialTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_dry_run_never_sends_a_stop_to_the_cell():
+    """2026-12-12: a dry run's arm_moved check sent a real servo_stop/stop through the E-STOP connection and ended a
+    live trial running at the same time. Dry-run stops are printed only."""
+    import importlib
+    import sys as _sys
+    from pathlib import Path as _P
+
+    _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "scripts"))
+    mod = importlib.import_module("try_learned_stage1")
+    sent = []
+
+    class Real:
+        def __getattr__(self, name):
+            return lambda *a, **k: sent.append(name)
+
+    stops = mod.DryRunStops()
+    for name in ("servo_stop", "stop", "gripper_stop"):
+        assert getattr(stops, name)() == "dry run"
+    proxy = mod.DryRunServo(Real())
+    proxy.stop()
+    proxy.gripper_stop()
+    proxy.servo_stop()
+    proxy.servo_start()
+    assert sent == [], sent

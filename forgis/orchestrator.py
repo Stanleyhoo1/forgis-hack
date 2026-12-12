@@ -795,6 +795,39 @@ class LiveCellPolicyRunner:
         except Exception:
             pass
 
+    def _send_chunk_from_rest(self, times: list[float], positions: list[list[float]], q_send: np.ndarray,
+                              stop_event: threading.Event) -> bool:
+        """Stop-and-go: start this chunk's servo and send it. False if a stop came first (the servo is ended again).
+
+        The cell ends a servo that gets no batch within 1 s of servo_start, and refuses the batch ('not servoing'); a
+        Wi-Fi delay between the two does that. Nothing moved then, so: check the arm is still where the fences saw it,
+        and try once more. Any other refusal, or a second one, raises (the caller E-STOPs).
+        """
+
+        def stopping() -> bool:
+            return stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+
+        for attempt in (0, 1):
+            self.cell.servo_start()
+            # A stop whose servo_stop/stop reached the cell during servo_start's round trip found nothing to stop,
+            # and the cell keeps no memory of it: re-check before sending the chunk.
+            if stopping():
+                self._safe_servo_stop()
+                return False
+            try:
+                self.cell.servo(times, positions)
+                return True
+            except Exception as exc:
+                text = str(exc).lower()
+                if attempt or "not servoing" not in text or "no batch" not in text:
+                    raise
+            q_now = np.asarray(self.cell.state()["position"], dtype=np.float64)
+            drift = float(np.nanmax(np.abs(q_now - q_send)))
+            if not np.isfinite(drift) or drift > self.stop_and_go_still_tol_rad:
+                raise RuntimeError(f"the cell refused the chunk and the arm is {drift:.4f} rad from where it was")
+            self.last_resent_chunks = getattr(self, "last_resent_chunks", 0) + 1
+        return False  # pragma: no cover
+
     def _run_servo_loop(
         self, prompt: str, stop_event: threading.Event, stop_on_pause: bool, timeout_s: float
     ) -> StageResult:
@@ -965,12 +998,15 @@ class LiveCellPolicyRunner:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
                     if self.stop_and_go:
-                        self.cell.servo_start()
+                        if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
+                            break  # stopped before the chunk was sent
                         servo_started = True
-                    self.cell.servo(times, positions)
-                    if self.stop_and_go:
                         policy_s += float(times[-1])
-                if grip_act is not None:
+                    else:
+                        self.cell.servo(times, positions)
+                if grip_act is not None and not (
+                    stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                ):
                     gripper.ask(self._width_from_action(grip_act))
                 if self.stop_and_go and servo_started:
                     # Wait the chunk out (times count from the batch reaching the cell, before servo() returned),
@@ -983,13 +1019,28 @@ class LiveCellPolicyRunner:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
                     try:
-                        self.cell.servo_stop()
-                    except Exception:
-                        # The cell ends a servo by itself 1 s after the last batch ran out (a slow servo() reply
-                        # can get us here that late); that's fine as long as the arm is back to ready.
-                        if str(self.cell.state().get("mode", "")).lower() != "ready":
-                            raise
+                        answer = str(self.cell.servo_stop() or "")
+                    except Exception as first:
+                        # The real cell's mode reads 'ready' even while servoing, so it can't tell us the servo
+                        # ended: retry once on the E-STOP connection, else stop everything and say why.
+                        try:
+                            answer = str(self.estop_cell.servo_stop() or "")
+                        except Exception as second:
+                            self.emergency_stop()
+                            return StageResult(ok=False, reason=f"servo_stop failed: {first}; retry: {second}",
+                                               error_kind="error", steps=steps, elapsed_s=time.monotonic() - t0)
                     servo_started = False
+                    if answer.lower().startswith("not servoing"):
+                        if "no batch" in answer.lower():
+                            # The cell's idle end: it holds the last target for 1 s after a batch runs out, then ends
+                            # the servo. A slow Wi-Fi round trip got our servo_stop there later than that; the chunk
+                            # had finished and the arm was holding still (the next chunk's drift check sees it).
+                            self.idle_ended_chunks = getattr(self, "idle_ended_chunks", 0) + 1
+                        else:
+                            # Ended for some other reason (its own safety, say): don't start another chunk on top.
+                            return StageResult(ok=False, reason=f"the cell ended the servo by itself: {answer}",
+                                               error_kind="servo_ended", steps=steps,
+                                               elapsed_s=time.monotonic() - t0)
                 if gripper.error:
                     return StageResult(ok=False, reason=f"gripper fault: {gripper.error}", error_kind="gripper_fault",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -1037,9 +1088,9 @@ class LiveCellPolicyRunner:
                                steps=steps, elapsed_s=time.monotonic() - t0)
         finally:
             self._servoing = False
-            gripper.close()
             if servo_started and not keep_servo_alive:
-                self._safe_servo_stop()
+                self._safe_servo_stop()  # before joining the gripper worker (up to 1 s): stop the arm first
+            gripper.close()
 
         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
             return StageResult(ok=False, reason="stopped by operator", error_kind="stopped",

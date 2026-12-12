@@ -48,6 +48,19 @@ def prompt_for(colour: str) -> str:
     return f"approach and inspect the {colour} terminal block"
 
 
+class DryRunStops:
+    """The E-STOP connection in a dry run: stops are printed, never sent. A dry run moves nothing, so it has nothing to
+    stop, and a real stop would end whatever someone else is running on the arm (2026-12-12: a dry run's arm_moved
+    check stopped a live trial that was running at the same time)."""
+
+    def __getattr__(self, name: str) -> Any:
+        def printed(*_a: Any, **_kw: Any) -> str:
+            print(f"  [dry run] {name} (not sent)", flush=True)
+            return "dry run"
+
+        return printed
+
+
 class DryRunServo:
     """A Cell whose servo commands are printed, not sent; everything else goes to the real cell (read-only use)."""
 
@@ -63,6 +76,14 @@ class DryRunServo:
     def gripper_move(self, width: float, *_a: Any, **_kw: Any) -> dict:
         print(f"  [dry run] gripper_move to {width * 1000:.1f} mm (not sent)", flush=True)
         return {}
+
+    def stop(self) -> str:  # nothing of ours is moving; a real stop would halt someone else's motion
+        print("  [dry run] stop (not sent)", flush=True)
+        return "dry run"
+
+    def gripper_stop(self) -> str:
+        print("  [dry run] gripper_stop (not sent)", flush=True)
+        return "dry run"
 
     def servo_start(self) -> str:
         print("  [dry run] servo_start (not sent)", flush=True)
@@ -106,10 +127,16 @@ def run_trial(
     if str(st.get("mode")) != "ready" and not dry_run:  # a dry run moves nothing: it may rehearse on a disabled arm
         raise SystemExit(f"refusing: the arm is '{st.get('mode')}', not 'ready' (enable it on the pendant first)")
     cell = DryRunServo(ctrl_cell) if dry_run else ctrl_cell
+    trace: list[tuple[float, Any]] = []  # (s since the stage started, joints) at each observation
+
+    def traced_policy(obs: dict, prompt: str) -> Any:
+        trace.append((time.monotonic(), np.asarray(obs["position"], dtype=float).copy()))
+        return policy_fn(obs, prompt)
+
     runner = LiveCellPolicyRunner(
         cell=cell,
         estop_cell=estop_cell,
-        policy_fn=policy_fn,
+        policy_fn=traced_policy,
         cam_cells=cam_cells,
         frame_source=frame_source,
         stop_and_go=stop_and_go,
@@ -141,9 +168,26 @@ def run_trial(
         "tcp_pose": [round(float(v), 4) for v in st.get("tcp_pose", [])],
         "joints_deg": [round(float(np.degrees(v)), 2) for v in st.get("position", [])],
         "mode": st.get("mode"),
+        # Wi-Fi trouble the run rode out: chunks resent after a late first batch, chunks the cell idle-ended
+        "resent_chunks": int(getattr(runner, "last_resent_chunks", 0)),
+        "idle_ended_chunks": int(getattr(runner, "idle_ended_chunks", 0)),
     }
+    if trace:
+        from forgis.fk import fk
+
+        xyz = np.array([fk(q)[:3, 3] for _, q in trace] + [np.asarray(record["tcp_pose"][:3], dtype=float)])
+        ts = [round(t - t0, 2) for t, _ in trace] + [record["elapsed_s"]]
+        record["trace"] = [[t, *np.round(p, 4).tolist()] for t, p in zip(ts, xyz)]
+        far = np.linalg.norm(xyz - xyz[-1], axis=1) > 0.005  # more than 5 mm from where it ended
+        settled = int(np.nonzero(far)[0][-1]) + 1 if far.any() else 0
+        record["settled_at_s"] = ts[settled]
+        record["settled_at_chunk"] = settled
+        record["travel_m"] = round(float(np.linalg.norm(np.diff(xyz, axis=0), axis=1).sum()), 3)
     say(f"result: {res.error_kind or 'ok'}: {res.reason} ({res.steps} steps, {record['elapsed_s']} s); "
         f"TCP {record['tcp_pose'][:3]} m, mode {record['mode']}")
+    if "settled_at_s" in record:
+        say(f"within 5 mm of the end from chunk {record['settled_at_chunk']} ({record['settled_at_s']} s) on; "
+            f"tool travelled {record['travel_m']} m")
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = time.strftime("%Y%m%d-%H%M%S") + f"_{colour}" + ("_dry" if dry_run else "")
@@ -182,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     from forgis.groot_client import GrootPolicy
 
     ctrl_cell = connect(timeout_s=15.0)  # also loads .env
-    estop_cell = connect(timeout_s=1.5)
+    estop_cell = DryRunStops() if args.dry_run else connect(timeout_s=1.5)
     token = os.environ.get("GROOT_API_TOKEN") or None
     policy = GrootPolicy(host=args.groot_host, port=args.groot_port, api_token=token, jpeg_quality=90)
     frame_source = None

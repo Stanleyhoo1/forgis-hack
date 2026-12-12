@@ -107,7 +107,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.frame_server:
             from forgis.frame_client import FrameServerCams
 
+            from forgis.frame_client import FrameServerError
+
             frame_source = FrameServerCams(args.frame_server, token=os.environ.get("CELL_TOKEN", ""))
+            try:  # find a dead server or cameras in full mode now, not as an E-STOP in the first learned stage
+                frame_source.image_pair()
+            except FrameServerError as exc:
+                raise SystemExit(f"--frame-server {args.frame_server}: {exc}") from exc
         learned_runner = LiveCellPolicyRunner(
             cell=ctrl_cell,
             policy_fn=policy_fn,

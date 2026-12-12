@@ -129,7 +129,7 @@ class FrameServerTest(unittest.TestCase):
         time.sleep(0.5)
         with self.assertRaises(FrameServerError) as ctx:  # the camera stopped: its last frame is too old
             client.image_pair()
-        self.assertIn("old", str(ctx.exception))
+        self.assertIn("ago", str(ctx.exception))
         with self.assertRaises(FrameServerError):  # and fresh=1 gets nothing new
             client.frames(("cam1",), fresh=True, wait_s=0.2)
 
@@ -205,3 +205,97 @@ class RunnerWithFrameSourceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class FrameServerHardeningTest(unittest.TestCase):
+    """The frame-server review's findings (2026-12-12)."""
+
+    def serve(self, **kw):
+        frames = fs.LatestFrames()
+        server = fs.serve(frames, "127.0.0.1", 0, TOKEN, **kw)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return frames, server, f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_refuses_every_address_spelled_any_way(self) -> None:
+        for bind in ("0", "0.0.0.0", "0.0", "::", ""):
+            with self.assertRaises(ValueError, msg=bind):
+                fs.serve(fs.LatestFrames(), bind, 0, TOKEN)
+
+    def test_fresh_means_captured_after_the_request_not_received_after_it(self) -> None:
+        frames, _, url = self.serve()
+        stop = threading.Event()
+
+        def feed():  # each frame reaches the server 120 ms after it was captured
+            while not stop.is_set():
+                captured = time.time()
+                time.sleep(0.12)
+                for cam in ("cam1", "cam2"):
+                    frames.put(cam, jpeg(int(captured * 15)), captured, "jpeg")
+
+        threading.Thread(target=feed, daemon=True).start()
+        self.addCleanup(stop.set)
+        time.sleep(0.3)
+        client = FrameServerCams(url, token=TOKEN)
+        for _ in range(5):
+            asked = time.time()
+            got = client.frames(("cam1", "cam2"), fresh=True, wait_s=1.0)
+            for cam in ("cam1", "cam2"):
+                self.assertGreaterEqual(got[cam]["stamp"], asked)
+                self.assertGreaterEqual(got[cam]["capture_age_s"], 0.1)  # the pipeline delay is reported
+
+    def test_stamps_on_another_clock_fall_back_to_arrival(self) -> None:
+        frames, _, url = self.serve()
+        stop = threading.Event()
+
+        def feed():
+            while not stop.is_set():
+                for cam in ("cam1", "cam2"):
+                    frames.put(cam, jpeg(1), 1000.0 + time.monotonic(), "jpeg")  # not this clock
+                time.sleep(1 / 15)
+
+        threading.Thread(target=feed, daemon=True).start()
+        self.addCleanup(stop.set)
+        time.sleep(0.2)
+        got = FrameServerCams(url, token=TOKEN).frames(("cam1", "cam2"), fresh=True, wait_s=1.0)
+        self.assertIsNone(got["cam1"]["capture_age_s"])
+
+    def test_cameras_captured_far_apart_are_refused(self) -> None:
+        frames, _, url = self.serve()
+        now = time.time()
+        frames.put("cam1", jpeg(1), now, "jpeg")
+        frames.put("cam2", jpeg(2), now - 0.4, "jpeg")
+        with self.assertRaises(FrameServerError) as ctx:
+            FrameServerCams(url, token=TOKEN).image_pair()
+        self.assertIn("apart", str(ctx.exception))
+
+    def test_connections_are_capped_and_idle_ones_closed(self) -> None:
+        import socket as so
+
+        old = fs.IDLE_TIMEOUT_S
+        fs.IDLE_TIMEOUT_S = 0.5
+        self.addCleanup(setattr, fs, "IDLE_TIMEOUT_S", old)
+        frames, server, url = self.serve(max_connections=3)
+        frames.put("cam1", jpeg(1), time.time(), "jpeg")
+        frames.put("cam2", jpeg(2), time.time(), "jpeg")
+        port = server.server_address[1]
+        idle = [so.create_connection(("127.0.0.1", port)) for _ in range(10)]
+        self.addCleanup(lambda: [c.close() for c in idle])
+        time.sleep(0.2)
+        refused = 0
+        for c in idle:
+            c.settimeout(0.05)
+            try:
+                if c.recv(1) == b"":
+                    refused += 1
+            except (TimeoutError, so.timeout):
+                pass
+            except ConnectionError:
+                refused += 1
+        self.assertEqual(refused, 7)  # only 3 held a slot
+        time.sleep(0.8)  # the 3 idle ones time out and free their slots
+        frames.put("cam1", jpeg(3), time.time(), "jpeg")
+        frames.put("cam2", jpeg(4), time.time(), "jpeg")
+        a, b = FrameServerCams(url, token=TOKEN).image_pair()
+        self.assertTrue(a and b)
