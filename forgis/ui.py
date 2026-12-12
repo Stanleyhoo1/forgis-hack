@@ -204,6 +204,10 @@ DASHBOARD_HTML = r"""<!doctype html>
           <div class="cam-head"><span>cam1 — Fixed Overview (180° corrected)</span><span>live</span></div>
           <img id="cam1Img" src="/api/camera/cam1.jpg" alt="cam1 fixed camera" />
         </div>
+        <div class="cam-box">
+          <div class="cam-head"><span>cam1 — GR00T's view (cropped, config/cameras.json)</span><span>policy input</span></div>
+          <img id="cam1PolicyImg" src="/api/camera/cam1_policy.jpg" alt="cam1 as the policy sees it" />
+        </div>
       </div>
     </div>
 
@@ -371,6 +375,7 @@ function refreshCameras() {
   const ts = Date.now();
   document.getElementById('cam2Img').src = '/api/camera/cam2.jpg?t=' + ts;
   document.getElementById('cam1Img').src = '/api/camera/cam1.jpg?t=' + ts;
+  document.getElementById('cam1PolicyImg').src = '/api/camera/cam1_policy.jpg?t=' + ts;
 }
 
 refreshState();
@@ -431,7 +436,7 @@ def make_handler(orchestrator: KittingOrchestrator) -> type[BaseHTTPRequestHandl
 
             if path.startswith("/api/camera/") and path.endswith(".jpg"):
                 cam = path[len("/api/camera/") : -len(".jpg")]
-                if cam not in ("cam1", "cam2", "last_inspect"):
+                if cam not in ("cam1", "cam2", "last_inspect", "cam1_policy"):
                     self._send_json({"error": f"unknown camera {cam!r}"}, HTTPStatus.NOT_FOUND)
                     return
                 self._send_jpeg(orchestrator.latest_frame(cam))
