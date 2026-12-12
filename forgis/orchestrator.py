@@ -476,6 +476,8 @@ class LiveCellPolicyRunner:
       - Supports parallel cam1/cam2 Cell handles and serves cached UI frames while servoing.
     """
 
+    UI_FRAME_MIN_INTERVAL_S = 1.0  # at most one UI image() per camera per second, however many tabs poll
+
     def __init__(
         self,
         cell: Any,
@@ -525,6 +527,8 @@ class LiveCellPolicyRunner:
         self._cell_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cached_frames: dict[str, bytes] = {}
+        self._cached_at: dict[str, float] = {}  # monotonic time of each camera's last UI fetch
+        self._fetching: set[str] = set()  # cameras with a UI fetch in flight
         self._servoing = False
 
     def _caps_cached(self) -> dict[str, Any]:
@@ -578,6 +582,16 @@ class LiveCellPolicyRunner:
             if cached:
                 return _flip_jpeg_180(cached) if flip_180 else cached
             return None
+        # Every open UI tab (console, presenter, ...) polls each camera about once a second, and each image() is a
+        # full-size frame over Wi-Fi from the Jetson. Share one fetch per camera per UI_FRAME_MIN_INTERVAL_S across
+        # all requests, and never stack fetches, so the UI's load on the cell doesn't grow with the number of tabs.
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._cached_frames.get(camera)
+            fresh = cached is not None and now - self._cached_at.get(camera, 0.0) < self.UI_FRAME_MIN_INTERVAL_S
+            if fresh or camera in self._fetching:
+                return (_flip_jpeg_180(cached) if flip_180 else cached) if cached else None
+            self._fetching.add(camera)
         try:
             cam_cell = self.cam_cells.get(camera, self.cell)
             if cam_cell is self.cell:
@@ -588,9 +602,13 @@ class LiveCellPolicyRunner:
             if data:
                 with self._cache_lock:
                     self._cached_frames[camera] = data
+                    self._cached_at[camera] = time.monotonic()
             return _flip_jpeg_180(data) if (flip_180 and data) else data
         except Exception:
             return None
+        finally:
+            with self._cache_lock:
+                self._fetching.discard(camera)
 
     def _check_not_stopped(self, stop_event: threading.Event | None = None) -> None:
         if self._estop_latched.is_set():
@@ -1288,8 +1306,8 @@ class KittingOrchestrator:
             self._recovery_confirmed.clear()
             self._awaiting_recovery_confirm = False
             self._estopped = False
-            if self._demo_started_at is None:
-                self._demo_started_at = time.time()
+            # No demo clock (Stanley, 12 Dec): a run no longer starts it, so the gate's short-clock SKIP stays off
+            # and a visibly defective block is rejected, never skipped. POST /api/demo_timer still starts it.
             self.kit.begin_try()
             self._stage = Stage.STAGE1_APPROACH
             self._status_message = f"Starting try #{self.kit.tries}..."

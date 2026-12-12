@@ -4,7 +4,7 @@ Provides:
   - Giant red E-STOP button (pinned header + Space / Esc hotkey) calling cell.servo_stop() + cell.stop()
   - Per-stage LEARNED / SCRIPTED badges and live toggle (/api/stage_modes)
   - Live instruction editor & presets (echoes parsed kit + warns on beige supply)
-  - 10-minute demo countdown + tries/successes + recovery counter
+  - Tries/successes + recovery counter
   - Pipeline Status panel reading scripts/pipeline.sh's pipeline_status.json
   - Dual camera preview (cam2 wrist + cam1 fixed rotated 180 deg upright)
   - Per-block inspection cards (crop thumbnail, colour, face, anomaly score vs tau, outline OK, Cosmos Reason explanation, bin)
@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from forgis.orchestrator import KittingOrchestrator
+from forgis.present import PRESENT_HTML  # read-only presenter view for judges, GET /present
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en">
@@ -51,8 +52,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   .pill.learned { background: rgba(168,85,247,.2); color: #d8b4fe; border-color: #7e22ce; cursor: pointer; }
   .pill.scripted { background: rgba(59,130,246,.16); color: #93c5fd; border-color: #1d4ed8; cursor: pointer; }
   .spacer { flex: 1; }
-  .timer { font-variant-numeric: tabular-nums; font-size: 19px; font-weight: 800;
-           background: var(--panel); padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); }
   #estopBtn {
     background: linear-gradient(180deg, #ef4444, #b91c1c); color: #fff; border: 2px solid #fca5a5;
     border-radius: 10px; padding: 10px 26px; font-size: 18px; font-weight: 900; letter-spacing: 1px;
@@ -125,8 +124,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div id="s2Badge" class="pill scripted" onclick="toggleStage(2)" title="Click to toggle Stage 2 learned/scripted">S2: SCRIPTED</div>
   <div id="modePill" class="pill">CELL: --</div>
   <div class="spacer"></div>
-  <div class="timer" title="10-minute demo clock">DEMO <span id="demoClock">10:00</span></div>
-  <button class="btn" onclick="post('/api/demo_timer', {reset: true})">Reset Clock</button>
   <button id="estopBtn" onclick="triggerEstop()" title="Shortcut: Space or Esc">E-STOP</button>
 </header>
 
@@ -257,10 +254,6 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'Space' || e.code === 'Escape') { e.preventDefault(); triggerEstop(); }
 });
 
-function fmtClock(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
-}
 function esc(s) { return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 async function refreshState() {
@@ -282,7 +275,6 @@ async function refreshState() {
     s2b.className = 'pill ' + st.stage2_mode;
 
     document.getElementById('modePill').textContent = 'CELL: ' + st.telemetry.mode;
-    document.getElementById('demoClock').textContent = fmtClock(st.demo_remaining_s);
     document.getElementById('statusMsg').textContent = st.status_message || '';
     document.getElementById('confirmRecBtn').style.display = st.awaiting_recovery_confirm ? 'inline-block' : 'none';
     document.getElementById('promptBox').textContent = st.active_prompt || '—';
@@ -424,8 +416,8 @@ def make_handler(orchestrator: KittingOrchestrator) -> type[BaseHTTPRequestHandl
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
-            if path in ("/", "/index.html"):
-                body = DASHBOARD_HTML.encode("utf-8")
+            if path in ("/", "/index.html", "/present"):
+                body = (PRESENT_HTML if path == "/present" else DASHBOARD_HTML).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
