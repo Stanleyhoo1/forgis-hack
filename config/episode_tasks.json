@@ -1,0 +1,31 @@
+{
+  "_about": "Tasks replacing a recorded episode's episode.json task (mcap_to_lerobot.py --tasks). UR12e_2-20261212-185356..190229: recorded with jog_home's colour left on black; colours per Stanley.",
+  "UR12e_2-20261212-185356": {
+    "stage1": "approach and inspect the blue terminal block",
+    "colour": "blue"
+  },
+  "UR12e_2-20261212-185503": {
+    "stage1": "approach and inspect the blue terminal block",
+    "colour": "blue"
+  },
+  "UR12e_2-20261212-185557": {
+    "stage1": "approach and inspect the blue terminal block",
+    "colour": "blue"
+  },
+  "UR12e_2-20261212-185700": {
+    "stage1": "approach and inspect the blue terminal block",
+    "colour": "blue"
+  },
+  "UR12e_2-20261212-185810": {
+    "stage1": "approach and inspect the blue terminal block",
+    "colour": "blue"
+  },
+  "UR12e_2-20261212-190101": {
+    "stage1": "approach and inspect the beige terminal block",
+    "colour": "beige"
+  },
+  "UR12e_2-20261212-190229": {
+    "stage1": "approach and inspect the beige terminal block",
+    "colour": "beige"
+  }
+}
