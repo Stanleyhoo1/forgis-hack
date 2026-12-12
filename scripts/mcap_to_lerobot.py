@@ -59,7 +59,7 @@ def gripper_closed(steps: dict) -> tuple[np.ndarray, np.ndarray]:
     """The gripper (0 open .. 1 closed) at each step and in each action; 0 throughout without a gripper."""
     n = len(steps["t"])
     if steps["gripper"] is not None:
-        return steps["gripper"], steps["action"][:, -1]
+        return np.nan_to_num(steps["gripper"], nan=0.0), np.nan_to_num(steps["action"][:, -1], nan=0.0)
     if steps["gripper_width"] is not None:
         g = np.clip((OPEN_M - steps["gripper_width"]) / (OPEN_M - CLOSED_M), 0.0, 1.0)
         g = np.nan_to_num(g, nan=0.0)
