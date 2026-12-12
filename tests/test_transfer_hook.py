@@ -297,6 +297,7 @@ def test_decision_rule():
     assert "GO: Transfer every window" in t.decision(small, 3.5, 50)
     projected = t.decision(small, 3.5, 50, plan_episodes=300)  # 300 episodes at the cutoff: 960 chunks
     assert "For 300 episodes at the cutoff (~960 chunks) that is 20.9 h" in projected
+    assert "all 64 cam2 chunks of this dataset's 20 episodes would take 1.4 h" in projected
     assert "GO with TRANSFER_MAX_CHUNKS=159" in projected
     assert "NO-GO" in t.decision(b | {"s_per_chunk": 300.0}, 3.5, 50)
     assert "GO with TRANSFER_MAX_CHUNKS=318" in t.decision(b | {"gpus": 2}, 3.5, 50)

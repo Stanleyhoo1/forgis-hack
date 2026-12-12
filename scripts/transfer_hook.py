@@ -859,29 +859,27 @@ def decision(b: dict, window_h: float, target: int, plan_episodes: int | None = 
     if not per:
         return ("No clip came back, so there is no timing: Transfer stays 'explored' unless the failure "
                 "(see failures and the cosmos_*.log) is fixed and the bench rerun before 22:00.")
-    all_h = (start + math.ceil(total / gpus) * per) / 3600
+    here_h = (start + math.ceil(total / gpus) * per) / 3600  # every window of the benched dataset
     fit = max(0, int((window_h * 3600 - start) // per)) * gpus
     target_h = (start + math.ceil(target / gpus) * per) / 3600
     frames = b["dataset"]["frames"] or 1
     share = min(1.0, fit * b["chunk_frames"] / (frames * max(1, len(b["cameras"]))))
-    planned = ""
-    if plan_episodes:
-        plan_total = math.ceil(plan_episodes * per_episode)
-        all_h = (start + math.ceil(plan_total / gpus) * per) / 3600
-        planned = f" For {plan_episodes} episodes at the cutoff (~{plan_total} chunks) that is {all_h:.1f} h."
-        total = plan_total
-    verdict = ("GO: Transfer every window" if all_h <= window_h else
-               f"GO with TRANSFER_MAX_CHUNKS={min(fit, total)}" if fit >= target else
+    night_total, night_h, planned = total, here_h, ""
+    if plan_episodes:  # the verdict is about the cutoff dataset, not the (smaller) benched one
+        night_total = math.ceil(plan_episodes * per_episode)
+        night_h = (start + math.ceil(night_total / gpus) * per) / 3600
+        planned = f" For {plan_episodes} episodes at the cutoff (~{night_total} chunks) that is {night_h:.1f} h."
+    verdict = ("GO: Transfer every window" if night_h <= window_h else
+               f"GO with TRANSFER_MAX_CHUNKS={min(fit, night_total)}" if fit >= target else
                "NO-GO for training: keep the bench clips as an 'explored' artefact")
     return (f"At {per:.1f} s per {b['chunk_frames']}-frame chunk (start-up {start:.0f} s, {gpus} GPU"
             f"{'s' if gpus > 1 else ''}, model {b['model']}, guardrails {'on' if b['guardrails'] else 'off'}), "
             f"all {total} {'+'.join(b['cameras'])} chunks of this dataset's {b['dataset']['episodes']} episodes would "
-            f"take {(start + math.ceil(b['dataset']['generations_all'] / gpus) * per) / 3600:.1f} h ("
-            f"{per_episode:.1f} chunks per episode).{planned} {target} chunks take {target_h:.2f} h; a {window_h:g} h "
-            f"window fits {fit} chunks (~{fit / per_episode:.0f} whole episodes, ~{share:.0%} of the frames of the "
-            f"chosen cameras in this dataset). Rule (PLAN.md 7.3/9.1): GO if at least {target} "
-            f"chunks fit before 03:30 on a GPU that is not training or serving, AND the previews keep every block's "
-            f"shape and colour. Verdict on timing alone: {verdict}.")
+            f"take {here_h:.1f} h ({per_episode:.1f} chunks per episode).{planned} {target} chunks take "
+            f"{target_h:.2f} h; a {window_h:g} h window fits {fit} chunks (~{fit / per_episode:.0f} whole episodes, "
+            f"~{share:.0%} of the frames of the chosen cameras in this dataset). Rule (PLAN.md 7.3/9.1): GO if at "
+            f"least {target} chunks fit before 03:30 on a GPU that is not training or serving, AND the previews keep "
+            f"every block's shape and colour. Verdict on timing alone: {verdict}.")
 
 
 def cmd_bench(args) -> int:
