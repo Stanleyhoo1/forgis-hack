@@ -355,11 +355,15 @@ def test_skips_non_kitting_episodes(tmp_path, monkeypatch):
         (tmp_path / name / "episode.json").write_text("{}")
     (tmp_path / "old" / "skills.jsonl").write_text(json.dumps(
         {"skill": "spread_pick_drop", "stage": 1, "start": 0.0, "end": 1.0, "prompt": "blocked"}) + "\n")
-    episodes = {"spread": spread, "old": old, "demo": demo}
+    no_log = synthetic(task=json.dumps({"stage1": "spread_pick_drop: blocked", "stage2": "spread_pick_drop"}))
+    (tmp_path / "no_log").mkdir()
+    (tmp_path / "no_log" / "episode.json").write_text("{}")
+    episodes = {"spread": spread, "old": old, "no_log": no_log, "demo": demo}
     monkeypatch.setattr(m, "read", lambda folder, fps=None: episodes[folder.name])
     for split in (True, False):
         report = m.convert([tmp_path / n for n in episodes], tmp_path / f"ds_{split}", split=split)
         assert report["skipped"] == ["spread: spread_pick_drop episode, not a demo",
-                                     "old: spread_pick_drop episode, not a demo"]
+                                     "old: spread_pick_drop episode, not a demo",
+                                     "no_log: spread_pick_drop episode, not a demo"]
         assert report["written"] == 1 and report["stage1_only"] == 1
 

@@ -541,7 +541,8 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
                 report["skipped"].append(f"{folder.name}: skill log: {e}")
                 continue
             log = []  # only consulted for a stage-1-only check here; the task JSON still applies
-        not_demo = task_kind(task_json) or next((e["skill"] for e in log if e.get("skill") in NOT_DEMO_SKILLS), None)
+        not_demo = task_kind(task_json) or next((x for x in [stage2_prompt, *(e.get("skill") for e in log)]
+                                                 if x in NOT_DEMO_SKILLS), None)
         if not_demo:
             report["skipped"].append(f"{folder.name}: {not_demo} episode, not a demo")
             continue
