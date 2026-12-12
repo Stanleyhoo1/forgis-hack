@@ -173,6 +173,17 @@ class TestPileStrategy(unittest.TestCase):
         # Same spot, but block rotated 90 deg (short axis points INTO the wall!) -> NOT feasible!
         ok_bad_rot, _, _ = compute_wall_parallel_grasp_yaw((-0.155, 0.65), BIN, floor_z_m=FLOOR_Z, block_base_yaw_deg=90.0)
         self.assertFalse(ok_bad_rot)
+        # compute_optimal_grasp_yaw must also refuse long_yaw on RS PRO (60 mm length doesn't fit 29.1 or 60.5 mm jaws!),
+        # while allowing square Wieland beige (40.7 mm length fits 54.9 mm preopen).
+        rs_near_x = _det("blue", 120, 380, area_px=RS_PRO_878_7496.flat_area_m2 * PX_PER_M2, angle_deg=90.0)
+        ok_rs_edge, _ = compute_optimal_grasp_yaw(rs_near_x, (-0.155, 0.65), BIN, floor_z_m=FLOOR_Z, opening_mm=29.1)
+        self.assertFalse(ok_rs_edge)
+        ok_rs_flat, _ = compute_optimal_grasp_yaw(rs_near_x, (-0.155, 0.65), BIN, floor_z_m=FLOOR_Z, opening_mm=60.5)
+        self.assertFalse(ok_rs_flat)
+        beige_near_x = _det("beige", 120, 380, area_px=WIELAND_WTN_4.flat_area_m2 * PX_PER_M2, angle_deg=90.0)
+        ok_beige_flat, yaw_beige = compute_optimal_grasp_yaw(beige_near_x, (-0.155, 0.65), BIN, floor_z_m=FLOOR_Z, opening_mm=54.9)
+        self.assertTrue(ok_beige_flat)
+        self.assertEqual(yaw_beige, 90.0)
         # Tight corner -> NOT feasible
         ok_corner, _, _ = compute_wall_parallel_grasp_yaw((-0.185, 0.515), BIN, floor_z_m=FLOOR_Z, block_base_yaw_deg=0.0)
         self.assertFalse(ok_corner)

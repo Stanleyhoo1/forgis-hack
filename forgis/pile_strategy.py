@@ -523,9 +523,13 @@ def compute_optimal_grasp_yaw(
     tip_half_span = 0.5 * (open_mm / 1000.0) + _tool.PINK_TIP_OUTER_M
     neighbors = [pt for pt in other_xys if math.hypot(pt[0] - bx, pt[1] - by) > 0.012]
 
-    # Evaluate short-axis first, then long-axis (if opening accommodates it), plus wall-aligned 0/90 fallbacks
-    # if the block is aligned within tolerance of 0 or 90 deg.
-    candidate_yaws: list[tuple[float, float]] = [(short_yaw, 0.010), (long_yaw, 0.0)]
+    # Evaluate short-axis first; only allow long-axis if open_mm clears the block's length (+8 mm margin)
+    # (allows near-square Wieland beige 40.7 mm @ 54.9 mm preopen, blocks RS PRO 60.0 mm long_yaw!),
+    # plus wall-aligned 0/90 fallbacks when the block's short axis is aligned within tolerance.
+    geom = geometry_for_color(det.color, cfg.color_geometry)
+    candidate_yaws: list[tuple[float, float]] = [(short_yaw, 0.010)]
+    if open_mm >= geom.length_m * 1000.0 + 8.0:
+        candidate_yaws.append((long_yaw, 0.0))
     for wall_yaw in (0.0, 90.0):
         if _angular_diff_180(wall_yaw, short_yaw) <= cfg.wall_parallel_angle_tol_deg:
             candidate_yaws.append((wall_yaw, 0.005))
