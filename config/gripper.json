@@ -1,0 +1,123 @@
+{
+  "_about": "Robotiq 2F-140 with the pink fingertips on UR12e_2, by scripts/touch_off.py. width_map: command_m sent to gripper_move, reading_m from gripper_state, actual_mm by ruler between the pink fingertips. delta_w_m: fingertip rise (m) at each opening = how much higher the tips sit than closed; TCP z for the open fingertips at height h over a surface z_s: z_s + h + fingertip_below_tcp_m - rise.",
+  "fingertip_below_tcp_m": 0.032,
+  "measured": "2026-12-12 17:32:09 GMT (14.8-75 mm) + 2026-12-12 17:35:22 GMT (90 mm), merged",
+  "empty_close_m": 0.015921568627450977,
+  "open_width_m": 0.09058823529411766,
+  "width_map": [
+    {
+      "command_m": 0.0148,
+      "reading_m": 0.015921568627450977,
+      "actual_mm": 0.0
+    },
+    {
+      "command_m": 0.03,
+      "reading_m": 0.03019607843137255,
+      "actual_mm": 10.0
+    },
+    {
+      "command_m": 0.045,
+      "reading_m": 0.04501960784313726,
+      "actual_mm": 22.0
+    },
+    {
+      "command_m": 0.06,
+      "reading_m": 0.059843137254901965,
+      "actual_mm": 38.0
+    },
+    {
+      "command_m": 0.075,
+      "reading_m": 0.07521568627450981,
+      "actual_mm": 52.0
+    },
+    {
+      "command_m": 0.09,
+      "reading_m": 0.09058823529411766,
+      "actual_mm": 67.0
+    }
+  ],
+  "width_map_raw": [
+    {
+      "command_m": 0.0148,
+      "reading_m": 0.015921568627450977,
+      "actual_mm": 0.0
+    },
+    {
+      "command_m": 0.03,
+      "reading_m": 0.03019607843137255,
+      "actual_mm": 10.0
+    },
+    {
+      "command_m": 0.045,
+      "reading_m": 0.04501960784313726,
+      "actual_mm": 22.0
+    },
+    {
+      "command_m": 0.06,
+      "reading_m": 0.059843137254901965,
+      "actual_mm": 38.0
+    },
+    {
+      "command_m": 0.075,
+      "reading_m": 0.07521568627450981,
+      "actual_mm": 52.0
+    },
+    {
+      "command_m": 0.09,
+      "reading_m": 0.09058823529411766,
+      "actual_mm": 67.0
+    }
+  ],
+  "delta_w_m": [
+    {
+      "actual_mm": 0.0,
+      "rise_m": 0.0002773175339249763
+    },
+    {
+      "actual_mm": 10.0,
+      "rise_m": 0.000590066776013521
+    },
+    {
+      "actual_mm": 22.0,
+      "rise_m": 0.0030785819247841004
+    },
+    {
+      "actual_mm": 38.0,
+      "rise_m": 0.005549731647326781
+    },
+    {
+      "actual_mm": 52.0,
+      "rise_m": 0.007950092748863154
+    },
+    {
+      "actual_mm": 67.0,
+      "rise_m": 0.011931504977985119
+    }
+  ],
+  "delta_by_reading": [
+    {
+      "reading_m": 0.015921568627450977,
+      "rise_m": 0.0002773175339249763
+    },
+    {
+      "reading_m": 0.03019607843137255,
+      "rise_m": 0.000590066776013521
+    },
+    {
+      "reading_m": 0.04501960784313726,
+      "rise_m": 0.0030785819247841004
+    },
+    {
+      "reading_m": 0.059843137254901965,
+      "rise_m": 0.005549731647326781
+    },
+    {
+      "reading_m": 0.07521568627450981,
+      "rise_m": 0.007950092748863154
+    },
+    {
+      "reading_m": 0.09058823529411766,
+      "rise_m": 0.011931504977985119
+    }
+  ]
+}
