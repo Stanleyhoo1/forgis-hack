@@ -99,57 +99,79 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, next_j
     return None
 
 
+SCALE = 4  # torn-row check runs on a 1/4-scale grey copy: a 12 px tear on a 2048x1536 still is 3 rows
+
+
 def small_grey(jpeg: bytes) -> np.ndarray | None:
-    """A 1/8-scale grey copy (JPEG draft decoding, so cheap), or None when the JPEG won't decode."""
+    """A 1/SCALE grey copy (JPEG draft decoding, so cheap), or None when the JPEG won't decode."""
     from PIL import Image
 
     try:
         image = Image.open(io.BytesIO(jpeg))
-        image.draft("L", (max(1, image.width // 8), max(1, image.height // 8)))
-        return np.asarray(image.convert("L"), dtype=np.float32)
+        size = (max(1, image.width // SCALE), max(1, image.height // SCALE))
+        image.draft("L", size)
+        return np.asarray(image.convert("L").resize(size), dtype=np.float32)
     except Exception:
         return None
 
 
-def frame_states(frames: list[bytes], level: float = 20.0, rows: int = 2) -> list[str]:
-    """Each frame "ok", "corrupt" (won't decode) or "torn" (a GigE packet-loss band that still decodes).
+def torn_rows(frames: list[bytes], level: float = 12.0, rows: int = 2) -> list[np.ndarray | None]:
+    """Per frame: None if it won't decode, else a bool mask of torn rows (at 1/SCALE) from GigE packet loss.
 
-    Torn: a band of at least `rows` rows (1/8 scale) where the frame differs from both neighbours by more than `level`
-    grey levels and by over 3x as much as the neighbours differ from each other. Real motion and scene edges change
-    the neighbours too, so they don't count. The first and last frames are only checked for decoding.
+    A row is torn when the frame differs there from both neighbouring frames by more than `level` grey levels and by
+    over 3x as much as the neighbours differ from each other (real motion and scene edges change the neighbours too).
+    Fewer than `rows` torn rows counts as none. The first and last frames are only checked for decoding.
     """
     grey = [small_grey(f) for f in frames]
-    states = ["corrupt" if g is None else "ok" for g in grey]
+    masks = [None if g is None else np.zeros(g.shape[0], dtype=bool) for g in grey]
     for i in range(1, len(frames) - 1):
         before, now, after = grey[i - 1], grey[i], grey[i + 1]
         if before is None or now is None or after is None or not (before.shape == now.shape == after.shape):
             continue
         own = np.minimum(np.abs(now - before).mean(axis=1), np.abs(now - after).mean(axis=1))
         shared = np.abs(after - before).mean(axis=1)
-        if np.count_nonzero((own > level) & (own > 3 * shared + 2)) >= rows:
-            states[i] = "torn"
-    return states
+        torn = (own > level) & (own > 3 * shared + 2)
+        if np.count_nonzero(torn) >= rows:
+            masks[i] = torn
+    return masks
 
 
-def patch_corrupt(frames: list[bytes], max_torn_share: float = 0.5) -> tuple[list[bytes], int, int]:
-    """Swap undecodable or torn JPEGs for the nearest good frame, so the video keeps one clean frame per row.
+def mend(frame: bytes, donor: bytes, torn: np.ndarray) -> bytes:
+    """Copy the torn rows (plus a SCALE px margin) from the neighbouring frame `donor`."""
+    from PIL import Image
 
-    Returns (frames, replaced, torn). Torn frames are only replaced while they are at most max_torn_share of the
-    segment: past that the check is more likely misfiring on the scene than the camera tearing that often.
+    image = np.asarray(Image.open(io.BytesIO(frame)).convert("RGB")).copy()
+    other = np.asarray(Image.open(io.BytesIO(donor)).convert("RGB"))
+    if other.shape != image.shape:
+        return donor
+    for r in np.flatnonzero(torn):
+        image[max(0, (r - 1) * SCALE):(r + 2) * SCALE] = other[max(0, (r - 1) * SCALE):(r + 2) * SCALE]
+    buf = io.BytesIO()
+    Image.fromarray(image).save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+def patch_corrupt(frames: list[bytes]) -> tuple[list[bytes], int, int]:
+    """Swap undecodable JPEGs for the nearest decodable frame and mend torn bands from a neighbour, so the video
+    keeps one clean frame per row. Returns (frames, corrupt, torn).
     """
-    states = frame_states(frames)
-    torn = states.count("torn")
-    drop = {"corrupt", "torn"} if torn <= max_torn_share * len(frames) else {"corrupt"}
-    good = [i for i, state in enumerate(states) if state not in drop]
+    masks = torn_rows(frames)
+    good = [i for i, mask in enumerate(masks) if mask is not None]
     if not good:
         raise ValueError("no decodable frames")
-    if len(good) == len(frames):
-        return frames, 0, torn
     out, k = [], 0
     for i in range(len(frames)):
         while k + 1 < len(good) and abs(good[k + 1] - i) <= abs(good[k] - i):
             k += 1
         out.append(frames[good[k]])
+    torn = 0
+    for i, mask in enumerate(masks):
+        if mask is not None and mask.any():
+            donor = min((j for j in (i - 1, i + 1) if masks[j] is not None and not (masks[j] & mask).any()),
+                        default=None)
+            if donor is not None:
+                out[i] = mend(frames[i], frames[donor], mask)
+            torn += 1
     return out, len(frames) - len(good), torn
 
 
@@ -197,7 +219,7 @@ class Writer:
         for cam, jpegs in frames.items():
             jpegs, bad, torn = patch_corrupt(jpegs)
             if bad or torn:
-                print(f"{source} {cam}: {torn} torn of {len(jpegs)} frames; replaced {bad} corrupt/torn with neighbours")
+                print(f"{source} {cam}: {bad} corrupt frame(s) replaced, {torn} torn of {len(jpegs)} mended from neighbours")
             self.cameras.setdefault(cam, image_shape(jpegs[0]))
             key = f"observation.images.{cam}"
             encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip)

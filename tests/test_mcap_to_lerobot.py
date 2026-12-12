@@ -129,17 +129,17 @@ def test_torn_frames():
     still = [np.clip(base + rng.normal(0, 3, base.shape), 0, 255).astype(np.uint8) for _ in range(8)]
     moving = [np.roll(base, 4 * k, axis=1) for k in range(8)]  # the wrist camera sweeping
     for clip in (still, moving):
-        assert m.frame_states([encoded(f) for f in clip]) == ["ok"] * 8
+        assert not any(mask.any() for mask in m.torn_rows([encoded(f) for f in clip]))
     filled = still[3].copy()
-    filled[200:260] = 128  # packet loss filled with grey
+    filled[400:412] = 128  # a 12 px band filled with grey
     shifted = still[5].copy()
-    shifted[300:] = np.roll(still[5][300:], 37, axis=1)  # rows shifted sideways
+    shifted[300:312] = np.roll(still[5][300:312], 37, axis=1)  # a 12 px band shifted sideways
     frames = [encoded(f) for f in still]
     frames[3], frames[5] = encoded(filled), encoded(shifted)
-    assert m.frame_states(frames) == ["ok"] * 3 + ["torn", "ok", "torn", "ok", "ok"]
+    masks = m.torn_rows(frames)
+    assert [i for i, mask in enumerate(masks) if mask.any()] == [3, 5]
+    assert set(np.flatnonzero(masks[3]) * m.SCALE) <= set(range(392, 416))
     fixed, bad, torn = m.patch_corrupt(frames)
-    assert (bad, torn) == (2, 2) and fixed[3] in (frames[2], frames[4])
-    frames[1:6] = [encoded(filled)] * 5
-    frames[2] = encoded(shifted)
-    _, bad, torn = m.patch_corrupt(frames, max_torn_share=0.2)  # mostly torn: warn, don't patch
-    assert bad == 0 and torn > 0
+    assert (bad, torn) == (0, 2)
+    mended = np.asarray(Image.open(io.BytesIO(fixed[3])).convert("L"), dtype=np.float32)
+    assert np.abs(mended[400:412] - still[3][400:412]).mean() < 6
