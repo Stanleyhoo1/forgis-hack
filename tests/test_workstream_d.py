@@ -1449,5 +1449,372 @@ class TestReleaseDescentAndFloorSafety(unittest.TestCase):
         self.assertEqual(dry.telemetry().joints_deg, expected_home)
 
 
+class TestFallbackPickReadyUnified(unittest.TestCase):
+    """Unified tests for fallback-pick-ready: IK fallback wiring, real 762f7e5 gripper/floor calibration,
+    flat-lying widths & wider wall clearance, and orchestrator calibrated grasp-width verification."""
+
+    @staticmethod
+    def _pose_from_q(q: np.ndarray) -> list[float]:
+        from forgis import fk
+        from forgis.ik_move import _R_to_quat_xyzw
+
+        T = fk.fk(q)
+        return [float(v) for v in np.concatenate([T[:3, 3], _R_to_quat_xyzw(T[:3, :3])])]
+
+    def test_real_762f7e5_configs_pass_live_calibration_and_fk_floor_parity(self) -> None:
+        from forgis import fk
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        self.assertIsNone(fb._require_live_calibration())
+        # Yubo's safety margins remain 100% intact
+        self.assertEqual(fb.MAX_WALL_TILT_DEG, 10.0)
+        self.assertEqual(fb.min_floor_clearance_m, 0.005)
+        # Floor dict passed into forgis.ik_move -> fk.check_batch matches real config/floor.json exactly
+        self.assertEqual(fk.load_floor(fb._fk_floor_arg()), fk.load_floor())
+
+    def test_real_gripper_json_width_map_flat_preopen_and_check_grasp_width(self) -> None:
+        from forgis.fallback_pick import check_grasp_width as cal_check_grasp_width
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        self.assertTrue(gc.has_width_map)
+        self.assertAlmostEqual(gc.max_calibrated_actual_mm, 67.0, places=3)
+
+        # Piecewise-linear command_m_for_actual_mm & clamping
+        self.assertAlmostEqual(gc.command_m_for_actual_mm(0.0), 0.0148, places=4)
+        self.assertAlmostEqual(gc.command_m_for_actual_mm(60.0), 0.0830, places=4)
+        self.assertAlmostEqual(gc.command_m_for_actual_mm(55.0), 0.0780, places=4)
+        self.assertAlmostEqual(gc.command_m_for_actual_mm(120.0), 0.0900, places=4)  # safely clamped
+
+        # Exact expected readings on real config/gripper.json
+        self.assertAlmostEqual(gc.reading_m_for_actual_mm(46.5), 0.0692, places=3)
+        self.assertAlmostEqual(gc.reading_m_for_actual_mm(40.9), 0.0630, places=3)
+        self.assertAlmostEqual(gc.reading_m_for_actual_mm(6.0), 0.0245, places=3)
+        for mm in (46.5, 40.9, 6.0):
+            self.assertAlmostEqual(gc.actual_mm_for_reading_m(gc.reading_m_for_actual_mm(mm)), mm, places=2)
+
+        # Per-colour flat grasp widths & pre-open commands (~83 mm RS PRO, ~77-78 mm WTN 4)
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        for color, exp_w, exp_po, exp_cmd in (
+            ("blue", 46.5, 60.5, 0.0835),
+            ("black", 46.5, 60.5, 0.0835),
+            ("grey", 40.9, 54.9, 0.0779),
+            ("gray", 40.9, 54.9, 0.0779),
+            ("beige", 46.5, 60.5, 0.0835),
+            (None, 46.5, 60.5, 0.0835),
+        ):
+            with self.subTest(color=color):
+                self.assertAlmostEqual(fb.grasp_width_mm_for_color(color), exp_w, places=2)
+                self.assertAlmostEqual(fb.preopen_actual_mm(color), exp_po, places=2)
+                self.assertAlmostEqual(fb.preopen_command_m(color), exp_cmd, places=4)
+
+        # safe_grasp_z_m with flat widths still enforces closed-tip >= min_floor_clearance_m (5 mm)
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        for w_mm in (46.5, 40.9):
+            gz = fb.safe_grasp_z_m(cx, cy, width_mm=w_mm)
+            self.assertGreaterEqual(gz - FINGERTIP_BELOW_TCP_M, fc.z_at(cx, cy) + fb.min_floor_clearance_m - 1e-9)
+
+        # Calibrated check_grasp_width: RS PRO (~69 mm) & WTN 4 (~63 mm) pass; empty (<19 mm) & double fail
+        ok_rs, msg_rs = cal_check_grasp_width(0.0692, gripper_calib=gc, color="blue")
+        ok_wtn, msg_wtn = cal_check_grasp_width(0.0630, gripper_calib=gc, color="grey")
+        ok_beige_wtn, _ = cal_check_grasp_width(0.0630, gripper_calib=gc, color="beige")
+        ok_edge, msg_edge = cal_check_grasp_width(0.0245, gripper_calib=gc)
+        ok_empty1, msg_e1 = cal_check_grasp_width(0.0159, gripper_calib=gc)
+        ok_empty2, msg_e2 = cal_check_grasp_width(0.0185, gripper_calib=gc)
+        ok_dbl, msg_dbl = cal_check_grasp_width(0.0800, gripper_calib=gc)
+        self.assertTrue(ok_rs, msg_rs)
+        self.assertIn("single_flat", msg_rs)
+        self.assertTrue(ok_wtn, msg_wtn)
+        self.assertIn("single_flat", msg_wtn)
+        self.assertTrue(ok_beige_wtn)
+        self.assertTrue(ok_edge, msg_edge)
+        self.assertFalse(ok_empty1)
+        self.assertIn("empty", msg_e1)
+        self.assertFalse(ok_empty2)
+        self.assertIn("empty", msg_e2)
+        self.assertFalse(ok_dbl)
+        self.assertIn("double", msg_dbl)
+
+        # Legacy fallback when gripper_calib=None
+        self.assertTrue(cal_check_grasp_width(0.0560, grasp_type="flat_rs", gripper_calib=None)[0])
+        self.assertFalse(cal_check_grasp_width(0.0148, grasp_type="pinch", gripper_calib=None)[0])
+
+    def test_wider_flat_preopen_wall_clearance_rejects_near_wall_on_real_bin(self) -> None:
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        gz = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)
+        down = [1.0, 0.0, 0.0, 0.0]
+
+        # Center passes even with wider 60.5 mm opening; shifting 15 mm toward x_max wall fails 60.5 mm
+        # while the old 20 mm pinch opening would have falsely allowed it.
+        self.assertTrue(fb.check_bin_wall_clearance(cx, cy, gz, quat=down)[0])
+        ok_wide, reason_wide = fb.check_bin_wall_clearance(cx + 0.015, cy, gz, quat=down)
+        ok_old_narrow, _ = fb.check_bin_wall_clearance(cx + 0.015, cy, gz, opening_mm=20.0, quat=down)
+        self.assertFalse(ok_wide)
+        self.assertIn("x=", reason_wide)
+        self.assertTrue(ok_old_narrow)
+
+    def test_safe_move_l_and_guarded_descend_ik_fallback_and_non_fallback(self) -> None:
+        from cell_api import CellError, NoAnswer, Unreachable
+        from forgis import fk
+        from forgis.cell import MoveRefused, StopRequested
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        q_refused = np.radians([-130.7, -90.2, 125.1, -125.2, -89.9, -40.5])
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+
+        class _IKFallbackCell:
+            def __init__(self, q0: np.ndarray, *, move_l_exc: Exception | None = None, contact_z_m: float | None = None) -> None:
+                self.q = q0.copy()
+                self.move_l_exc = move_l_exc
+                self.contact_z_m = contact_z_m
+                self.move_l_calls: list[list[float]] = []
+                self.move_j_calls: list[list[float]] = []
+
+            def state(self) -> dict:
+                pose = TestFallbackPickReadyUnified._pose_from_q(self.q)
+                st = {
+                    "mode": "ready",
+                    "position": self.q.tolist(),
+                    "tcp_pose": pose,
+                    "moving": False,
+                }
+                if self.contact_z_m is not None:
+                    fz = -12.0 if pose[2] <= self.contact_z_m + 1e-4 else 0.0
+                    st["tcp_wrench"] = [0.0, 0.0, fz, 0.0, 0.0, 0.0]
+                return st
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                self.move_l_calls.append(list(pose))
+                if self.move_l_exc is not None:
+                    raise self.move_l_exc
+                return "move_l ok"
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                self.move_j_calls.append(list(joints))
+                self.q = np.asarray(joints, dtype=float).copy()
+                return "move_j ok"
+
+            def stop(self) -> str:
+                return "stopped"
+
+        # 1. _safe_move_l falls back to segmented IK move_j on UR pose refusal from exact refused pose -> z=0.25
+        cell_lift = _IKFallbackCell(q_refused, move_l_exc=CellError(ur_refusal))
+        fb = FallbackPolicyRunner(cell=cell_lift, estop_cell=cell_lift, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        start_pose = self._pose_from_q(q_refused)
+        fb._safe_move_l(
+            [start_pose[0], start_pose[1], 0.250],
+            start_pose[3:7],
+            threading.Event(),
+            check_walls=False,
+            monotonic_z_dir="up",
+            label="post-grasp lift",
+        )
+        self.assertEqual(len(cell_lift.move_l_calls), 1)
+        self.assertGreaterEqual(len(cell_lift.move_j_calls), 3)
+        self.assertAlmostEqual(float(fk.fk(cell_lift.q)[2, 3]), 0.250, places=3)
+
+        # 2. lift_straight_up also uses IK fallback on UR pose refusal
+        cell_emg = _IKFallbackCell(q_refused, move_l_exc=CellError(ur_refusal))
+        fb_emg = FallbackPolicyRunner(cell=cell_emg, estop_cell=cell_emg, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        msg_up = fb_emg.lift_straight_up(0.25)
+        self.assertIn("move_j", msg_up)
+        self.assertGreaterEqual(float(fk.fk(cell_emg.q)[2, 3]), 0.262 - 1e-3)
+
+        # 3. _guarded_descend falls back to segmented IK during guarded steps & wrench contact backoff
+        # Start at z=0.110 (well clear of 10 mm FK floor margin), descend to grasp_z=0.080 -> pre_z=0.095 ->
+        # step 1 (0.092), step 2 (0.089 <= contact_z_m 0.0895 -> |Δfz|=12 N > 8 N -> back off 1 mm to 0.090)
+        cell_gd = _IKFallbackCell(q_refused, move_l_exc=CellError(ur_refusal), contact_z_m=0.0895)
+        fb_gd = FallbackPolicyRunner(cell=cell_gd, estop_cell=cell_gd, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        fb_gd._guarded_descend(
+            [start_pose[0], start_pose[1], 0.080],
+            start_pose[3:7],
+            threading.Event(),
+            opening_mm=20.0,
+        )
+        # pre-descent + step 1 + step 2 + 1 mm backoff = 4 move_l attempts, each succeeded via move_j IK fallback
+        self.assertEqual(len(cell_gd.move_l_calls), 4)
+        self.assertGreaterEqual(len(cell_gd.move_j_calls), 4)
+        self.assertAlmostEqual(float(fk.fk(cell_gd.q)[2, 3]), 0.090, places=3)
+
+        # 4. NEVER falls back on E-STOP, protective stop, timeout, connection error, or StopRequested
+        for exc in (
+            CellError("refused: e-stop active"),
+            CellError("refused: protective stop"),
+            TimeoutError("move_l timed out"),
+            NoAnswer("gateway no answer"),
+            Unreachable("cell isn't reachable: 10.0.0.2"),
+            ConnectionError("connection refused: host unreachable"),
+            StopRequested("stop requested"),
+        ):
+            with self.subTest(exc=repr(exc)):
+                c_fatal = _IKFallbackCell(q_refused, move_l_exc=exc)
+                fb_fatal = FallbackPolicyRunner(
+                    cell=c_fatal, estop_cell=c_fatal, floor=fc, gripper_calib=gc, dry_run_motions=False
+                )
+                with self.assertRaises(type(exc)):
+                    fb_fatal._safe_move_l(
+                        [start_pose[0], start_pose[1], 0.250],
+                        start_pose[3:7],
+                        threading.Event(),
+                        check_walls=False,
+                    )
+                self.assertEqual(len(c_fatal.move_l_calls), 1)
+                self.assertEqual(c_fatal.move_j_calls, [])
+
+        # 5. Uncalibrated/corrupt floor fails closed if IK fallback triggers (0 move_j calls)
+        c_uncal = _IKFallbackCell(q_refused, move_l_exc=CellError(ur_refusal))
+        fb_uncal = FallbackPolicyRunner(
+            cell=c_uncal,
+            estop_cell=c_uncal,
+            floor=FloorConfig(source="corrupt:bad"),
+            gripper_calib=gc,
+            workspace=WorkspaceBox(x_min=-1.0, x_max=1.0, y_min=0.0, y_max=1.0, z_min=-0.2, z_max=1.0),
+            dry_run_motions=False,
+        )
+        with self.assertRaises(MoveRefused):
+            fb_uncal._safe_move_l(
+                [start_pose[0], start_pose[1], 0.250],
+                start_pose[3:7],
+                threading.Event(),
+                check_walls=False,
+            )
+        self.assertEqual(c_uncal.move_j_calls, [])
+
+        # 6. dry_run_motions=True sends neither move_l nor move_j
+        c_dry = _IKFallbackCell(q_refused, move_l_exc=CellError(ur_refusal))
+        fb_dry = FallbackPolicyRunner(cell=c_dry, estop_cell=c_dry, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        fb_dry._safe_move_l([start_pose[0], start_pose[1], 0.250], start_pose[3:7], threading.Event(), check_walls=False)
+        self.assertEqual(c_dry.move_l_calls, [])
+        self.assertEqual(c_dry.move_j_calls, [])
+
+    def test_orchestrator_uses_calibrated_grasp_width_for_69mm_rs_pro_reading(self) -> None:
+        from forgis.orchestrator import StageResult
+
+        gc = GripperCalibration.load()
+
+        class _CalibratedStage2Runner(DryRunPolicyRunner):
+            def __init__(self) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.gripper_calib = gc
+
+            def run_stage2(self, prompt, decision, stop_event, expected_color=None) -> StageResult:
+                # Real RS PRO 46.5 mm held reading on config/gripper.json is ~69.2 mm (> legacy 65 mm max!)
+                return StageResult(
+                    ok=True,
+                    reason="placed",
+                    min_gripper_width_m=0.0692,
+                    last_gripper_width_m=0.0906,
+                )
+
+        class _OneBlueInspector:
+            def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", True, 0.96, face="open")
+
+        runner = _CalibratedStage2Runner()
+        orch = KittingOrchestrator(
+            runner=runner,
+            fallback_runner=runner,
+            inspector=_OneBlueInspector(),
+            instruction="5 blue",
+            inspect_log_dir=None,
+        )
+        orch.start()
+        orch.wait(timeout=5.0)
+        st = orch.snapshot()
+        self.assertEqual(st["stage"], "complete")
+        self.assertTrue(st["kit"]["history"][0]["grasp_ok"])
+        self.assertIn("single_flat", st["kit"]["history"][0]["grasp_note"])
+
+    def test_run_stage2_release_descent_and_lift_use_ik_fallback_and_per_color_preopen(self) -> None:
+        from cell_api import CellError
+        from forgis import cell as cellmod, fk
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        q_kit = np.radians(poses["kit_above"]["joints_deg"])
+        q_refused = np.radians([-130.7, -90.2, 125.1, -125.2, -89.9, -40.5])
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+
+        for color, exp_cmd_m, exp_held_m in (("blue", 0.0835, 0.0692), ("grey", 0.0779, 0.0630)):
+            with self.subTest(color=color):
+                class _KitFallbackCell:
+                    def __init__(self) -> None:
+                        self.q = q_refused.copy()
+                        self.at_kit = False
+                        self.width = gc.open_width_m
+                        self.gripper_cmds: list[float] = []
+                        self.kit_move_j_calls: list[list[float]] = []
+
+                    def state(self) -> dict:
+                        return {
+                            "mode": "ready",
+                            "position": self.q.tolist(),
+                            "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                            "moving": False,
+                        }
+
+                    def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                        if self.at_kit:
+                            # Refuse release descent & post-release lift so IK fallback must handle both!
+                            raise CellError(ur_refusal)
+                        return "ok"
+
+                    def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                        self.q = np.asarray(joints, dtype=float).copy()
+                        if self.at_kit:
+                            self.kit_move_j_calls.append(list(joints))
+                        return "move_j ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        self.gripper_cmds.append(float(width))
+                        self.width = exp_held_m if width <= gc.empty_close_m + 1e-4 else float(width)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        self.width = gc.open_width_m
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                cell = _KitFallbackCell()
+
+                def _fake_go_home(_cell, *, pose="home", **_kw):
+                    self.assertEqual(pose, "kit_above")
+                    cell.q = q_kit.copy()
+                    cell.at_kit = True
+                    return {"final_deg": np.degrees(q_kit).tolist()}
+
+                cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+                cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+                fb = FallbackPolicyRunner(cell=cell, estop_cell=cell, floor=fc, gripper_calib=gc, dry_run_motions=False)
+                fb._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb.h_c_m])
+                with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home):
+                    res = fb.run_stage2("pick and place", RouteDecision.KIT, threading.Event(), expected_color=color)
+                self.assertTrue(res.ok, res.reason)
+                # Pre-open used per-colour calibrated command (~83.5 mm blue, ~77.9 mm grey)
+                self.assertAlmostEqual(cell.gripper_cmds[0], exp_cmd_m, places=4)
+                # Release descent + post-release lift both executed via segmented IK move_j over kit_above
+                self.assertGreaterEqual(len(cell.kit_move_j_calls), 6)
+                # Ended back up at kit_above transit height
+                self.assertAlmostEqual(float(fk.fk(cell.q)[2, 3]), float(fk.fk(q_kit)[2, 3]), places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

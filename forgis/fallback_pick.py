@@ -37,8 +37,13 @@ import cv2
 import numpy as np
 
 from forgis import tool as _tool
+from forgis.ik_move import move_l_with_ik_fallback
 from forgis.inspector import detect_torn_rows, repair_torn_rows
-from forgis.kit_state import InspectionVerdict, RouteDecision
+from forgis.kit_state import (
+    InspectionVerdict,
+    RouteDecision,
+    check_grasp_width as _legacy_check_grasp_width,
+)
 from forgis.orchestrator import (
     CORRUPT_FLOOR_FALLBACK_Z_M,
     RobotTelemetry,
@@ -59,6 +64,27 @@ VALID_RADIUS_FULLRES_PX = 900.0
 DEFAULT_LINEAR_ACCEL = 0.8   # m/s^2
 DEFAULT_JOINT_ACCEL = 1.2    # rad/s^2
 DEFAULT_SETTLE_S = 0.4
+
+# Flat-lying terminal block widths (mm, measured on real RS PRO 878-7496 & Wieland WTN 4 blocks).
+FLAT_GRASP_WIDTH_RS_PRO_MM = 46.5   # RS PRO 878-7496 (blue, black)
+FLAT_GRASP_WIDTH_WTN4_MM = 40.9     # Wieland WTN 4 (grey, gray)
+DEFAULT_FLAT_GRASP_WIDTH_MM = FLAT_GRASP_WIDTH_RS_PRO_MM  # safe default for unknown / beige
+MAX_CALIBRATED_RULER_GAP_MM = 67.0  # widest calibrated ruler gap in config/gripper.json (0.090 m command)
+
+FLAT_GRASP_WIDTH_BY_COLOR_MM: dict[str, float] = {
+    "blue": FLAT_GRASP_WIDTH_RS_PRO_MM,
+    "black": FLAT_GRASP_WIDTH_RS_PRO_MM,
+    "grey": FLAT_GRASP_WIDTH_WTN4_MM,
+    "gray": FLAT_GRASP_WIDTH_WTN4_MM,
+    "beige": DEFAULT_FLAT_GRASP_WIDTH_MM,
+}
+
+
+def flat_grasp_width_mm(color: str | None = None) -> float:
+    """Expected flat-lying block grasp width (mm): RS PRO 46.5, Wieland WTN 4 40.9, unknown/beige 46.5."""
+    if not color:
+        return DEFAULT_FLAT_GRASP_WIDTH_MM
+    return FLAT_GRASP_WIDTH_BY_COLOR_MM.get(str(color).strip().lower(), DEFAULT_FLAT_GRASP_WIDTH_MM)
 
 _TZ_OFFSETS_H: dict[str, int] = {
     "UTC": 0, "GMT": 0, "WET": 0, "Z": 0,
@@ -183,6 +209,7 @@ class FloorConfig:
     workspace_bounds: tuple[float, float, float, float, float, float] | None = None
     table_measured: str | None = None
     bin_floor_measured: str | None = None
+    table_plane_abc: tuple[float, float, float] | None = None
 
     @property
     def bin_floor_z_m(self) -> float:
@@ -193,6 +220,36 @@ class FloorConfig:
     def z_at(self, x: float, y: float) -> float:
         a, b, c = self.plane_abc
         return a * float(x) + b * float(y) + c
+
+    def to_fk_floor_dict(self) -> dict[str, Any]:
+        """Build a fail-closed floor dict matching `forgis.fk.load_floor` (empty dict refuses when uncalibrated)."""
+        if self.source.startswith("corrupt:"):
+            return {}
+        if self.table_plane_abc is not None:
+            table_abc = [float(v) for v in self.table_plane_abc]
+        elif self.has_table_z:
+            table_abc = [0.0, 0.0, float(self.table_z_m)]
+        else:
+            return {}
+        out: dict[str, Any] = {
+            "table_plane_abc": table_abc,
+            "table_z_m": float(self.table_z_m),
+        }
+        if self.table_points:
+            out["table"] = {"points": [list(pt) for pt in self.table_points]}
+        if self.has_bin_floor:
+            out["plane_abc"] = [float(v) for v in self.plane_abc]
+            if self.bin_points:
+                out["bin_floor"] = {"points": [list(pt) for pt in self.bin_points]}
+        if self.source_bin is not None:
+            sb = self.source_bin
+            out["source_bin"] = {
+                "x_min": float(sb.x_min),
+                "x_max": float(sb.x_max),
+                "y_min": float(sb.y_min),
+                "y_max": float(sb.y_max),
+            }
+        return out
 
     @classmethod
     def load(cls, path: Path | str = FLOOR_CONFIG_PATH) -> "FloorConfig":
@@ -216,6 +273,12 @@ class FloorConfig:
     def _from_dict(cls, data: dict[str, Any], p: Path) -> "FloorConfig":
         has_table_z = data.get("table_z_m") is not None
         table_z = _finite_float(data["table_z_m"], "table_z_m") if has_table_z else DEFAULT_TABLE_Z_M
+        table_plane_abc: tuple[float, float, float] | None = None
+        if data.get("table_plane_abc") is not None:
+            raw_tp = data["table_plane_abc"]
+            if not isinstance(raw_tp, (list, tuple)) or len(raw_tp) != 3:
+                raise ValueError("table_plane_abc must be a 3-element list")
+            table_plane_abc = tuple(_finite_float(v, "table_plane_abc") for v in raw_tp)  # type: ignore[assignment]
 
         def _extract_pts(key: str) -> tuple[tuple[float, float, float], ...]:
             rec = data.get(key)
@@ -308,6 +371,7 @@ class FloorConfig:
                 workspace_bounds=ws_bounds,
                 table_measured=table_measured,
                 bin_floor_measured=bin_floor_measured,
+                table_plane_abc=table_plane_abc,
             )
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
@@ -331,6 +395,7 @@ class FloorConfig:
                     workspace_bounds=ws_bounds,
                     table_measured=table_measured,
                     bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
                 )
             if "z_m" in pl:
                 z_val = _finite_float(pl["z_m"], "plane.z_m")
@@ -349,6 +414,7 @@ class FloorConfig:
                     workspace_bounds=ws_bounds,
                     table_measured=table_measured,
                     bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
                 )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
@@ -368,6 +434,7 @@ class FloorConfig:
                     workspace_bounds=ws_bounds,
                     table_measured=table_measured,
                     bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
                 )
         # table_only floor.json (e.g. touch_off.py table ran, but touch_off.py bin has not run yet)
         return cls(
@@ -385,6 +452,7 @@ class FloorConfig:
             workspace_bounds=ws_bounds,
             table_measured=table_measured,
             bin_floor_measured=bin_floor_measured,
+            table_plane_abc=table_plane_abc,
         )
 
 
@@ -416,18 +484,43 @@ class GripperCalibration:
     fingertip_drop_on_close_m: float = 0.023
     source: str = "default"
 
-    def actual_mm_to_command_m(self, actual_mm: float) -> float:
-        """Map desired physical opening (actual mm) to cell gripper_move() command units (m)."""
+    @property
+    def has_width_map(self) -> bool:
+        """True when piecewise-linear width calibration points were loaded from config/gripper.json."""
+        return len(self.width_table) >= 2 or len(self.reading_table) >= 2
+
+    @property
+    def max_calibrated_actual_mm(self) -> float | None:
+        """Widest ruler gap (mm) in the loaded width map, or None if uncalibrated."""
+        table = self.width_table if len(self.width_table) >= 2 else self.reading_table
+        if len(table) >= 2:
+            return float(table[-1][0])
+        return None
+
+    def command_m_for_actual_mm(self, actual_mm: float) -> float:
+        """Piecewise-linear lookup: physical ruler gap (actual_mm) -> gripper_move() command_m (clamped safely)."""
         w = max(0.0, float(actual_mm))
         if len(self.width_table) >= 2:
             xs = [pt[0] for pt in self.width_table]
             ys = [pt[1] for pt in self.width_table]
-            return float(np.interp(w, xs, ys))
-        # PLAN.md §4: reading ≈ 14.8 mm + 0.88 * actual_mm
-        return min(self.open_width_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)
+            lo_cmd = min(ys)
+            hi_cmd = min(max(self.open_width_m, max(ys)), 0.140)
+            return float(min(hi_cmd, max(lo_cmd, float(np.interp(w, xs, ys)))))
+        # PLAN.md §4 fallback: reading ≈ 14.8 mm + 0.88 * actual_mm
+        return float(min(self.open_width_m, max(self.empty_close_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)))
 
-    def reading_m_to_actual_mm(self, reading_m: float) -> float:
-        """Inverse map from cell gripper_state()['width'] (m) to physical opening (actual mm)."""
+    def reading_m_for_actual_mm(self, actual_mm: float) -> float:
+        """Piecewise-linear lookup: physical ruler gap (actual_mm) -> expected gripper_state()['width'] (m)."""
+        w = max(0.0, float(actual_mm))
+        table = self.reading_table if len(self.reading_table) >= 2 else self.width_table
+        if len(table) >= 2:
+            xs = [pt[0] for pt in table]
+            ys = [pt[1] for pt in table]
+            return float(np.interp(w, xs, ys))
+        return float(min(self.open_width_m, max(self.empty_close_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)))
+
+    def actual_mm_for_reading_m(self, reading_m: float) -> float:
+        """Inverse piecewise-linear lookup: gripper_state()['width'] (m) -> physical ruler gap (actual_mm)."""
         r = float(reading_m)
         table = self.reading_table if len(self.reading_table) >= 2 else self.width_table
         if len(table) >= 2:
@@ -436,6 +529,14 @@ class GripperCalibration:
             order = np.argsort(xs)
             return float(np.interp(r, [xs[i] for i in order], [ys[i] for i in order]))
         return max(0.0, (r - self.empty_close_m) * 1000.0 / max(1e-6, self.reading_slope))
+
+    def actual_mm_to_command_m(self, actual_mm: float) -> float:
+        """Map desired physical opening (actual mm) to cell gripper_move() command units (m)."""
+        return self.command_m_for_actual_mm(actual_mm)
+
+    def reading_m_to_actual_mm(self, reading_m: float) -> float:
+        """Inverse map from cell gripper_state()['width'] (m) to physical opening (actual mm)."""
+        return self.actual_mm_for_reading_m(reading_m)
 
     def delta_m(self, actual_mm: float) -> float:
         """Fingertip rise Δ(w) in metres at physical opening `actual_mm` (0 when closed, up to ~23 mm when open)."""
@@ -525,6 +626,103 @@ class GripperCalibration:
             fingertip_drop_on_close_m=max(0.0, drop),
             source=str(p),
         )
+
+
+def check_grasp_width(
+    width_m: float | None,
+    grasp_type: str = "any",
+    *,
+    gripper_calib: GripperCalibration | None = None,
+    color: str | None = None,
+    tolerance_mm: float = 4.5,
+    empty_margin_m: float = 0.003,
+) -> tuple[bool, str]:
+    """Calibrated held-width grasp verification using `GripperCalibration` width_map (falls back to legacy bands).
+
+    When `gripper_calib` carries a loaded `width_map` (e.g. real `config/gripper.json`):
+      - Empty readings (< ~19 mm) fail as `empty grasp`.
+      - Flat RS PRO (46.5 mm -> ~69.2 mm reading) and Wieland WTN 4 (40.9 mm -> ~63.0 mm reading) pass as
+        `ok/single_flat`.
+      - On-edge pinches (6..10 mm -> ~24.5..30.2 mm reading) pass as `ok/single_edge`.
+      - Readings wider than `flat_max` fail as `double grasp`.
+
+    When `gripper_calib` is None or has no `width_map`, delegates directly to `forgis.kit_state.check_grasp_width`
+    so legacy callers and tests remain unchanged.
+    """
+    if gripper_calib is None or not gripper_calib.has_width_map:
+        return _legacy_check_grasp_width(width_m, grasp_type=grasp_type)
+
+    if width_m is None:
+        return False, "no gripper width reading"
+    w_m = float(width_m)
+    if not math.isfinite(w_m):
+        return False, f"non-finite gripper width ({width_m!r})"
+    mm = w_m * 1000.0
+
+    empty_cut_m = max(
+        float(gripper_calib.empty_close_m) + float(empty_margin_m),
+        gripper_calib.reading_m_for_actual_mm(2.0),
+    )
+    if w_m < empty_cut_m:
+        return False, f"empty grasp ({mm:.1f} mm < {empty_cut_m * 1000:.1f} mm)"
+
+    tol = max(0.5, float(tolerance_mm))
+    edge_lo_m = max(empty_cut_m, gripper_calib.reading_m_for_actual_mm(3.5))
+    edge_hi_m = gripper_calib.reading_m_for_actual_mm(12.5)
+    rs_lo_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_RS_PRO_MM - tol)
+    rs_hi_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_RS_PRO_MM + tol)
+    wtn_lo_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_WTN4_MM - tol)
+    wtn_hi_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_WTN4_MM + tol)
+
+    ckey = (color or "").strip().lower()
+    if ckey in ("blue", "black"):
+        flat_lo_m, flat_hi_m = rs_lo_m, rs_hi_m
+    elif ckey in ("grey", "gray"):
+        flat_lo_m, flat_hi_m = wtn_lo_m, wtn_hi_m
+    else:
+        # Unknown or 'beige' (normalized alias for grey/beige): accept both WTN 4 (~63 mm) and RS PRO (~69 mm).
+        flat_lo_m, flat_hi_m = min(wtn_lo_m, rs_lo_m), max(wtn_hi_m, rs_hi_m)
+
+    gtype = (grasp_type or "any").strip().lower()
+    if gtype in ("pinch", "edge"):
+        if edge_lo_m <= w_m <= edge_hi_m:
+            return True, f"ok/single_edge ({mm:.1f} mm)"
+        if w_m > edge_hi_m:
+            return False, f"double/wide edge grasp ({mm:.1f} mm > {edge_hi_m * 1000:.1f} mm)"
+        return False, f"edge grasp mismatch ({mm:.1f} mm outside {edge_lo_m * 1000:.1f}..{edge_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat_rs":
+        if rs_lo_m <= w_m <= rs_hi_m:
+            return True, f"ok/single_flat rs_pro ({mm:.1f} mm)"
+        if w_m > rs_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {rs_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat_rs width mismatch ({mm:.1f} mm outside {rs_lo_m * 1000:.1f}..{rs_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat_wtn":
+        if wtn_lo_m <= w_m <= wtn_hi_m:
+            return True, f"ok/single_flat wtn4 ({mm:.1f} mm)"
+        if w_m > wtn_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {wtn_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat_wtn width mismatch ({mm:.1f} mm outside {wtn_lo_m * 1000:.1f}..{wtn_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat":
+        if flat_lo_m <= w_m <= flat_hi_m:
+            return True, f"ok/single_flat ({mm:.1f} mm)"
+        if w_m > flat_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {flat_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat width mismatch ({mm:.1f} mm outside {flat_lo_m * 1000:.1f}..{flat_hi_m * 1000:.1f} mm)"
+
+    # Default grasp_type == "any": accept calibrated flat or edge single grasp, reject double (> flat_max).
+    if w_m > flat_hi_m:
+        return False, f"double grasp ({mm:.1f} mm > {flat_hi_m * 1000:.1f} mm flat_max)"
+    if flat_lo_m <= w_m <= flat_hi_m:
+        return True, f"ok/single_flat ({mm:.1f} mm)"
+    if edge_lo_m <= w_m <= edge_hi_m:
+        return True, f"ok/single_edge ({mm:.1f} mm)"
+    return False, (
+        f"grasp width mismatch ({mm:.1f} mm outside edge {edge_lo_m * 1000:.1f}..{edge_hi_m * 1000:.1f} mm "
+        f"and flat {flat_lo_m * 1000:.1f}..{flat_hi_m * 1000:.1f} mm)"
+    )
 
 
 def quat_xyzw_to_rotmat(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -809,7 +1007,7 @@ class FallbackPolicyRunner:
         bin_floor_z_m: float | None = None,
         h_c_m: float = 0.0012,
         min_floor_clearance_m: float = 0.005,   # closed tips over the floor: the tip length's +-3 mm + 2 mm
-        block_grasp_width_mm: float = 6.0,
+        block_grasp_width_mm: float = DEFAULT_FLAT_GRASP_WIDTH_MM,
         preopen_margin_mm: float = 14.0,
         finger_pad_margin_m: float = 0.020,
         inspect_height_m: float = 0.14,     # TCP over the block's floor point for cam2's hover (a camera distance;
@@ -996,21 +1194,62 @@ class FallbackPolicyRunner:
             return "refused live fallback: config/gripper.json not loaded (run scripts/touch_off.py gripper)"
         return None
 
+    def grasp_width_mm_for_color(self, color: str | None = None) -> float:
+        """Flat-lying block grasp width (mm) for `color` (respects explicit custom `block_grasp_width_mm` overrides)."""
+        if abs(self.block_grasp_width_mm - DEFAULT_FLAT_GRASP_WIDTH_MM) > 1e-6:
+            return self.block_grasp_width_mm
+        return flat_grasp_width_mm(color)
+
+    def preopen_actual_mm(self, color: str | None = None) -> float:
+        """Desired physical pre-open ruler gap (mm) for `color`, clamped to max calibrated ruler gap when available."""
+        raw = self.grasp_width_mm_for_color(color) + self.preopen_margin_mm
+        max_gap = self.gripper_calib.max_calibrated_actual_mm
+        if max_gap is not None:
+            return min(raw, max_gap)
+        return min(raw, 140.0)
+
+    def preopen_command_m(self, color: str | None = None) -> float:
+        """Calibrated `gripper_move` command width (m) for pre-opening over a flat block of `color`."""
+        return self.gripper_calib.command_m_for_actual_mm(self.preopen_actual_mm(color))
+
+    def check_grasp_width(
+        self,
+        width_m: float | None,
+        *,
+        color: str | None = None,
+        grasp_type: str = "any",
+    ) -> tuple[bool, str]:
+        """Verify held gripper width against this runner's `gripper_calib` width map."""
+        return check_grasp_width(width_m, grasp_type=grasp_type, gripper_calib=self.gripper_calib, color=color)
+
+    def _fk_floor_arg(self) -> dict[str, Any]:
+        """Floor calibration dict passed to `forgis.ik_move` -> `forgis.fk.check_batch` (fail-closed)."""
+        return self.floor.to_fk_floor_dict()
+
+    def _stop_predicate(self, stop_event: threading.Event | None = None) -> Callable[[], bool]:
+        return lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        )
+
     def gripper_wall_clearance_m(self, opening_mm: float | None = None,
-                                 below_rim_m: float | None = None) -> tuple[float, float]:
+                                 below_rim_m: float | None = None,
+                                 *, color: str | None = None) -> tuple[float, float]:
         """(along the fingers' closing direction, across it): how far the open gripper reaches from its axis over the
         parts of it that are below the rim (below_rim_m: the rim's height above the fingertips + 5 mm; None: the whole
         tool) plus finger_pad_margin_m of air. The pink fingertips reach 5-22 mm out (tapered), the aluminium blocks
         44 mm (an upper bound) from 65 mm above the tips, the 2F-140's outer fingers 64 mm from 80 mm above them
         (forgis.tool.reach_below_m), each plus half the opening along the closing direction."""
-        open_mm = (self.block_grasp_width_mm + self.preopen_margin_mm) if opening_mm is None else float(opening_mm)
+        open_mm = self.preopen_actual_mm(color) if opening_mm is None else float(opening_mm)
         h = 1.0 if below_rim_m is None else float(below_rim_m)
         along, across, _ = _tool.reach_below_m(h)
         return (0.5 * (open_mm / 1000.0) + along + self.finger_pad_margin_m,
                 across + self.finger_pad_margin_m)
 
     def check_bin_wall_clearance(self, x: float, y: float, z: float, opening_mm: float | None = None,
-                                 quat: Sequence[float] | None = None) -> tuple[bool, str]:
+                                 quat: Sequence[float] | None = None,
+                                 *, color: str | None = None) -> tuple[bool, str]:
         """Verify the open fingers (and the 2F-140 above them) will not clip the source bin walls at TCP z: the
         fingertips are 32 mm under it; every part of the gripper below the rim keeps its reach + finger_pad_margin_m
         from the walls. quat (the tool's, [qx qy qz qw]) gives the closing direction and the tilt; without it the
@@ -1028,7 +1267,7 @@ class FallbackPolicyRunner:
         if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
             return True, "fingertips above bin wall top"
         below_rim = sb.wall_top_z_m + 0.005 - tips_z
-        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim)
+        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
         if R is None:
             mx = my = max(along, across)
         else:
@@ -1234,7 +1473,19 @@ class FallbackPolicyRunner:
         if tcp[2] >= target_z:
             return f"already at safe z={tcp[2]:.3f} m"
         pose = [tcp[0], tcp[1], target_z, tcp[3], tcp[4], tcp[5], tcp[6]]
-        return str(self.cell.move_l(pose, speed=0.05, acceleration=0.5))
+        res = move_l_with_ik_fallback(
+            self.cell,
+            pose,
+            speed=0.05,
+            acceleration=0.5,
+            floor=self._fk_floor_arg(),
+            should_stop=self._stop_predicate(),
+            monotonic_z_dir="up",
+            ik_speed=self.move_j_speed,
+            dry_run=False,
+        )
+        msgs = res.get("messages") or []
+        return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
 
     def floor_under_m(self, x: float, y: float) -> float:
         """The surface under (x, y) the fingertips must never go below: the bin floor plane inside the source bin's
@@ -1245,7 +1496,14 @@ class FallbackPolicyRunner:
             return self.floor.z_at(x, y) if sb.contains(x, y) else float(self.floor.table_z_m)
         return min(float(self.floor.table_z_m), self.floor.z_at(x, y))
 
-    def hover_xyz(self, hit: Sequence[float], tcp_pose: Sequence[float]) -> list[float]:
+    def hover_xyz(
+        self,
+        hit: Sequence[float],
+        tcp_pose: Sequence[float],
+        opening_mm: float | None = None,
+        *,
+        color: str | None = None,
+    ) -> list[float]:
         """Stage 1's hover TCP over a block's floor point `hit`, tool orientation as in tcp_pose: cam2 (54 mm off the
         TCP) centred over it, inspect_height_m above it. inspect_height_m puts the fingertips ~11 cm over the block,
         UNDER a ~12 cm rim, so near a wall (the TCP is shifted away from the camera's side) the gripper would clip
@@ -1260,7 +1518,9 @@ class FallbackPolicyRunner:
         if not self.workspace.contains(xyz):
             xyz = [float(hit[0]), float(hit[1]), hover_z]
         sb = self.floor.source_bin
-        if sb is not None and not self.check_bin_wall_clearance(xyz[0], xyz[1], xyz[2], quat=tcp_pose[3:7])[0]:
+        if sb is not None and not self.check_bin_wall_clearance(
+            xyz[0], xyz[1], xyz[2], opening_mm=opening_mm, quat=tcp_pose[3:7], color=color
+        )[0]:
             tilt_drop = FINGERTIP_BELOW_TCP_M * float(base_R_tcp[2, 2])     # tips = TCP + this in z
             xyz[2] = max(xyz[2], sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M - tilt_drop + 0.001)
         return xyz
@@ -1273,6 +1533,10 @@ class FallbackPolicyRunner:
         speed: float | None = None,
         check_walls: bool = True,
         label: str = "",
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+        monotonic_z_dir: str | int | None = None,
     ) -> None:
         self._check_not_stopped(stop_event)
         if not self.workspace.contains(xyz):
@@ -1283,8 +1547,10 @@ class FallbackPolicyRunner:
             raise ValueError(f"target TCP z {float(xyz[2]):.4f} m puts the fingertips (32 mm under it) at "
                              f"{tips_z:.4f} m, under the floor ({floor_here:.4f} m)")
         if check_walls:
-            wall_ok, wall_reason = self.check_bin_wall_clearance(float(xyz[0]), float(xyz[1]), float(xyz[2]),
-                                                                 quat=quat)
+            wall_ok, wall_reason = self.check_bin_wall_clearance(
+                float(xyz[0]), float(xyz[1]), float(xyz[2]),
+                opening_mm=opening_mm, quat=quat, color=color,
+            )
             if not wall_ok:
                 raise ValueError(f"bin wall clearance refused: {wall_reason}")
         spd = self.move_l_speed if speed is None else float(speed)
@@ -1294,35 +1560,99 @@ class FallbackPolicyRunner:
             self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}{suffix}")
             return
         # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
+        # Falls back to FK-verified segmented seeded-IK move_j ONLY on UR pose/safety-limit refusal.
         self._check_not_stopped(stop_event)
-        self.cell.move_l(pose, speed=spd, acceleration=self.move_l_accel)
+        move_l_with_ik_fallback(
+            self.cell,
+            pose,
+            speed=spd,
+            acceleration=self.move_l_accel,
+            floor=self._fk_floor_arg(),
+            should_stop=self._stop_predicate(stop_event),
+            monotonic_z_dir=monotonic_z_dir,
+            ik_speed=self.move_j_speed,
+            dry_run=False,
+        )
 
-    def _guarded_descend(self, grasp_xyz: list[float], quat: list[float], stop_event: threading.Event) -> None:
+    def _guarded_descend(
+        self,
+        grasp_xyz: list[float],
+        quat: list[float],
+        stop_event: threading.Event,
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+    ) -> None:
         """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available."""
         pre_z = grasp_xyz[2] + self.guarded_step_m
-        self._safe_move_l([grasp_xyz[0], grasp_xyz[1], pre_z], quat, stop_event, speed=self.move_l_speed)
+        self._safe_move_l(
+            [grasp_xyz[0], grasp_xyz[1], pre_z],
+            quat,
+            stop_event,
+            speed=self.move_l_speed,
+            opening_mm=opening_mm,
+            color=color,
+            monotonic_z_dir="down",
+            label="pre-descent",
+        )
         if self.dry_run_motions:
-            self._safe_move_l(grasp_xyz, quat, stop_event, speed=self.guarded_speed_m_s)
+            self._safe_move_l(
+                grasp_xyz,
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label="guarded descent",
+            )
             return
         # Sample fz baseline if tcp_wrench is reported by cell.state()
         with self._cell_lock:
             st0 = self.cell.state()
         wrench0 = st0.get("tcp_wrench") or st0.get("wrench")
         if wrench0 is None or len(wrench0) < 3:
-            self._safe_move_l(grasp_xyz, quat, stop_event, speed=self.guarded_speed_m_s)
+            self._safe_move_l(
+                grasp_xyz,
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label="guarded descent",
+            )
             return
         fz0 = float(wrench0[2])
         # Descend in small increments checking |Δfz| > guarded_fz_n
         steps = 5
         for k in range(1, steps + 1):
             z_k = pre_z - (self.guarded_step_m * k / steps)
-            self._safe_move_l([grasp_xyz[0], grasp_xyz[1], z_k], quat, stop_event, speed=self.guarded_speed_m_s)
+            self._safe_move_l(
+                [grasp_xyz[0], grasp_xyz[1], z_k],
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label=f"guarded step {k}/{steps}",
+            )
             with self._cell_lock:
                 stk = self.cell.state()
             wk = stk.get("tcp_wrench") or stk.get("wrench")
             if wk is not None and len(wk) >= 3 and abs(float(wk[2]) - fz0) > self.guarded_fz_n:
                 # Contact detected: back off 1 mm before closing
-                self._safe_move_l([grasp_xyz[0], grasp_xyz[1], z_k + 0.001], quat, stop_event, speed=self.guarded_speed_m_s)
+                self._safe_move_l(
+                    [grasp_xyz[0], grasp_xyz[1], z_k + 0.001],
+                    quat,
+                    stop_event,
+                    speed=self.guarded_speed_m_s,
+                    opening_mm=opening_mm,
+                    color=color,
+                    monotonic_z_dir="up",
+                    label="guarded backoff",
+                )
                 break
 
     def run_stage1(
@@ -1351,7 +1681,7 @@ class FallbackPolicyRunner:
                 return StageResult(ok=False, reason="stopped before scan", error_kind="stopped",
                                    elapsed_s=time.monotonic() - t0)
 
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
+            self._command_gripper_mm(self.preopen_actual_mm(), stop_event=stop_event)
             bgr, _, st = self.capture_settled_cam2(stop_event)
             if bgr is None:
                 return StageResult(ok=False, reason="failed to decode cam2 survey image", elapsed_s=time.monotonic() - t0)
@@ -1367,9 +1697,13 @@ class FallbackPolicyRunner:
                 )
                 if proj is None or not self.workspace.contains(proj):
                     continue
-                grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-                wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand,
-                                                           quat=st["tcp_pose"][3:7])
+                cand_w_mm = self.grasp_width_mm_for_color(cand.color)
+                cand_open_mm = self.preopen_actual_mm(cand.color)
+                grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=cand_w_mm)
+                wall_ok, _ = self.check_bin_wall_clearance(
+                    float(proj[0]), float(proj[1]), grasp_z_cand,
+                    opening_mm=cand_open_mm, quat=st["tcp_pose"][3:7],
+                )
                 if not wall_ok:
                     continue
                 in_bin.append((cand, proj))
@@ -1398,8 +1732,10 @@ class FallbackPolicyRunner:
             self._target_candidate = chosen
 
             # Move to hover with cam2 centered over the candidate (higher near a wall: hover_xyz)
-            hover_xyz = self.hover_xyz(hit, st["tcp_pose"])
-            self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event)
+            chosen_w_mm = self.grasp_width_mm_for_color(chosen.color)
+            chosen_open_mm = self.preopen_actual_mm(chosen.color)
+            hover_xyz = self.hover_xyz(hit, st["tcp_pose"], opening_mm=chosen_open_mm)
+            self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event, opening_mm=chosen_open_mm, label="hover")
 
             # PLAN.md §2.2 item 5: re-centre at hover — same colour ONLY + strict max XY jump (<= 30 mm) so we
             # never jump onto a neighbouring block!
@@ -1416,9 +1752,11 @@ class FallbackPolicyRunner:
                     )
                     if refined is None or not self.workspace.contains(refined):
                         continue
-                    ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
-                    ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z,
-                                                                   quat=st_h["tcp_pose"][3:7])
+                    ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]), width_mm=chosen_w_mm)
+                    ref_wall_ok, _ = self.check_bin_wall_clearance(
+                        float(refined[0]), float(refined[1]), ref_z,
+                        opening_mm=chosen_open_mm, quat=st_h["tcp_pose"][3:7],
+                    )
                     if not ref_wall_ok:
                         continue
                     dist_xy = math.hypot(float(refined[0]) - float(hit[0]), float(refined[1]) - float(hit[1]))
@@ -1482,8 +1820,12 @@ class FallbackPolicyRunner:
             )
             if proj is None or not self.workspace.contains(proj):
                 continue
-            gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-            wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), gz, quat=st_h["tcp_pose"][3:7])
+            det_w_mm = self.grasp_width_mm_for_color(det.color)
+            det_open_mm = self.preopen_actual_mm(det.color)
+            gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=det_w_mm)
+            wall_ok, _ = self.check_bin_wall_clearance(
+                float(proj[0]), float(proj[1]), gz, opening_mm=det_open_mm, quat=st_h["tcp_pose"][3:7]
+            )
             if not wall_ok:
                 continue
             dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
@@ -1540,21 +1882,25 @@ class FallbackPolicyRunner:
                                    elapsed_s=time.monotonic() - t0)
             quat = list(st["tcp_pose"][3:])
 
-            grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]))
+            target_color = expected_color or (self._target_candidate.color if self._target_candidate is not None else None)
+            grasp_w_mm = self.grasp_width_mm_for_color(target_color)
+            preopen_mm = self.preopen_actual_mm(target_color)
+
+            grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
             transit_z = self._effective_transit_z_m()
             above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
-            # Pre-open to block width + 12-16 mm actual via width map (§6)
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
-            self._safe_move_l(above, quat, stop_event)
-            self._guarded_descend(grasp, quat, stop_event)
+            # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6)
+            self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+            self._safe_move_l(above, quat, stop_event, opening_mm=preopen_mm, label="approach")
+            self._guarded_descend(grasp, quat, stop_event, opening_mm=preopen_mm)
 
             self._check_not_stopped(stop_event)
             if self.dry_run_motions:
                 self._planned_motions.append(f"dry-run: gripper_move(close, force={self.gripper_force_n})")
-                held_width = self.gripper_calib.actual_mm_to_command_m(self.block_grasp_width_mm)
+                held_width = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
             else:
                 # cell-api 0.4.0: gripper_close() takes no args; gripper_move(width, force) gives force-limited close
                 self.cell.gripper_move(self.gripper_calib.empty_close_m, self.gripper_force_n)
@@ -1562,7 +1908,14 @@ class FallbackPolicyRunner:
                 held_width = gs.get("width") if isinstance(gs, dict) else None
 
             # Always lift clear above bin rim before moving sideways (§6)
-            self._safe_move_l(lift, quat, stop_event)
+            self._safe_move_l(
+                lift,
+                quat,
+                stop_event,
+                opening_mm=preopen_mm,
+                monotonic_z_dir="up",
+                label="post-grasp lift",
+            )
 
             self._move_pose(dest_pose, stop_event=stop_event)
             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1595,6 +1948,7 @@ class FallbackPolicyRunner:
                         dest_quat,
                         stop_event,
                         check_walls=False,
+                        monotonic_z_dir="down",
                         label="release descent",
                     )
                     descended_for_release = True
@@ -1633,6 +1987,7 @@ class FallbackPolicyRunner:
                     dest_quat,
                     stop_event,
                     check_walls=False,
+                    monotonic_z_dir="up",
                     label="post-release lift",
                 )
 

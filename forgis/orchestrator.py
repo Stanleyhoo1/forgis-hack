@@ -1755,7 +1755,17 @@ class KittingOrchestrator:
                     return
 
                 self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking grasp & gripper release...")
-                grasp_ok, grasp_note = check_grasp_width(s2.min_gripper_width_m)
+                grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
+                if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
+                    from forgis.fallback_pick import check_grasp_width as _cal_check_grasp_width
+
+                    grasp_ok, grasp_note = _cal_check_grasp_width(
+                        s2.min_gripper_width_m,
+                        gripper_calib=grip_cal,
+                        color=verdict.normalized_color(),
+                    )
+                else:
+                    grasp_ok, grasp_note = check_grasp_width(s2.min_gripper_width_m)
                 reopened_ok = s2.last_gripper_width_m is None or s2.last_gripper_width_m >= 0.08
                 placed_ok = bool(grasp_ok and reopened_ok)
                 if grasp_ok and not reopened_ok:
