@@ -29,7 +29,7 @@ import numpy as np
 
 from forgis.inspector import detect_torn_rows, repair_torn_rows
 from forgis.kit_state import InspectionVerdict, RouteDecision
-from forgis.orchestrator import RobotTelemetry, StageResult, _flip_jpeg_180
+from forgis.orchestrator import RobotTelemetry, StageResult, _flip_jpeg_180, _StopGuardedCell
 
 ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
@@ -52,7 +52,8 @@ class BinFootprint:
     x_max: float
     y_min: float
     y_max: float
-    wall_top_z_m: float = 0.130  # grey source bin is 120 mm tall on table (~3.5 mm) + margin
+    wall_top_z_m: float = 0.130  # placeholder only; live mode requires measured wall_top_z_m in floor.json
+    has_wall_top_z: bool = False
 
     def contains_with_margin(self, x: float, y: float, margin_m: float) -> tuple[bool, str]:
         if x < self.x_min + margin_m or x > self.x_max - margin_m:
@@ -75,7 +76,13 @@ class FloorConfig:
     source_bin: BinFootprint | None = None
     source: str = "default"
     has_bin_floor: bool = False
+    has_plane_abc: bool = False
+    has_bin_floor_z: bool = False
+    has_table_z: bool = False
     mean_bin_floor_z_m: float | None = None
+    table_points: tuple[tuple[float, float, float], ...] = ()
+    bin_points: tuple[tuple[float, float, float], ...] = ()
+    workspace_bounds: tuple[float, float, float, float, float, float] | None = None
 
     @property
     def bin_floor_z_m(self) -> float:
@@ -93,24 +100,56 @@ class FloorConfig:
         if not p.is_file():
             return cls()
         data = json.loads(p.read_text(encoding="utf-8"))
-        table_z = float(data.get("table_z_m", DEFAULT_TABLE_Z_M))
+        has_table_z = data.get("table_z_m") is not None
+        table_z = float(data["table_z_m"]) if has_table_z else DEFAULT_TABLE_Z_M
+
+        def _extract_pts(key: str) -> tuple[tuple[float, float, float], ...]:
+            rec = data.get(key)
+            if isinstance(rec, dict) and isinstance(rec.get("points"), list):
+                return tuple(
+                    (float(pt[0]), float(pt[1]), float(pt[2]))
+                    for pt in rec["points"]
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 3
+                )
+            return ()
+
+        table_pts = _extract_pts("table")
+        bin_pts = _extract_pts("bin_floor")
+
+        has_bin_floor_z = False
         mean_bin_z: float | None = None
         if data.get("bin_floor_z_m") is not None:
             mean_bin_z = float(data["bin_floor_z_m"])
-        elif isinstance(data.get("bin_floor"), dict) and isinstance(data["bin_floor"].get("points"), list):
-            pts = data["bin_floor"]["points"]
-            if pts:
-                mean_bin_z = float(np.mean([float(pt[2]) for pt in pts if len(pt) >= 3]))
+            has_bin_floor_z = True
+        elif bin_pts:
+            mean_bin_z = float(np.mean([pt[2] for pt in bin_pts]))
+            has_bin_floor_z = True
+
+        ws_bounds: tuple[float, float, float, float, float, float] | None = None
+        ws = data.get("workspace")
+        if isinstance(ws, dict) and all(k in ws for k in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")):
+            ws_bounds = (
+                float(ws["x_min"]),
+                float(ws["x_max"]),
+                float(ws["y_min"]),
+                float(ws["y_max"]),
+                float(ws["z_min"]),
+                float(ws["z_max"]),
+            )
+
         src_bin: BinFootprint | None = None
         sb = data.get("source_bin")
         if isinstance(sb, dict) and all(k in sb for k in ("x_min", "x_max", "y_min", "y_max")):
+            has_wall = sb.get("wall_top_z_m") is not None
             src_bin = BinFootprint(
                 x_min=float(sb["x_min"]),
                 x_max=float(sb["x_max"]),
                 y_min=float(sb["y_min"]),
                 y_max=float(sb["y_max"]),
-                wall_top_z_m=float(sb.get("wall_top_z_m", table_z + 0.125)),
+                wall_top_z_m=float(sb["wall_top_z_m"]) if has_wall else (table_z + 0.125),
+                has_wall_top_z=has_wall,
             )
+
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
             a, b, c = (float(v) for v in data["plane_abc"])
             return cls(
@@ -119,7 +158,13 @@ class FloorConfig:
                 source_bin=src_bin,
                 source=str(p),
                 has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=has_bin_floor_z,
+                has_table_z=has_table_z,
                 mean_bin_floor_z_m=mean_bin_z,
+                table_points=table_pts,
+                bin_points=bin_pts,
+                workspace_bounds=ws_bounds,
             )
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
@@ -130,7 +175,13 @@ class FloorConfig:
                     source_bin=src_bin,
                     source=str(p),
                     has_bin_floor=True,
+                    has_plane_abc=True,
+                    has_bin_floor_z=has_bin_floor_z,
+                    has_table_z=has_table_z,
                     mean_bin_floor_z_m=mean_bin_z,
+                    table_points=table_pts,
+                    bin_points=bin_pts,
+                    workspace_bounds=ws_bounds,
                 )
             if "z_m" in pl:
                 z_val = float(pl["z_m"])
@@ -140,7 +191,13 @@ class FloorConfig:
                     source_bin=src_bin,
                     source=str(p),
                     has_bin_floor=True,
+                    has_plane_abc=False,
+                    has_bin_floor_z=True,
+                    has_table_z=has_table_z,
                     mean_bin_floor_z_m=mean_bin_z if mean_bin_z is not None else z_val,
+                    table_points=table_pts,
+                    bin_points=bin_pts,
+                    workspace_bounds=ws_bounds,
                 )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
@@ -151,7 +208,13 @@ class FloorConfig:
                     source_bin=src_bin,
                     source=str(p),
                     has_bin_floor=True,
+                    has_plane_abc=False,
+                    has_bin_floor_z=True,
+                    has_table_z=has_table_z,
                     mean_bin_floor_z_m=z_val,
+                    table_points=table_pts,
+                    bin_points=bin_pts,
+                    workspace_bounds=ws_bounds,
                 )
         # table_only floor.json (e.g. touch_off.py table ran, but touch_off.py bin has not run yet)
         return cls(
@@ -160,7 +223,13 @@ class FloorConfig:
             source_bin=src_bin,
             source=f"{p}:table_only",
             has_bin_floor=False,
+            has_plane_abc=False,
+            has_bin_floor_z=False,
+            has_table_z=has_table_z,
             mean_bin_floor_z_m=None,
+            table_points=table_pts,
+            bin_points=bin_pts,
+            workspace_bounds=ws_bounds,
         )
 
 
@@ -603,6 +672,7 @@ class FallbackPolicyRunner:
         gripper_force_n: float = 18.0,
         settle_s: float = DEFAULT_SETTLE_S,
         empty_bin_bgr: np.ndarray | None = None,
+        max_hover_redetect_jump_m: float = 0.030,
         dry_run_motions: bool = False,
         allow_uncalibrated_floor: bool = False,
     ) -> None:
@@ -616,23 +686,16 @@ class FallbackPolicyRunner:
                 table_z_m=float(bin_floor_z_m),
                 source="override",
                 has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=True,
+                has_table_z=True,
                 mean_bin_floor_z_m=float(bin_floor_z_m),
             )
             if bin_floor_z_m is not None
             else (floor or FloorConfig.load())
         )
         self.gripper_calib = gripper_calib or GripperCalibration.load()
-        if workspace is not None:
-            self.workspace = workspace
-        elif self.floor.has_bin_floor:
-            # Adapt Z bounds to the measured table/bin-floor height (the table can move up or down)
-            low_z = min(self.floor.table_z_m, self.floor.bin_floor_z_m)
-            self.workspace = WorkspaceBox(
-                z_min=low_z - 0.030,
-                z_max=max(0.70, self.floor.table_z_m + 0.70),
-            )
-        else:
-            self.workspace = WorkspaceBox()
+        self.workspace = workspace if workspace is not None else self._derive_workspace(self.floor)
         self.h_c_m = float(h_c_m)
         self.min_floor_clearance_m = float(min_floor_clearance_m)
         self.block_grasp_width_mm = float(block_grasp_width_mm)
@@ -654,6 +717,7 @@ class FallbackPolicyRunner:
         self.gripper_force_n = float(gripper_force_n)
         self.settle_s = float(settle_s)
         self.empty_bin_bgr = empty_bin_bgr
+        self.max_hover_redetect_jump_m = float(max_hover_redetect_jump_m)
         self.dry_run_motions = bool(dry_run_motions)
         self.allow_uncalibrated_floor = bool(allow_uncalibrated_floor)
         self._target_xyz: np.ndarray | None = None
@@ -661,10 +725,50 @@ class FallbackPolicyRunner:
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
         self._estop_latched = threading.Event()
+        self._soft_stopped = threading.Event()
         self._cell_lock = threading.Lock()
+
+    @staticmethod
+    def _derive_workspace(floor: FloorConfig) -> WorkspaceBox:
+        """Derive WorkspaceBox XY and Z bounds from measured floor.json (never stale old-table constants)."""
+        if floor.workspace_bounds is not None:
+            return WorkspaceBox(*floor.workspace_bounds)
+        xs: list[float] = []
+        ys: list[float] = []
+        for pt in (*floor.table_points, *floor.bin_points):
+            xs.append(pt[0])
+            ys.append(pt[1])
+        if floor.source_bin is not None:
+            xs.extend([floor.source_bin.x_min, floor.source_bin.x_max])
+            ys.extend([floor.source_bin.y_min, floor.source_bin.y_max])
+        base = WorkspaceBox()
+        x_min = (min(xs) - 0.35) if xs else base.x_min
+        x_max = (max(xs) + 0.35) if xs else base.x_max
+        y_min = (min(ys) - 0.35) if ys else base.y_min
+        y_max = (max(ys) + 0.35) if ys else base.y_max
+        if floor.has_bin_floor or floor.has_table_z:
+            low_z = min(floor.table_z_m, floor.bin_floor_z_m) if floor.has_bin_floor else floor.table_z_m
+            z_min = low_z - 0.030
+            z_max = max(0.70, floor.table_z_m + 0.70)
+        else:
+            z_min, z_max = base.z_min, base.z_max
+        return WorkspaceBox(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, z_min=z_min, z_max=z_max)
 
     def clear_estop_latch(self) -> None:
         self._estop_latched.clear()
+
+    def clear_soft_stop(self) -> None:
+        self._soft_stopped.clear()
+
+    def clear_target(self) -> None:
+        self._target_xyz = None
+        self._target_candidate = None
+
+    def _check_not_stopped(self, stop_event: threading.Event | None = None) -> None:
+        if self._estop_latched.is_set():
+            raise RuntimeError("E-STOP latched; reset before moving")
+        if self._soft_stopped.is_set() or (stop_event is not None and stop_event.is_set()):
+            raise RuntimeError("stopped by operator")
 
     def _effective_transit_z_m(self) -> float:
         table_clear = self.floor.table_z_m + 0.25
@@ -674,10 +778,20 @@ class FallbackPolicyRunner:
     def _require_live_calibration(self) -> str | None:
         if self.dry_run_motions or self.allow_uncalibrated_floor:
             return None
-        if self.floor.source == "default" or not self.floor.has_bin_floor:
-            return "refused live fallback: config/floor.json missing measured bin floor plane (run scripts/touch_off.py bin)"
+        if self.floor.source == "default":
+            return "refused live fallback: config/floor.json not loaded (run scripts/touch_off.py table & bin)"
+        if not self.floor.has_table_z:
+            return "refused live fallback: floor.json missing measured table_z_m (run scripts/touch_off.py table)"
+        if not self.floor.has_plane_abc:
+            return "refused live fallback: floor.json missing measured plane_abc (run scripts/touch_off.py bin)"
+        if not self.floor.has_bin_floor_z:
+            return "refused live fallback: floor.json missing measured bin_floor_z_m (run scripts/touch_off.py bin)"
         if self.floor.source_bin is None:
             return "refused live fallback: floor.json missing measured source_bin XY bounds"
+        if not self.floor.source_bin.has_wall_top_z:
+            return "refused live fallback: floor.json source_bin missing measured wall_top_z_m"
+        if self.gripper_calib.source == "default":
+            return "refused live fallback: config/gripper.json not loaded (run scripts/touch_off.py gripper)"
         return None
 
     def gripper_wall_clearance_m(self, opening_mm: float | None = None) -> float:
@@ -710,9 +824,8 @@ class FallbackPolicyRunner:
         min_safe_closed = floor_z + self.min_floor_clearance_m
         return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
 
-    def _command_gripper_mm(self, actual_mm: float) -> None:
-        if self._estop_latched.is_set():
-            raise RuntimeError("E-STOP latched; reset before commanding gripper")
+    def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
+        self._check_not_stopped(stop_event)
         cmd_m = self.gripper_calib.actual_mm_to_command_m(actual_mm)
         if self.dry_run_motions:
             self._planned_motions.append(f"dry-run: gripper_move({cmd_m:.4f} m <- {actual_mm:.1f} mm actual)")
@@ -781,32 +894,35 @@ class FallbackPolicyRunner:
             best_bgr, _ = repair_torn_rows(best_bgr)
         return best_bgr, best_raw, st_final
 
-    def _move_pose(self, pose_name: str) -> str:
+    def _move_pose(self, pose_name: str, stop_event: threading.Event | None = None) -> str:
         from forgis.cell import go_home as safe_go_home
 
-        if self._estop_latched.is_set():
-            raise RuntimeError("E-STOP latched; clear E-STOP before moving")
+        self._check_not_stopped(stop_event)
         if self.dry_run_motions:
             msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
             self._planned_motions.append(msg)
             return msg
-        # Do NOT hold a lock across blocking move_j so E-STOP and telemetry never stall.
+        # Wrap cell in _StopGuardedCell so E-STOP / Soft Stop is checked right before capabilities(), state(),
+        # lift move_l(), and move_j() — never lost between RPCs!
+        guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
         res = safe_go_home(
-            self.cell, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+            guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
         )
         return f"moved to {pose_name} ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
-    def go_home(self) -> str:
-        return self._move_pose("home")
+    def go_home(self, stop_event: threading.Event | None = None) -> str:
+        return self._move_pose("home", stop_event=stop_event)
 
     def lift_straight_up(self, min_z_m: float = 0.25) -> str:
         """Emergency/recovery vertical lift only (never moves sideways)."""
-        if self._estop_latched.is_set():
-            return "skipped lift: E-STOP latched"
+        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+            return "skipped lift: stopped / E-STOP latched"
         if self.dry_run_motions or self.cell is None:
             self._planned_motions.append(f"dry-run: lift straight up to z >= {min_z_m:.3f} m")
             return f"dry-run: lifted to {min_z_m:.3f} m"
         st = self.cell.state()
+        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+            return "skipped lift: stopped / E-STOP latched"
         if st.get("mode") != "ready":
             return f"skipped lift: arm mode is {st.get('mode')}"
         tcp = list(st["tcp_pose"])
@@ -824,8 +940,7 @@ class FallbackPolicyRunner:
         speed: float | None = None,
         check_walls: bool = True,
     ) -> None:
-        if self._estop_latched.is_set() or stop_event.is_set():
-            raise RuntimeError("stopped by operator / E-STOP latched")
+        self._check_not_stopped(stop_event)
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
         if check_walls:
@@ -838,6 +953,7 @@ class FallbackPolicyRunner:
             self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}")
             return
         # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
+        self._check_not_stopped(stop_event)
         self.cell.move_l(pose, speed=spd, acceleration=self.move_l_accel)
 
     def _guarded_descend(self, grasp_xyz: list[float], quat: list[float], stop_event: threading.Event) -> None:
@@ -889,12 +1005,12 @@ class FallbackPolicyRunner:
             # Refuse to run without an explicit source_above pose (never silently use home!).
             if not self.dry_run_motions:
                 load_pose(self.source_pose)
-            self._move_pose(self.source_pose)
-            if stop_event.is_set() or self._estop_latched.is_set():
+            self._move_pose(self.source_pose, stop_event=stop_event)
+            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                 return StageResult(ok=False, reason="stopped before scan", error_kind="stopped",
                                    elapsed_s=time.monotonic() - t0)
 
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm)
+            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
             bgr, _, st = self.capture_settled_cam2(stop_event)
             if bgr is None:
                 return StageResult(ok=False, reason="failed to decode cam2 survey image", elapsed_s=time.monotonic() - t0)
@@ -949,21 +1065,31 @@ class FallbackPolicyRunner:
                 hover_xyz = [float(hit[0]), float(hit[1]), hover_z]
             self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event)
 
-            # PLAN.md §2.2 item 5: re-centre at the hover (survey from ~0.6 m is outside calib range)
+            # PLAN.md §2.2 item 5: re-centre at hover — same colour ONLY + strict max XY jump (<= 30 mm) so we
+            # never jump onto a neighbouring block!
             bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
-            if bgr_h is not None:
+            if bgr_h is not None and not stop_event.is_set() and not self._estop_latched.is_set():
                 dets_h = detect_blocks(bgr_h, calib=self.calib)
-                same_color = [d for d in dets_h if d.color == chosen.color] or dets_h
-                if same_color:
+                same_color = [d for d in dets_h if d.color == chosen.color]
+                best_refined: np.ndarray | None = None
+                best_dist = float("inf")
+                for det in same_color:
                     refined = self.calib.pixel_to_plane_base(
-                        same_color[0].u, same_color[0].v, bgr_h.shape[1], bgr_h.shape[0],
+                        det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
                         st_h["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
                     )
-                    if refined is not None and self.workspace.contains(refined):
-                        ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
-                        ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z)
-                        if ref_wall_ok:
-                            hit = refined
+                    if refined is None or not self.workspace.contains(refined):
+                        continue
+                    ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
+                    ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z)
+                    if not ref_wall_ok:
+                        continue
+                    dist_xy = math.hypot(float(refined[0]) - float(hit[0]), float(refined[1]) - float(hit[1]))
+                    if dist_xy <= self.max_hover_redetect_jump_m and dist_xy < best_dist:
+                        best_dist = dist_xy
+                        best_refined = refined
+                if best_refined is not None:
+                    hit = best_refined
             self._target_xyz = hit
             return StageResult(
                 ok=True,
@@ -986,13 +1112,62 @@ class FallbackPolicyRunner:
                 raw = enc.tobytes()
         return inspect_fn(raw), raw
 
-    def run_stage2(self, prompt: str, decision: RouteDecision, stop_event: threading.Event) -> StageResult:
+    def _acquire_hover_target(
+        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.06
+    ) -> np.ndarray | None:
+        """Acquire a fresh target inside source_bin directly under the current hover pose (used after learned Stage 1)."""
+        if self.cell is None:
+            return None
+        bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
+        if bgr_h is None or "tcp_pose" not in st_h:
+            return None
+        dets_h = detect_blocks(bgr_h, calib=self.calib)
+        if expected_color:
+            dets_h = [d for d in dets_h if d.color == expected_color]
+        if not dets_h:
+            return None
+        # Reference XY = where cam2 optical centre projects onto the bin floor
+        cam_center = self.calib.pixel_to_plane_base(
+            bgr_h.shape[1] / 2.0, bgr_h.shape[0] / 2.0, bgr_h.shape[1], bgr_h.shape[0],
+            st_h["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
+        )
+        ref_xy = (
+            (float(cam_center[0]), float(cam_center[1]))
+            if cam_center is not None
+            else (float(st_h["tcp_pose"][0]), float(st_h["tcp_pose"][1]))
+        )
+        best: np.ndarray | None = None
+        best_dist = float("inf")
+        for det in dets_h:
+            proj = self.calib.pixel_to_plane_base(
+                det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
+                st_h["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
+            )
+            if proj is None or not self.workspace.contains(proj):
+                continue
+            gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
+            wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), gz)
+            if not wall_ok:
+                continue
+            dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
+            if dist <= max_offset_m and dist < best_dist:
+                best_dist = dist
+                best = proj
+        return best
+
+    def run_stage2(
+        self,
+        prompt: str,
+        decision: RouteDecision,
+        stop_event: threading.Event,
+        expected_color: str | None = None,
+    ) -> StageResult:
         """Pre-open via width map, guarded descent, grasp, lift above rim before transit, place/flip."""
         t0 = time.monotonic()
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
-        if self._target_xyz is None:
-            return StageResult(ok=False, reason="no target from stage 1", elapsed_s=time.monotonic() - t0)
+        if self._soft_stopped.is_set() or stop_event.is_set():
+            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
         calib_err = self._require_live_calibration()
         if calib_err:
             return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
@@ -1003,17 +1178,30 @@ class FallbackPolicyRunner:
         else:
             dest_pose = self.reject_pose
         try:
+            hit = self._target_xyz
+            if hit is None:
+                # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
+                hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+                if hit is None:
+                    self.lift_straight_up(0.25)
+                    return StageResult(
+                        ok=False,
+                        reason="no fresh target under hover inside source_bin for scripted stage 2",
+                        error_kind="no_target",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
             from forgis.cell import load_pose
 
             if not self.dry_run_motions:
                 load_pose(dest_pose)
+            self._check_not_stopped(stop_event)
             st = self.cell.state()
             if not self.dry_run_motions and st.get("mode") != "ready":
                 err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
                 return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
                                    elapsed_s=time.monotonic() - t0)
             quat = list(st["tcp_pose"][3:])
-            hit = self._target_xyz
 
             grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]))
             transit_z = self._effective_transit_z_m()
@@ -1022,10 +1210,11 @@ class FallbackPolicyRunner:
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
             # Pre-open to block width + 12-16 mm actual via width map (§6)
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm)
+            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
             self._safe_move_l(above, quat, stop_event)
             self._guarded_descend(grasp, quat, stop_event)
 
+            self._check_not_stopped(stop_event)
             if self.dry_run_motions:
                 self._planned_motions.append(f"dry-run: gripper_move(close, force={self.gripper_force_n})")
                 held_width = self.gripper_calib.actual_mm_to_command_m(self.block_grasp_width_mm)
@@ -1038,11 +1227,12 @@ class FallbackPolicyRunner:
             # Always lift clear above bin rim before moving sideways (§6)
             self._safe_move_l(lift, quat, stop_event)
 
-            self._move_pose(dest_pose)
-            if stop_event.is_set() or self._estop_latched.is_set():
+            self._move_pose(dest_pose, stop_event=stop_event)
+            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                 return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
                                    min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
 
+            self._check_not_stopped(stop_event)
             if self.dry_run_motions:
                 self._planned_motions.append("dry-run: gripper_open()")
                 after_width = self.gripper_calib.open_width_m
@@ -1061,8 +1251,26 @@ class FallbackPolicyRunner:
                 elapsed_s=time.monotonic() - t0,
             )
         except Exception as exc:
-            self.emergency_stop()
+            if not self._soft_stopped.is_set() and not stop_event.is_set():
+                self.emergency_stop()
             return StageResult(ok=False, reason=f"fallback stage 2 failed: {exc}", elapsed_s=time.monotonic() - t0)
+        finally:
+            # Always clear target after Stage 2 so the next cycle can NEVER reuse a stale target!
+            self._target_xyz = None
+            self._target_candidate = None
+
+    def soft_stop(self) -> str:
+        """Stop active motion without latching E-STOP; aborts any in-flight go_home/_move_pose RPC."""
+        self._soft_stopped.set()
+        if self.estop_cell is None or self.dry_run_motions:
+            return "dry-run: soft stop"
+        fn = getattr(self.estop_cell, "stop", None)
+        if callable(fn):
+            try:
+                return f"stop={fn()}"
+            except Exception as exc:
+                return f"stop=err({type(exc).__name__})"
+        return "soft stop"
 
     def emergency_stop(self) -> str:
         """LOCK-FREE latched immediate E-STOP: calls stop() + gripper_stop() without acquiring any lock."""

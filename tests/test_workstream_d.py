@@ -513,7 +513,7 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             fb_only = FallbackPolicyRunner(cell=None, floor=fc_table_only, dry_run_motions=False)
             self.assertIsNotNone(fb_only._require_live_calibration())
 
-            # 2. Raised table (+0.12 m) with tilted plane_abc + bin_floor_z_m + source_bin
+            # 2. Raised table (+0.12 m) with tilted plane_abc + bin_floor_z_m + source_bin (with & without wall_top_z_m)
             floor_p.write_text(
                 json.dumps(
                     {
@@ -521,18 +521,42 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
                         "table_z_m": 0.12,
                         "plane_abc": [0.01, 0.0, 0.130],
                         "bin_floor_z_m": 0.128,
-                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8},
+                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_no_wall = FloorConfig.load(floor_p)
+            self.assertFalse(fc_no_wall.source_bin.has_wall_top_z)
+            gc_real = GripperCalibration(source="config/gripper.json")
+            fb_no_wall = FallbackPolicyRunner(cell=None, floor=fc_no_wall, gripper_calib=gc_real, dry_run_motions=False)
+            self.assertIsNotNone(fb_no_wall._require_live_calibration())
+
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.002, -0.001, 0.12],
+                        "table_z_m": 0.12,
+                        "plane_abc": [0.01, 0.0, 0.130],
+                        "bin_floor_z_m": 0.128,
+                        "source_bin": {"x_min": 0.10, "x_max": 0.50, "y_min": 0.40, "y_max": 0.80, "wall_top_z_m": 0.245},
                     }
                 ),
                 encoding="utf-8",
             )
             fc_high = FloorConfig.load(floor_p)
             self.assertTrue(fc_high.has_bin_floor)
+            self.assertTrue(fc_high.source_bin.has_wall_top_z)
             self.assertAlmostEqual(fc_high.bin_floor_z_m, 0.128, places=4)
             self.assertAlmostEqual(fc_high.source_bin.wall_top_z_m, 0.245, places=4)
-            fb_high = FallbackPolicyRunner(cell=None, floor=fc_high, dry_run_motions=False)
+            # Refuses if gripper.json is default; passes once gripper.json is loaded
+            fb_no_grip = FallbackPolicyRunner(cell=None, floor=fc_high, gripper_calib=GripperCalibration(), dry_run_motions=False)
+            self.assertIsNotNone(fb_no_grip._require_live_calibration())
+            fb_high = FallbackPolicyRunner(cell=None, floor=fc_high, gripper_calib=gc_real, dry_run_motions=False)
             self.assertIsNone(fb_high._require_live_calibration())
             self.assertGreaterEqual(fb_high._effective_transit_z_m(), 0.37)
+            # Workspace XY derived from moved floor.json (x shifted right to [0.10, 0.50] -> x_max >= 0.80!)
+            self.assertGreaterEqual(fb_high.workspace.x_max, 0.80)
 
             # 3. Lowered table (-0.08 m): workspace z_min adapts below 0.015 so valid grasps aren't clamped
             floor_p.write_text(
@@ -542,13 +566,13 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
                         "table_z_m": -0.08,
                         "plane_abc": [0.0, 0.0, -0.075],
                         "bin_floor_z_m": -0.075,
-                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8},
+                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8, "wall_top_z_m": 0.045},
                     }
                 ),
                 encoding="utf-8",
             )
             fc_low = FloorConfig.load(floor_p)
-            fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, dry_run_motions=False)
+            fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, gripper_calib=gc_real, dry_run_motions=False)
             self.assertLess(fb_low.workspace.z_min, -0.09)
             gz_low = fb_low.safe_grasp_z_m(-0.2, 0.6, width_mm=6.0)
             self.assertAlmostEqual(gz_low, -0.073, places=3)
@@ -597,6 +621,206 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             )
             gc_fb = GripperCalibration.load(grip_p)
             self.assertAlmostEqual(gc_fb.delta_m(140.0), 0.022, places=3)
+
+    def test_yubo_7_findings_verified(self) -> None:
+        from forgis.orchestrator import StageResult
+
+        # 1. E-STOP or Soft Stop arriving DURING go_home's capabilities()/state() aborts BEFORE move_l/move_j!
+        moved: list[str] = []
+
+        class _MidHomeStopCell:
+            def __init__(self, on_state) -> None:
+                self._on_state = on_state
+            def capabilities(self):
+                return {
+                    "joint_names": [f"j{i}" for i in range(6)],
+                    "joint_min": [-3.14] * 6,
+                    "joint_max": [3.14] * 6,
+                }
+            def state(self):
+                self._on_state()
+                return {"position": [0.0] * 6, "tcp_pose": [0.0, 0.5, 0.10, 1, 0, 0, 0], "mode": "ready"}
+            def move_l(self, *_a, **_kw):
+                moved.append("move_l")
+                return "ok"
+            def move_j(self, *_a, **_kw):
+                moved.append("move_j")
+                return "ok"
+            def stop(self):
+                return "nothing was moving"
+
+        fb_ref: list[FallbackPolicyRunner] = []
+        cell_mid = _MidHomeStopCell(on_state=lambda: fb_ref[0].soft_stop())
+        fb_mid = FallbackPolicyRunner(cell=cell_mid, estop_cell=cell_mid, dry_run_motions=False)
+        fb_ref.append(fb_mid)
+        with self.assertRaises(RuntimeError):
+            fb_mid.go_home()
+        self.assertEqual(moved, [])  # NEVER reached move_l or move_j!
+
+        # 4. gripper_fault & unconfigured NEVER hand off to scripted Stage 1; stale _target_xyz NEVER reused
+        for err_kind in ("gripper_fault", "unconfigured"):
+            scripted_calls: list[str] = []
+
+            class _TrackFb(DryRunPolicyRunner):
+                def run_stage1(self, prompt, stop_event, **kw):
+                    scripted_calls.append("s1")
+                    return super().run_stage1(prompt, stop_event)
+
+            class _ErrLearned(DryRunPolicyRunner):
+                def run_stage1(self, prompt, stop_event, **kw):
+                    return StageResult(ok=False, reason=err_kind, error_kind=err_kind)
+
+            orch_e = KittingOrchestrator(
+                runner=_ErrLearned(step_delay_s=0.0),
+                fallback_runner=_TrackFb(step_delay_s=0.0),
+                stage1_mode="learned",
+                stage2_mode="scripted",
+            )
+            orch_e.start()
+            orch_e.wait(timeout=2.0)
+            self.assertEqual(scripted_calls, [], f"{err_kind} must NEVER fall back to scripted Stage 1")
+            self.assertEqual(orch_e.snapshot()["stage"], Stage.ERROR.value)
+
+        # Learned Stage 1 + scripted Stage 2 clears previous cycle's _target_xyz and fails cleanly if no fresh block
+        fb_stale = FallbackPolicyRunner(
+            cell=None,
+            floor=FloorConfig(
+                plane_abc=(0.0, 0.0, 0.005),
+                table_z_m=0.0,
+                source_bin=BinFootprint(-0.4, 0.0, 0.4, 0.8, wall_top_z_m=0.125, has_wall_top_z=True),
+                source="floor.json",
+                has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=True,
+                has_table_z=True,
+                mean_bin_floor_z_m=0.005,
+            ),
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True,
+        )
+        fb_stale._target_xyz = np.array([-0.2, 0.6, 0.005])
+        fb_stale.clear_target()
+        self.assertIsNone(fb_stale._target_xyz)
+        res_no_target = fb_stale.run_stage2("pick", RouteDecision.KIT, threading.Event(), expected_color="blue")
+        self.assertFalse(res_no_target.ok)
+        self.assertEqual(res_no_target.error_kind, "no_target")
+
+        # 5. check_servo_speed_fence credits ~150ms inference latency on step 0 (0.15 rad/s passes; jumps/overspeed fail)
+        q_obs = np.zeros(6)
+        # Moving arm case: arm moved 0.0225 rad during 150ms inference, target 50ms later is 0.030 rad (0.15 rad/s)
+        q_send = np.array([0.0225, 0, 0, 0, 0, 0])
+        ok_mov, msg_mov = check_servo_speed_fence(
+            [[0.030, 0, 0, 0, 0, 0], [0.045, 0, 0, 0, 0, 0]],
+            q_obs,
+            [0.05, 0.15],
+            obs_latency_s=0.15,
+            q_send=q_send,
+        )
+        self.assertTrue(ok_mov, msg_mov)
+        # Stationary arm / latency-credited case: 0.030 rad over (0.034 + 0.150) s = 0.163 rad/s <= 0.5 rad/s
+        ok_lat, msg_lat = check_servo_speed_fence(
+            [[0.030, 0, 0, 0, 0, 0]],
+            q_obs,
+            [0.034],
+            obs_latency_s=0.15,
+            q_send=q_obs,
+        )
+        self.assertTrue(ok_lat, msg_lat)
+        # Real overspeed between steps 0->1 STILL caught (zero latency credit on idx >= 1)
+        self.assertFalse(
+            check_servo_speed_fence(
+                [[0.030, 0, 0, 0, 0, 0], [0.150, 0, 0, 0, 0, 0]],
+                q_obs,
+                [0.05, 0.10],
+                obs_latency_s=0.15,
+                q_send=q_send,
+            )[0]
+        )
+
+        # 6. Hover re-detect ignores different colour AND rejects a >30 mm jump onto a neighbouring same-colour block!
+        self.assertAlmostEqual(fb_stale.max_hover_redetect_jump_m, 0.030, places=4)
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        # Survey frame: blue block near image center (320, 160); Hover frame: black block at (320, 160) + blue block
+        # shifted +220 px in u (~62 mm away at hover height ~0.14 m) -> BOTH must be rejected!
+        survey_img = np.full((480, 640, 3), (180, 180, 180), dtype=np.uint8)
+        cv2.rectangle(survey_img, (295, 135), (345, 185), (210, 60, 20), -1)  # BGR blue
+        hover_img = np.full((480, 640, 3), (180, 180, 180), dtype=np.uint8)
+        cv2.rectangle(hover_img, (295, 135), (345, 185), (15, 15, 18), -1)  # wrong colour (black) at center
+        cv2.rectangle(hover_img, (480, 135), (530, 185), (210, 60, 20), -1)  # same colour (blue) >54 mm away
+        _, survey_jpg = cv2.imencode(".jpg", survey_img)
+        _, hover_jpg = cv2.imencode(".jpg", hover_img)
+
+        class _HoverJumpCell:
+            def __init__(self) -> None:
+                self.n_img = 0
+                self.tcp = [-0.20, 0.60, 0.35, 1.0, 0.0, 0.0, 0.0]  # +X right, -Y up, -Z down
+            def state(self):
+                z = 0.35 if self.n_img == 0 else 0.145
+                return {"tcp_pose": [-0.20, 0.60, z, 1.0, 0.0, 0.0, 0.0], "moving": False, "mode": "ready"}
+            def image(self, _cam: str):
+                self.n_img += 1
+                return survey_jpg.tobytes() if self.n_img == 1 else hover_jpg.tobytes()
+
+        fb_jump = FallbackPolicyRunner(
+            cell=_HoverJumpCell(),
+            calib=pinhole_calib,
+            floor=FloorConfig(
+                plane_abc=(0.0, 0.0, 0.005),
+                table_z_m=0.0,
+                source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+                source="floor.json",
+                has_bin_floor=True,
+                has_plane_abc=True,
+                has_bin_floor_z=True,
+                has_table_z=True,
+                mean_bin_floor_z_m=0.005,
+            ),
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True,
+            settle_s=0.0,
+        )
+        res_j = fb_jump.run_stage1("approach", threading.Event(), needed_colors=["blue"])
+        self.assertTrue(res_j.ok, res_j.reason)
+        self.assertIsNotNone(fb_jump._target_xyz)
+        # Original survey blue block was at u=320 -> x=-0.200 (must NOT jump to +0.05 or onto wrong-colour blob!)
+        self.assertAlmostEqual(float(fb_jump._target_xyz[0]), -0.200, places=2)
+
+        # 7. Protective-stop recovery asks ONCE, recovers+homes, and stops in Stage.STOPPED (does NOT auto-resume!)
+        confirm_prompts = 0
+        s1_calls = 0
+
+        class _PStopRunner(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **kw):
+                nonlocal s1_calls
+                s1_calls += 1
+                return StageResult(ok=False, reason="arm protective_stop", error_kind="protective_stop")
+
+        orch_p = KittingOrchestrator(
+            runner=_PStopRunner(step_delay_s=0.0),
+            fallback_runner=DryRunPolicyRunner(step_delay_s=0.0),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            protective_wait_s=0.02,
+            auto_recover_protective_stop=False,
+        )
+        orch_p.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not orch_p.snapshot()["awaiting_recovery_confirm"]:
+            time.sleep(0.01)
+        self.assertTrue(orch_p.snapshot()["awaiting_recovery_confirm"])
+        confirm_prompts += 1
+        self.assertTrue(orch_p.confirm_recovery())
+        orch_p.wait(timeout=2.0)
+        # Asked ONCE, recovered + homed, then STOPPED cleanly (did NOT call Stage 1 a second time!)
+        self.assertEqual(confirm_prompts, 1)
+        self.assertEqual(s1_calls, 1)
+        self.assertEqual(orch_p.snapshot()["stage"], Stage.STOPPED.value)
+        self.assertFalse(orch_p.snapshot()["awaiting_recovery_confirm"])
 
 
 if __name__ == "__main__":

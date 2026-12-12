@@ -390,28 +390,69 @@ def _load_forgis_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]]
     return None
 
 
+class _StopGuardedCell:
+    """Thin Cell proxy that runs `stop_check()` immediately before EVERY RPC (capabilities, state, move_l, move_j, ...)."""
+
+    def __init__(self, cell: Any, stop_check: Callable[[], None]) -> None:
+        self._cell = cell
+        self._stop_check = stop_check
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._cell, name)
+        if not callable(attr):
+            return attr
+
+        def _guarded(*args: Any, **kwargs: Any) -> Any:
+            self._stop_check()
+            return attr(*args, **kwargs)
+
+        return _guarded
+
+
 def check_servo_speed_fence(
     positions: list[list[float]],
     current_q: np.ndarray,
     times: list[float],
     max_speed_rad_s: float = 0.5,
     max_first_jump_rad: float = 0.1,
+    obs_latency_s: float = 0.0,
+    q_send: np.ndarray | None = None,
 ) -> tuple[bool, str]:
-    """Enforce UR12e_2 servo safety caps: <= 0.1 rad jump from current position and <= 0.5 rad/s between steps."""
+    """Enforce UR12e_2 servo safety caps: <= max_first_jump_rad jump and <= max_speed_rad_s speed.
+
+    For step 0: compares against live `q_send` when provided (if the arm moved during inference, checks true speed
+    from `q_send` over `times[0]`; otherwise credits `obs_latency_s` on `dt0` so normal motion with ~150 ms inference
+    latency does not false-trigger E-STOP). Subsequent steps (idx >= 1) strictly check `|q[i] - q[i-1]| / (t[i] - t[i-1])`.
+    """
     if not positions or not times:
         return True, "empty"
-    prev = np.asarray(current_q, dtype=np.float64)
-    prev_t = 0.0
-    first_jump = float(np.max(np.abs(np.asarray(positions[0], dtype=np.float64) - prev)))
-    if first_jump > max_first_jump_rad + 1e-6:
-        return False, f"first servo target jumps {first_jump:.3f} rad (> {max_first_jump_rad:.3f} rad cap)"
-    for idx, (q, t) in enumerate(zip(positions, times)):
-        arr = np.asarray(q, dtype=np.float64)
-        dt = max(1e-3, float(t) - prev_t)
+    q_obs = np.asarray(current_q, dtype=np.float64)
+    q_live = np.asarray(q_send, dtype=np.float64) if q_send is not None else q_obs
+    latency = max(0.0, min(1.0, float(obs_latency_s)))
+
+    first_q = np.asarray(positions[0], dtype=np.float64)
+    first_jump = float(np.max(np.abs(first_q - q_live)))
+    jump_cap = max_first_jump_rad if q_send is not None else (max_first_jump_rad + max_speed_rad_s * min(latency, 0.5))
+    if first_jump > jump_cap + 1e-6:
+        return False, f"first servo target jumps {first_jump:.3f} rad (> {jump_cap:.3f} rad cap)"
+
+    # If q_send moved away from q_obs, arm is already in motion -> measure exact speed from q_send over times[0].
+    # Otherwise (stationary arm or no q_send), credit inference latency on step 0.
+    arm_moved_during_infer = q_send is not None and float(np.max(np.abs(q_live - q_obs))) > 1e-4
+    dt0 = max(1e-3, float(times[0]) + (0.0 if arm_moved_during_infer else latency))
+    speed0 = first_jump / dt0
+    if speed0 > max_speed_rad_s + 1e-6:
+        return False, f"servo step 0 speed {speed0:.3f} rad/s (> {max_speed_rad_s:.3f} rad/s cap)"
+
+    prev, prev_t = first_q, float(times[0])
+    for idx in range(1, min(len(positions), len(times))):
+        arr = np.asarray(positions[idx], dtype=np.float64)
+        t = float(times[idx])
+        dt = max(1e-3, t - prev_t)
         speed = float(np.max(np.abs(arr - prev))) / dt
         if speed > max_speed_rad_s + 1e-6:
             return False, f"servo step {idx} speed {speed:.3f} rad/s (> {max_speed_rad_s:.3f} rad/s cap)"
-        prev, prev_t = arr, float(t)
+        prev, prev_t = arr, t
     return True, "ok"
 
 
@@ -457,6 +498,7 @@ class LiveCellPolicyRunner:
         self.fk_checker = fk_checker if fk_checker is not None else _load_forgis_fk_checker()
         self._builtin_fk = _builtin_fk_checker()
         self._estop_latched = threading.Event()
+        self._soft_stopped = threading.Event()
         self.max_servo_speed_rad_s = float(max_servo_speed_rad_s)
         self.max_servo_jump_rad = float(max_servo_jump_rad)
         self.step_s = float(step_s)
@@ -541,11 +583,33 @@ class LiveCellPolicyRunner:
         except Exception:
             return None
 
-    def go_home(self) -> str:
+    def _check_not_stopped(self, stop_event: threading.Event | None = None) -> None:
+        if self._estop_latched.is_set():
+            raise RuntimeError("E-STOP latched; reset required")
+        if self._soft_stopped.is_set() or (stop_event is not None and stop_event.is_set()):
+            raise RuntimeError("stopped by operator")
+
+    def clear_soft_stop(self) -> None:
+        self._soft_stopped.clear()
+
+    def go_home(self, stop_event: threading.Event | None = None) -> str:
         from forgis.cell import go_home as safe_go_home
 
-        with self._cell_lock:
-            res = safe_go_home(self.cell, verbose=False)
+        self._check_not_stopped(stop_event)
+        guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
+        target_z = 0.25
+        floor_path = Path(__file__).resolve().parents[1] / "config" / "floor.json"
+        if floor_path.is_file():
+            try:
+                fdata = json.loads(floor_path.read_text(encoding="utf-8"))
+                if fdata.get("table_z_m") is not None:
+                    target_z = max(target_z, float(fdata["table_z_m"]) + 0.25)
+                if isinstance(fdata.get("source_bin"), dict) and fdata["source_bin"].get("wall_top_z_m") is not None:
+                    target_z = max(target_z, float(fdata["source_bin"]["wall_top_z_m"]) + 0.12)
+            except Exception:
+                pass
+        # Never hold _cell_lock across blocking move_j; _StopGuardedCell checks latch before every RPC!
+        res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
         return f"moved to home ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
@@ -604,8 +668,8 @@ class LiveCellPolicyRunner:
 
     def lift_straight_up(self, min_z_m: float = 0.25) -> str:
         """Lift TCP straight up to z >= max(min_z_m, table_z_m + 0.25) (never moves sideways) after servo stops."""
-        if self._estop_latched.is_set() or self.cell is None:
-            return "skipped lift: E-STOP latched"
+        if self._estop_latched.is_set() or self._soft_stopped.is_set() or self.cell is None:
+            return "skipped lift: stopped / E-STOP latched"
         target_z = float(min_z_m)
         floor_path = Path(__file__).resolve().parents[1] / "config" / "floor.json"
         if floor_path.is_file():
@@ -619,6 +683,8 @@ class LiveCellPolicyRunner:
                 pass
         try:
             st = self.cell.state()
+            if self._estop_latched.is_set() or self._soft_stopped.is_set():
+                return "skipped lift: stopped / E-STOP latched"
             if st.get("mode") != "ready":
                 return f"skipped lift: arm mode is {st.get('mode')}"
             tcp = list(st["tcp_pose"])
@@ -664,10 +730,16 @@ class LiveCellPolicyRunner:
         keep_servo_alive = False
         servo_started = False
         try:
+            self._check_not_stopped(stop_event)
             if hasattr(self.cell, "servo_start"):
                 self.cell.servo_start()
                 servo_started = True
-            while not stop_event.is_set() and not self._estop_latched.is_set() and (time.monotonic() - t0) < timeout_s:
+            while (
+                not stop_event.is_set()
+                and not self._estop_latched.is_set()
+                and not self._soft_stopped.is_set()
+                and (time.monotonic() - t0) < timeout_s
+            ):
                 obs, width_m, mode = self._observe_for_policy()
                 if "protective" in mode.lower():
                     return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
@@ -683,6 +755,8 @@ class LiveCellPolicyRunner:
                     start_pos = obs["position"].copy()
 
                 targets, grip_act = self.policy_fn(obs, prompt)
+                if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                    break
                 targets_arr = np.asarray(targets, dtype=np.float64)
                 # Validate policy output shape (T, 6), T >= 1, and finiteness before any servo command.
                 if targets_arr.ndim != 2 or targets_arr.shape[0] < 1 or targets_arr.shape[1] != len(low):
@@ -715,12 +789,22 @@ class LiveCellPolicyRunner:
                     positions.append(clamped.tolist())
 
                 if positions:
+                    # Read fresh send-time arm position (and check mode + stop latch) right before speed/FK fences.
+                    st_send = self.cell.state()
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
+                    if "protective" in str(st_send.get("mode", "")).lower():
+                        return StageResult(ok=False, reason=f"arm in {st_send.get('mode')}", error_kind="protective_stop",
+                                           steps=steps, elapsed_s=time.monotonic() - t0)
+                    q_send = np.asarray(st_send["position"], dtype=np.float64)
                     spd_ok, spd_reason = check_servo_speed_fence(
                         positions,
                         obs["position"],
                         times,
                         max_speed_rad_s=self.max_servo_speed_rad_s,
                         max_first_jump_rad=self.max_servo_jump_rad,
+                        obs_latency_s=elapsed,
+                        q_send=q_send,
                     )
                     if not spd_ok:
                         self.emergency_stop()
@@ -744,6 +828,8 @@ class LiveCellPolicyRunner:
                         )
 
                 if times:
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
                     self.cell.servo(times, positions)
                 if grip_act is not None:
                     gripper.ask(self._width_from_action(grip_act))
@@ -798,7 +884,7 @@ class LiveCellPolicyRunner:
             if servo_started and not keep_servo_alive:
                 self._safe_servo_stop()
 
-        if stop_event.is_set() or self._estop_latched.is_set():
+        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
             return StageResult(ok=False, reason="stopped by operator", error_kind="stopped",
                                steps=steps, elapsed_s=time.monotonic() - t0)
 
@@ -851,7 +937,8 @@ class LiveCellPolicyRunner:
         return self._run_servo_loop(prompt, stop_event, stop_on_pause=False, timeout_s=self.stage2_timeout_s)
 
     def soft_stop(self) -> str:
-        """Stop active motion without latching E-STOP."""
+        """Stop active motion without latching E-STOP; aborts any in-flight go_home/servo step."""
+        self._soft_stopped.set()
         msgs = []
         for fn_name in ("servo_stop", "stop"):
             fn = getattr(self.estop_cell, fn_name, None)
@@ -1033,6 +1120,7 @@ class KittingOrchestrator:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._estop_latched = threading.Event()
+        self._soft_stopped = threading.Event()
         self._recovery_confirmed = threading.Event()
         self._awaiting_recovery_confirm = False
         self._thread: threading.Thread | None = None
@@ -1093,9 +1181,10 @@ class KittingOrchestrator:
         self._estop_latched.clear()
         self._recovery_confirmed.clear()
         for r in (self.runner, self.fallback_runner):
-            fn = getattr(r, "clear_estop_latch", None)
-            if callable(fn):
-                fn()
+            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target"):
+                fn = getattr(r, fn_name, None)
+                if callable(fn):
+                    fn()
         with self._lock:
             self.kit.reset_run()
             self._stage = Stage.IDLE
@@ -1120,24 +1209,38 @@ class KittingOrchestrator:
         self._recovery_confirmed.set()
         return True
 
+    def _call_go_home(self, runner: PolicyRunner) -> str:
+        try:
+            return runner.go_home(stop_event=self._stop_event)  # type: ignore[call-arg]
+        except TypeError:
+            return runner.go_home()
+
     def go_home(self) -> str:
         if self.is_running():
             raise RuntimeError("Cannot go home while a run is active; stop first.")
         if self._estop_latched.is_set():
             raise RuntimeError("E-STOP is latched; click Reset Kit to clear E-STOP before moving.")
+        self._stop_event.clear()
+        for r in (self.runner, self.fallback_runner):
+            fn = getattr(r, "clear_soft_stop", None)
+            if callable(fn):
+                fn()
         with self._lock:
             self._stage = Stage.HOMING
             self._status_message = "Moving to home pose..."
         try:
-            msg = self.fallback_runner.go_home()
+            msg = self._call_go_home(self.fallback_runner)
             with self._lock:
                 self._stage = Stage.IDLE
                 self._status_message = msg
             return msg
         except Exception as exc:
             with self._lock:
-                self._stage = Stage.ERROR
-                self._status_message = f"Go home failed: {exc}"
+                if self._estop_latched.is_set() or self._stop_event.is_set():
+                    self._stage = Stage.STOPPED
+                else:
+                    self._stage = Stage.ERROR
+                self._status_message = f"Go home aborted: {exc}"
             raise
 
     def start(self) -> bool:
@@ -1150,6 +1253,11 @@ class KittingOrchestrator:
                 self.kit.reset_run()
                 self._block_crops.clear()
             self._stop_event.clear()
+            for r in (self.runner, self.fallback_runner):
+                for fn_name in ("clear_soft_stop", "clear_target"):
+                    fn = getattr(r, fn_name, None)
+                    if callable(fn):
+                        fn()
             self._recovery_confirmed.clear()
             self._awaiting_recovery_confirm = False
             self._estopped = False
@@ -1252,12 +1360,20 @@ class KittingOrchestrator:
         cell = getattr(self.runner, "cell", None) or getattr(self.fallback_runner, "cell", None)
         try:
             if cell is not None and hasattr(cell, "recover"):
+                if self._stop_event.is_set() or self._estop_latched.is_set():
+                    return False
                 cell.recover()
+                if self._stop_event.is_set() or self._estop_latched.is_set():
+                    return False
                 st = cell.state()
                 if st.get("mode") != "ready":
                     return False
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                return False
             self._lift_straight_up(0.25)
-            self.fallback_runner.go_home()
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                return False
+            self._call_go_home(self.fallback_runner)
             return True
         except Exception:
             return False
@@ -1292,24 +1408,27 @@ class KittingOrchestrator:
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res, primary
         if use_learned:
-            # Safety review Item 4: NEVER auto-fallback after fk_violation, speed_violation, fk_missing, or error!
-            if res.error_kind in ("fk_violation", "speed_violation", "fk_missing", "invalid_policy_output", "error", "estopped"):
+            # Strict allowlist: ONLY a clean Stage-1 timeout may fall back to scripted Stage 1!
+            # NEVER hand off fk_violation, speed_violation, fk_missing, gripper_fault, unconfigured,
+            # invalid_policy_output, protective_stop, or arbitrary errors to scripted motion.
+            if res.error_kind == "timeout":
                 self._lift_straight_up(0.25)
-                return res, primary
-            if res.error_kind == "protective_stop":
-                if not self._recover_protective_stop(res.reason):
+                if self._stop_event.is_set() or self._estop_latched.is_set():
                     return res, primary
-                return StageResult(ok=False, reason=res.reason, error_kind="protective_stop"), primary
-            # Clean timeout only: lift straight up first, then hand off to scripted Stage 1 (which goes to source_above).
-            self._lift_straight_up(0.25)
-            self._log_recovery("stage1_fallback", f"learned stage 1 timeout ({res.reason}) -> lifted & scripted fallback")
-            self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [scripted fallback]: {prompt}", prompt, "scripted (fallback)")
-            fb_res = _invoke(self.fallback_runner)
-            return fb_res, self.fallback_runner
+                self._log_recovery("stage1_fallback", f"learned stage 1 timeout ({res.reason}) -> lifted & scripted fallback")
+                self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [scripted fallback]: {prompt}", prompt, "scripted (fallback)")
+                fb_res = _invoke(self.fallback_runner)
+                return fb_res, self.fallback_runner
+            if res.error_kind == "gripper_fault":
+                self._recover_gripper_fault(res.reason)
+                return res, primary
+            if res.error_kind not in ("protective_stop", "estopped", "unconfigured", "fk_missing"):
+                self._lift_straight_up(0.25)
+            return res, primary
         return res, primary
 
     def _run_stage2_with_fallback(
-        self, prompt: str, decision: RouteDecision, cycle: int
+        self, prompt: str, decision: RouteDecision, cycle: int, expected_color: str | None = None
     ) -> StageResult:
         # FLIP is always scripted (PLAN.md §2.1).
         use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP
@@ -1317,18 +1436,21 @@ class KittingOrchestrator:
         src = "learned" if use_learned else "scripted"
         stage_enum = Stage.FLIPPING if decision == RouteDecision.FLIP else Stage.STAGE2_PLACE
         self._set_state(stage_enum, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
-        res = primary.run_stage2(prompt, decision, self._stop_event)
+        try:
+            res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
+        except TypeError:
+            res = primary.run_stage2(prompt, decision, self._stop_event)
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":
             self._recover_gripper_fault(res.reason)
             return res
         if res.error_kind == "protective_stop":
-            self._recover_protective_stop(res.reason)
+            # Handled ONCE in _run_loop() so recovery never prompts twice or auto-resumes unexpectedly.
             return res
         # Safety review Item 4: NEVER hand a failed/timed-out learned Stage 2 straight into scripted run_stage2
         # (diagonal move_l from unknown arm/gripper state). Stop, lift straight up >= 0.25 m, and halt for operator!
-        if use_learned:
+        if use_learned and res.error_kind not in ("estopped", "unconfigured", "fk_missing"):
             self._lift_straight_up(0.25)
         return res
 
@@ -1336,18 +1458,22 @@ class KittingOrchestrator:
         try:
             if self.auto_home_on_start:
                 self._set_state(Stage.HOMING, "Homing before run...", "", "")
-                self.fallback_runner.go_home()
+                self._call_go_home(self.fallback_runner)
 
             consecutive_misses = 0
             empty_surveys = 0
             flip_counts: dict[str, int] = {}
 
             for cycle in range(1, self.max_cycles + 1):
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self._estop_latched.is_set():
                     self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
                     return
                 if self.kit.is_complete():
                     break
+                # Always clear previous cycle's fallback target so learned Stage 1 + scripted Stage 2 can NEVER reuse it!
+                clear_t = getattr(self.fallback_runner, "clear_target", None)
+                if callable(clear_t):
+                    clear_t()
 
                 needed = self.kit.needed_colors()
                 target_color = needed[0] if needed else None
@@ -1365,7 +1491,7 @@ class KittingOrchestrator:
                 if not s1.ok:
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=False)
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
                         self._set_state(Stage.STOPPED, f"Stopped ({s1.reason})", "", "")
                         return
                     if "empty_survey" in s1.reason or s1.error_kind == "empty_survey":
@@ -1375,8 +1501,17 @@ class KittingOrchestrator:
                             self._set_state(Stage.STOPPED, "Ended try: 2 consecutive surveys with no candidate.", "", "")
                             return
                         continue
-                    if s1.error_kind == "protective_stop" and self._recover_protective_stop(s1.reason):
-                        continue
+                    if s1.error_kind == "protective_stop":
+                        if self._recover_protective_stop(s1.reason):
+                            if self.auto_recover_protective_stop:
+                                continue
+                            self._set_state(
+                                Stage.STOPPED,
+                                "Recovered & homed after protective stop — click Start to resume",
+                                "",
+                                "",
+                            )
+                            return
                     self._set_state(Stage.ERROR, f"Stage 1 failed: {s1.reason}", "", "")
                     return
                 empty_surveys = 0
@@ -1436,15 +1571,29 @@ class KittingOrchestrator:
                 # Stage 2: KIT / REJECT / FLIP
                 assert action.prompt is not None
                 s2_start = self.recorder.mark_skill_start() if self.recorder else 0.0
-                s2 = self._run_stage2_with_fallback(action.prompt, action.decision, cycle)
+                s2 = self._run_stage2_with_fallback(
+                    action.prompt, action.decision, cycle, expected_color=verdict.normalized_color()
+                )
                 if not s2.ok:
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=False)
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
                         self._set_state(Stage.STOPPED, f"Stopped ({s2.reason})", "", "")
                         return
-                    if s2.error_kind in ("gripper_fault", "protective_stop"):
-                        continue
+                    if s2.error_kind == "protective_stop":
+                        if self._recover_protective_stop(s2.reason):
+                            if self.auto_recover_protective_stop:
+                                continue
+                            self._set_state(
+                                Stage.STOPPED,
+                                "Recovered & homed after protective stop — click Start to resume",
+                                "",
+                                "",
+                            )
+                            return
+                    if s2.error_kind == "gripper_fault":
+                        self._set_state(Stage.ERROR, f"Stage 2 gripper fault (moved to safe pose): {s2.reason}", "", "")
+                        return
                     self._set_state(Stage.ERROR, f"Stage 2 failed: {s2.reason}", "", "")
                     return
 
