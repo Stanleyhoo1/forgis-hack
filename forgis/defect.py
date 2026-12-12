@@ -73,14 +73,15 @@ NORM_STD_FLOOR = 8.0  # grey levels: a near-uniform (closed) face isn't blown up
 # ----- segmentation ------------------------------------------------------------------------------------------------
 
 def colour_masks(bgr: np.ndarray) -> dict[str, np.ndarray]:
-    """Per-colour boolean masks, the same HSV thresholds as forgis.fallback_pick.detect_blocks."""
+    """Per-colour boolean masks: forgis.fallback_pick.detect_blocks' HSV thresholds, beige slightly wider."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     glare = (v > 248) & (s < 25)
     return {
         "blue": (h >= 92) & (h <= 138) & (s >= 55) & (v >= 35) & ~glare,
         "black": (v <= 68) & (s <= 120) & ~glare,
-        "beige": (h >= 10) & (h <= 38) & (s >= 22) & (s <= 135) & (v >= 115) & (v <= 246) & ~glare,
+        # beige slightly wider than detect_blocks (h 10-38, s <= 135, v <= 246): a lit closed face reaches v ~250
+        "beige": (h >= 8) & (h <= 40) & (s >= 22) & (s <= 140) & (v >= 115) & (v <= 250) & ~glare,
     }
 
 
@@ -109,8 +110,10 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
     best: tuple[float, str, np.ndarray] | None = None
     for color, m in masks.items():
         mu8 = m.astype(np.uint8) * 255
-        mu8 = cv2.morphologyEx(mu8, cv2.MORPH_OPEN, kernel)
+        # CLOSE before OPEN: the beige WTN 4's open face is thin walls + metal + gaps, and opening first shreds it
+        # below min_area (0/5 beige found on the cell, 2026-12-12; 36/36 shots right with this order)
         mu8 = cv2.morphologyEx(mu8, cv2.MORPH_CLOSE, kernel)
+        mu8 = cv2.morphologyEx(mu8, cv2.MORPH_OPEN, kernel)
         contours, _ = cv2.findContours(mu8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
