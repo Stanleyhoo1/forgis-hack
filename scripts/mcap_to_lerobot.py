@@ -143,9 +143,6 @@ def patch_corrupt(frames: list[bytes]) -> tuple[list[bytes], int]:
 def encode(frames: list[bytes], path: Path, fps: float, flip: bool) -> None:
     """JPEG frames to an h264 mp4 (yuv420p), turned 180 degrees when flip."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    frames, bad = patch_corrupt(frames)
-    if bad:
-        print(f"{path}: replaced {bad} corrupt frame(s) with neighbours")
     cmd = ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", f"{fps:g}", "-c:v", "mjpeg",
            "-i", "-"]
     if flip:
@@ -185,6 +182,9 @@ class Writer:
         index, n, task_index = len(self.episodes), len(state), self.task(text)
         chunk = index // CHUNK
         for cam, jpegs in frames.items():
+            jpegs, bad = patch_corrupt(jpegs)
+            if bad:
+                print(f"{source} {cam}: replaced {bad} corrupt frame(s) with neighbours")
             self.cameras.setdefault(cam, image_shape(jpegs[0]))
             key = f"observation.images.{cam}"
             encode(jpegs, self.out / f"videos/chunk-{chunk:03d}/{key}/episode_{index:06d}.mp4", fps, cam in self.flip)
