@@ -11,7 +11,15 @@ set -euo pipefail
 EPISODES=${1:?episodes folder}; DATASET=${2:?dataset folder}; OUT=${3:?output folder}; shift 3
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 GR00T_DIR=${GR00T_DIR:?set GR00T_DIR to your Isaac-GR00T checkout}
-PY=${PY:-$( [ -x "$REPO/.venv/bin/python" ] && echo "$REPO/.venv/bin/python" || echo python3 )}
+if [ -z "${PY:-}" ]; then
+  PY=python3
+  [ -n "${VIRTUAL_ENV:-}" ] && PY="$VIRTUAL_ENV/bin/python"
+  if [ -z "${VIRTUAL_ENV:-}" ]; then
+    for cfg in "$REPO"/.venv/pyvenv.cfg "$REPO"/*/pyvenv.cfg "$REPO"/.*/pyvenv.cfg; do
+      [ -x "$(dirname "$cfg")/bin/python" ] && { PY="$(dirname "$cfg")/bin/python"; break; }
+    done
+  fi
+fi
 CONFIG="$REPO/config/groot/ur12e_config.py"
 DATASET=$(realpath -m "$DATASET"); OUT=$(realpath -m "$OUT")
 
