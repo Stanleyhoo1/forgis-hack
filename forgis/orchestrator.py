@@ -1203,6 +1203,7 @@ class KittingOrchestrator:
         protective_wait_s: float = 5.6,
         auto_recover_protective_stop: bool = False,
         inspect_log_dir: Path | str | None = "data/inspect",
+        hover_only: bool = False,
     ) -> None:
         if stage1_mode not in VALID_STAGE_MODES or stage2_mode not in VALID_STAGE_MODES:
             raise ValueError(f"stage modes must be in {VALID_STAGE_MODES}")
@@ -1228,6 +1229,7 @@ class KittingOrchestrator:
         self.protective_wait_s = float(protective_wait_s)
         self.auto_recover_protective_stop = bool(auto_recover_protective_stop)
         self.inspect_log_dir = Path(inspect_log_dir) if inspect_log_dir else None
+        self.hover_only = bool(hover_only)
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1632,6 +1634,9 @@ class KittingOrchestrator:
                     clear_t()
 
                 needed = self.kit.needed_colors()
+                if self.hover_only and len(needed) > 1:
+                    shift = (cycle - 1) % len(needed)
+                    needed = needed[shift:] + needed[:shift]
                 target_color = needed[0] if needed else None
                 s1_prompt = stage1_prompt(target_color, color_conditioned=self.color_conditioned_stage1)
 
@@ -1702,7 +1707,7 @@ class KittingOrchestrator:
                         self._last_action = action.to_dict()
                         if inspect_jpeg:
                             self._last_inspect_jpeg = inspect_jpeg
-                    if action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
+                    if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
                         self._log_recovery("second_look", action.reason)
                         attempt += 1
                         continue
@@ -1711,6 +1716,34 @@ class KittingOrchestrator:
                 assert verdict is not None and action is not None
                 if self.recorder is not None:
                     self.recorder.log_skill("approach_inspect", stage=1, start_s=s1_start, prompt=s1_prompt)
+
+                if self.hover_only:
+                    hover_action = RouteAction(
+                        decision=RouteDecision.SKIP,
+                        reason="hover_only",
+                        prompt=None,
+                        color=verdict.normalized_color(),
+                    )
+                    with self._lock:
+                        self._last_action = hover_action.to_dict()
+                        ev = self.kit.record_outcome(
+                            verdict,
+                            hover_action,
+                            grasp_ok=None,
+                            grasp_note="hover_only (stage 2 skipped)",
+                            placed_ok=True,
+                            has_crop=bool(inspect_jpeg),
+                        )
+                        if inspect_jpeg:
+                            self._block_crops[ev.seq] = inspect_jpeg
+                    if self.recorder is not None:
+                        self.recorder.end_cycle(success=True)
+                    self._set_state(
+                        Stage.VERIFYING,
+                        f"Cycle {cycle}/{self.max_cycles}: hover_only saved close-up (stage 2 skipped)",
+                        "",
+                    )
+                    continue
 
                 if action.decision == RouteDecision.SKIP:
                     with self._lock:
@@ -1817,6 +1850,12 @@ class KittingOrchestrator:
                         f"KIT COMPLETE ({self.kit.placed_total()}/{self.kit.instruction.total})! "
                         f"Rejected {self.kit.rejected}, skipped {self.kit.skipped}, recoveries {self._recoveries}."
                     )
+                elif self.hover_only:
+                    self._stage = Stage.STOPPED
+                    self._active_prompt = ""
+                    self._status_message = (
+                        f"Hover-only capture complete ({self.max_cycles} cycles; stage 2 skipped)."
+                    )
                 else:
                     self._stage = Stage.STOPPED
                     self._active_prompt = ""
@@ -1881,6 +1920,7 @@ class KittingOrchestrator:
                 "stage": self._stage.value,
                 "stage1_mode": self.stage1_mode,
                 "stage2_mode": self.stage2_mode,
+                "hover_only": self.hover_only,
                 "active_stage_source": self._active_stage_source,
                 "color_conditioned_stage1": self.color_conditioned_stage1,
                 "running": self.is_running(),

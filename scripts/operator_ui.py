@@ -53,6 +53,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--groot-jpeg", type=int, default=90, help="JPEG quality for GR00T transport (0 = raw, default 90)")
     ap.add_argument("--no-parallel-cams", action="store_true", help="fetch cam1/cam2 sequentially on one Cell handle")
     ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
+    ap.add_argument(
+        "--hover-only",
+        action="store_true",
+        help="run Stage 1 hover + inspection + image logging only (skip Stage 2 grasp/place)",
+    )
     ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
     ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
     ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
@@ -105,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode})"
+        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode})" + (", HOVER-ONLY" if args.hover_only else "")
     else:
         learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
         fallback_runner = learned_runner
@@ -121,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode})"
+        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode})" + (", HOVER-ONLY" if args.hover_only else "")
 
     orch = KittingOrchestrator(
         runner=learned_runner,
@@ -135,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         recorder=recorder,
         data_engine_mode=args.record,
         pipeline_status_path=args.pipeline_status or None,
+        hover_only=args.hover_only,
     )
     server, _ = start_server(orch, host=args.host, port=args.port)
     actual_port = server.server_address[1]

@@ -2042,6 +2042,133 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertIn("unwind wrist_3", r2.reason)
         self.assertFalse(c_wound.moved)
 
+    def test_hover_only_runs_stage1_and_saves_images_never_calls_stage2(self) -> None:
+        from forgis.orchestrator import StageResult
+
+        class _HoverLiveLikeRunner:
+            """Live-like runner (dry_run_motions=False) so PR #26 _save_inspect_image writes to disk."""
+
+            dry_run_motions = False
+
+            def __init__(self, *, stop_after: int | None = None, orch_ref=None) -> None:
+                self.stage1_calls: list[tuple[str, list[str]]] = []
+                self.inspect_calls: int = 0
+                self.stage2_calls: int = 0
+                self.stop_after = stop_after
+                self.orch_ref = orch_ref
+                self._target_candidate = None
+
+            def telemetry(self) -> RobotTelemetry:
+                return RobotTelemetry(connected=True, mode="ready")
+
+            def capture_frame(self, _camera: str, flip_180: bool = False) -> bytes | None:
+                return None
+
+            def go_home(self) -> str:
+                return "homed"
+
+            def lift_straight_up(self, _z: float = 0.25) -> str:
+                return "lifted"
+
+            def soft_stop(self) -> str:
+                return "soft_stopped"
+
+            def emergency_stop(self) -> str:
+                return "estopped"
+
+            def run_stage1(self, prompt: str, stop_event: threading.Event, needed_colors=()) -> StageResult:
+                self.stage1_calls.append((prompt, list(needed_colors)))
+                col = needed_colors[0] if needed_colors else "blue"
+                self._target_candidate = BlockDetection(col, 512.0, 384.0, 1200.0, 0.0, (480, 350, 64, 68))
+                return StageResult(ok=True, reason="hovered")
+
+            def hold_and_inspect(self, stop_event: threading.Event, inspect_fn):
+                self.inspect_calls += 1
+                jpeg = b"\xff\xd8\xffhover_test_jpeg\xff\xd9"
+                verdict = inspect_fn(jpeg)
+                if self.stop_after is not None and self.inspect_calls >= self.stop_after and self.orch_ref:
+                    self.orch_ref[0].stop()
+                return verdict, jpeg
+
+            def run_stage2(self, *_a, **_kw) -> StageResult:
+                self.stage2_calls += 1
+                raise AssertionError("run_stage2 must NEVER be called in hover_only mode")
+
+        class _GoodOpenInspector:
+            def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", True, 0.97, face="open", outline_ok=True)
+
+        # 1. Runs exactly max_cycles=3, rotates requested needed_colors, saves 3 hover JPEGs, NEVER calls stage2
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            (log_dir / "label.txt").write_text("good\n", encoding="utf-8")
+            runner = _HoverLiveLikeRunner()
+            orch = KittingOrchestrator(
+                runner=runner,
+                fallback_runner=runner,
+                inspector=_GoodOpenInspector(),
+                instruction="2 blue, 2 black, 1 beige",
+                max_cycles=3,
+                inspect_log_dir=log_dir,
+                hover_only=True,
+            )
+            self.assertTrue(orch.snapshot()["hover_only"])
+            orch.start()
+            orch.wait(timeout=5.0)
+
+            self.assertEqual(len(runner.stage1_calls), 3)
+            self.assertEqual(runner.inspect_calls, 3)
+            self.assertEqual(runner.stage2_calls, 0)
+            # Needed colours rotated cleanly across cycles so all requested colours get surveyed
+            first_colors = [cols[0] for _, cols in runner.stage1_calls]
+            self.assertEqual(len(set(first_colors)), 3)
+
+            # Kit quotas remain untouched; every cycle logged as SKIP with reason "hover_only"
+            st = orch.snapshot()
+            self.assertEqual(st["stage"], "stopped")
+            self.assertEqual(st["kit"]["placed_total"], 0)
+            self.assertEqual(st["kit"]["skipped"], 3)
+            self.assertEqual(len(st["kit"]["history"]), 3)
+            for ev in st["kit"]["history"]:
+                self.assertEqual(ev["decision"], "skip")
+                self.assertEqual(ev["reason"], "hover_only")
+
+            # PR #26 hover images + index.jsonl saved on disk for all 3 cycles
+            jpgs = sorted(log_dir.rglob("*.jpg"))
+            self.assertEqual(len(jpgs), 3)
+            idx_lines = (jpgs[0].parent / "index.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(idx_lines), 3)
+            self.assertEqual(json.loads(idx_lines[0])["label"], "good")
+
+        # 2. Respects stop_event cleanly mid-run (aborts after 1 cycle out of max_cycles=5)
+        with tempfile.TemporaryDirectory() as td:
+            orch_ref: list[KittingOrchestrator] = []
+            runner_stop = _HoverLiveLikeRunner(stop_after=1, orch_ref=orch_ref)
+            orch_stop = KittingOrchestrator(
+                runner=runner_stop,
+                fallback_runner=runner_stop,
+                inspector=_GoodOpenInspector(),
+                max_cycles=5,
+                inspect_log_dir=Path(td),
+                hover_only=True,
+            )
+            orch_ref.append(orch_stop)
+            orch_stop.start()
+            orch_stop.wait(timeout=5.0)
+            self.assertEqual(len(runner_stop.stage1_calls), 1)
+            self.assertEqual(runner_stop.stage2_calls, 0)
+
+        # 3. scripts/operator_ui.py exposes --hover-only CLI flag cleanly
+        import subprocess, sys
+
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts" / "operator_ui.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--hover-only", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
