@@ -1,0 +1,26 @@
+# Operator console (http://localhost:8080/) and presenter view (http://localhost:8080/present). See docker/README.md.
+#   docker compose up --build                                   # dry run: simulated arm and cameras
+#   UI_ARGS="--fallback" docker compose up --build              # live cell, both stages scripted (after the safety review)
+services:
+  ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: forgis-ui
+    command: ${UI_ARGS:---dry-run}
+    # Only what the UI needs from .env (not the Discord token); compose reads .env for these.
+    environment:
+      CELL_HOST: ${CELL_HOST:-}
+      CELL_PORT: ${CELL_PORT:-5560}
+      CELL_TOKEN: ${CELL_TOKEN:-}
+      GROOT_API_TOKEN: ${GROOT_API_TOKEN:-}
+    # The console can start the arm and has no login: by default only this laptop can open it.
+    # UI_BIND=0.0.0.0 shares it on the network (e.g. a second laptop driving the projector).
+    ports:
+      - "${UI_BIND:-127.0.0.1}:${UI_PORT:-8080}:8080"
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    # SIGINT makes operator_ui.py trigger its E-STOP before exiting (set in the Dockerfile too).
+    stop_signal: SIGINT
+    stop_grace_period: 10s
