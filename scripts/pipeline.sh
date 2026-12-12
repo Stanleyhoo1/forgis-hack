@@ -82,6 +82,11 @@ CURRENT=3; if ! skip 3 && [ -n "${FLORA_DIR:-}" ]; then
 fi
 cat "$WORK/heldout.txt" >> "$WORK/exclude.txt"
 
+# the training set, also what Cosmos Transfer augments
+CURRENT=2
+"${CONVERT[@]}" "$EPISODES" --out "$WORK/dataset" --exclude "$WORK/exclude.txt"
+[ -d "$FLORA/captions" ] && "$PY" "$REPO/scripts/flora_steps.py" captions "$FLORA" "$WORK/dataset"
+
 CURRENT=4; if ! skip 4 && [ -n "${TRANSFER_CMD:-}" ]; then
   step 4 transfer
   $TRANSFER_CMD "$WORK"
@@ -89,8 +94,6 @@ fi
 
 CURRENT=6
 step 6 train
-"${CONVERT[@]}" "$EPISODES" --out "$WORK/dataset" --exclude "$WORK/exclude.txt"
-[ -d "$FLORA/captions" ] && "$PY" "$REPO/scripts/flora_steps.py" captions "$FLORA" "$WORK/dataset"
 DATASETS="$WORK/dataset"
 CURRENT=5; if ! skip 5 && [ -n "${SIM_DATASET:-}" ] && [ -d "$SIM_DATASET" ]; then DATASETS="$DATASETS:$(realpath "$SIM_DATASET")"; fi
 if [ -n "${TRANSFER_DATASET:-}" ] && [ -d "$TRANSFER_DATASET" ]; then DATASETS="$DATASETS:$(realpath "$TRANSFER_DATASET")"; fi
