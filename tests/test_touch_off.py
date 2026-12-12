@@ -237,7 +237,12 @@ class TouchOffCase(unittest.TestCase):
         self.floor_p = self.tmp / "config" / "floor.json"
         self.grip_p = self.tmp / "config" / "gripper.json"
         self.poses_p = self.tmp / "config" / "poses.json"
-        self.poses_p.write_text((ROOT / "config" / "poses.json").read_text(encoding="utf-8"), encoding="utf-8")
+        # A fixed poses file, not a copy of the live config/poses.json: the live one changes whenever a real pose is
+        # saved on the cell, and these tests assume only "home" at HOME_DEG.
+        live_about = json.loads((ROOT / "config" / "poses.json").read_text(encoding="utf-8"))["_about"]
+        self.poses_p.write_text(json.dumps({"_about": live_about,
+                                            "home": {"joints_deg": HOME_DEG, "note": "test fixture"}}, indent=2) + "\n",
+                                encoding="utf-8")
         for target, name, value in ((t, "FLOOR", self.floor_p), (t, "GRIPPER", self.grip_p), (t, "ROOT", self.tmp),
                                     (cellmod, "POSES", self.poses_p)):
             p = mock.patch.object(target, name, value)
