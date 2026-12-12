@@ -203,7 +203,7 @@ def test_skill_log_commands_and_prompts(tmp_path, monkeypatch):
     two = pd.read_parquet(out / "data/chunk-000/episode_000001.parquet")
     assert len(one) == 29 - 15  # first second skipped; the last stage-1 action is before the stage-2 stamp
     actions = np.stack(two["action"].to_numpy())
-    t = 2.0 + np.arange(len(two)) / FPS + 1 / FPS  # each row's action time, from the episode's first step
+    t = (29 + np.arange(len(two))) / FPS + 1 / FPS  # each row's action time, from the episode's first step
     assert np.all(actions[t >= 3.0, 6] == 1.0)  # commanded close carried forward
     near = (t >= 2.5) & (t - 2.5 <= 0.1)
     assert near.any() and np.allclose(actions[near, :6], servo_q)
