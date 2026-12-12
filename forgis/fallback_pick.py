@@ -66,10 +66,24 @@ DEFAULT_JOINT_ACCEL = 1.2    # rad/s^2
 DEFAULT_SETTLE_S = 0.4
 
 # PLAN.md §5.3 staging-pad tilt-release flip defaults & hard bounds
-FLIP_TILT_MIN_DEG = 95.0
-FLIP_TILT_MAX_DEG = 115.0
-DEFAULT_FLIP_TILT_DEG = 105.0
+FLIP_TILT_MIN_DEG = 85.0
+FLIP_TILT_MAX_DEG = 125.0
+DEFAULT_FLIP_TILT_DEG = 115.0
 DEFAULT_FLIP_RELEASE_HEIGHT_M = 0.015  # 1.5 cm above staging pad (within 1-2 cm spec)
+DEFAULT_REAL_STAGING_ABOVE_XY_M = (0.5389, 0.3398)  # PR #30 config/poses.json staging_above TCP XY
+DEFAULT_REAL_STAGING_PAD_XY_M = (0.561, 0.343)      # Measured staging pad centre (m, base frame)
+DEFAULT_REJECT_BOX_XY_M = (0.5433, 0.5781)          # Blue reject box / reject_above TCP XY (tilt away from this!)
+
+# Rigid TCP-frame upper hardware offsets matching forgis/fk.py (protecting cam2, wrist_3/flange, and wrist_2
+# even when plan_tilt_release_flip is invoked without 6-DOF joint state).
+_DEFAULT_CAM2_IN_TCP_M = (0.00089, -0.05381, -0.16355)  # config/calibration/cam2.json tcp_T_camera[:3, 3]
+_WRIST3_ALONG_TOOL_Z_FROM_TCP_M = -_tool.TCP_FROM_TOOL0_M           # -0.240 m from TCP to flange/wrist_3
+_WRIST2_ALONG_TOOL_Z_FROM_TCP_M = -(_tool.TCP_FROM_TOOL0_M + 0.1156)  # -0.3556 m from TCP to wrist_2 on UR12e_2
+_ARM_LINK_RADIUS_M = 0.060
+_ARM_EXTRA_FLOOR_MARGIN_M = 0.015     # +0.005 min_floor_clearance_m => 0.020 m (forgis.fk.ARM_FLOOR_MARGIN_M)
+_CAMERA_RADIUS_M = 0.035
+_CAMERA_EXTRA_FLOOR_MARGIN_M = 0.010  # +0.005 min_floor_clearance_m => 0.015 m (forgis.fk.CAMERA_FLOOR_MARGIN_M)
+_BODY_EXTRA_FLOOR_MARGIN_M = 0.015    # +0.005 min_floor_clearance_m => 0.020 m (forgis.fk.GRIPPER_BODY_FLOOR_MARGIN_M)
 
 # Flat-lying terminal block widths (mm, measured on real RS PRO 878-7496 & Wieland WTN 4 blocks).
 FLAT_GRASP_WIDTH_RS_PRO_MM = 46.5   # RS PRO 878-7496 (blue, black)
@@ -773,8 +787,40 @@ def rotmat_to_quat_xyzw(R: np.ndarray) -> list[float]:
     return [float(q[0]), float(q[1]), float(q[2]), float(q[3])]
 
 
-def _min_tool_z_offset_from_tcp(R: np.ndarray, *, check_gripper_body: bool = True) -> float:
-    """Lowest z offset relative to TCP across pink fingertips and (when check_gripper_body) upper gripper hardware."""
+def _min_pad_contact_z_offset_from_tcp(R: np.ndarray) -> float:
+    """Lowest z offset relative to TCP across parts directly over the pad (TCP, pink fingertips, aluminium blocks)."""
+    tool_x = R[:, 0]
+    tool_y = R[:, 1]
+    tool_z = R[:, 2]
+    tips_z_off = FINGERTIP_BELOW_TCP_M * float(tool_z[2])
+    tip_side_drop = (
+        (_tool.PINK_DEPTH_M / 2.0) * abs(float(tool_y[2]))
+        + _tool.PINK_TIP_OUTER_M * abs(float(tool_x[2]))
+    )
+    block_along_z = _tool.FINGER_BLOCK_BOTTOM_FROM_TOOL0_M - _tool.TCP_FROM_TOOL0_M
+    block_z_off = block_along_z * float(tool_z[2])
+    block_drop = (
+        _tool.FINGERS_HALF_WIDTH_M * abs(float(tool_y[2]))
+        + _tool.FINGER_BLOCK_OUTER_M * abs(float(tool_x[2]))
+    )
+    return min(0.0, tips_z_off, tips_z_off - tip_side_drop, block_z_off - block_drop)
+
+
+def _min_tool_z_offset_from_tcp(
+    R: np.ndarray,
+    *,
+    check_gripper_body: bool = True,
+    include_wrist_and_camera: bool = True,
+    tcp_T_camera: np.ndarray | None = None,
+) -> float:
+    """Lowest z offset relative to TCP across pink fingertips and (when check_gripper_body) upper gripper/wrist hardware.
+
+    When `check_gripper_body=True` and `include_wrist_and_camera=True` (defaults), accounts for:
+      - pink fingertips & aluminium finger blocks
+      - 2F-140 gripper body (+ extra margin to match forgis.fk.GRIPPER_BODY_FLOOR_MARGIN_M = 20 mm)
+      - cam2 wrist camera in rigid TCP frame (+ extra margin to match forgis.fk.CAMERA_FLOOR_MARGIN_M = 15 mm)
+      - flange / wrist_3 and wrist_2 housings along -tool_z (+ extra margin to match forgis.fk.ARM_FLOOR_MARGIN_M = 20 mm)
+    """
     tool_x = R[:, 0]
     tool_y = R[:, 1]
     tool_z = R[:, 2]
@@ -785,26 +831,30 @@ def _min_tool_z_offset_from_tcp(R: np.ndarray, *, check_gripper_body: bool = Tru
     )
     lowest = min(0.0, tips_z_off, tips_z_off - tip_side_drop)
     if check_gripper_body:
-        block_along_z = _tool.FINGER_BLOCK_BOTTOM_FROM_TOOL0_M - _tool.TCP_FROM_TOOL0_M
-        block_z_off = block_along_z * float(tool_z[2])
-        block_drop = (
-            _tool.FINGERS_HALF_WIDTH_M * abs(float(tool_y[2]))
-            + _tool.FINGER_BLOCK_OUTER_M * abs(float(tool_x[2]))
-        )
-        lowest = min(lowest, block_z_off - block_drop)
+        lowest = min(lowest, _min_pad_contact_z_offset_from_tcp(R))
 
         body_bottom_from_tool0 = _tool.FINGERTIP_FROM_TOOL0_M - _tool.TOOL_PARTS[-1][0]
         body_radius = _tool.TOOL_PARTS[-1][1]
         body_along_z = body_bottom_from_tool0 - _tool.TCP_FROM_TOOL0_M
         body_z_off = body_along_z * float(tool_z[2])
         body_ring_drop = body_radius * math.hypot(float(tool_x[2]), float(tool_y[2]))
-        lowest = min(lowest, body_z_off - body_ring_drop)
+        lowest = min(lowest, body_z_off - body_ring_drop - _BODY_EXTRA_FLOOR_MARGIN_M)
+
+        if include_wrist_and_camera:
+            if tcp_T_camera is not None and np.asarray(tcp_T_camera).shape == (4, 4):
+                p_cam = np.asarray(tcp_T_camera[:3, 3], dtype=np.float64)
+            else:
+                p_cam = np.asarray(_DEFAULT_CAM2_IN_TCP_M, dtype=np.float64)
+            cam_z_off = float((R @ p_cam)[2]) - _CAMERA_RADIUS_M - _CAMERA_EXTRA_FLOOR_MARGIN_M
+            w3_z_off = _WRIST3_ALONG_TOOL_Z_FROM_TCP_M * float(tool_z[2]) - _ARM_LINK_RADIUS_M - _ARM_EXTRA_FLOOR_MARGIN_M
+            w2_z_off = _WRIST2_ALONG_TOOL_Z_FROM_TCP_M * float(tool_z[2]) - _ARM_LINK_RADIUS_M - _ARM_EXTRA_FLOOR_MARGIN_M
+            lowest = min(lowest, cam_z_off, w3_z_off, w2_z_off)
     return lowest
 
 
 @dataclass(frozen=True)
 class TiltFlipWaypoint:
-    """One validated Cartesian waypoint in a staging-pad 100-110 deg tilt-release flip."""
+    """One validated Cartesian waypoint in a staging-pad 85-125 deg tilt-release flip."""
 
     name: str
     xyz: tuple[float, float, float]
@@ -1124,6 +1174,9 @@ class FallbackPolicyRunner:
         flip_release_height_m: float = DEFAULT_FLIP_RELEASE_HEIGHT_M,
         staging_pad_height_m: float = 0.0,
         flip_check_gripper_body: bool = True,
+        staging_pad_xy: Sequence[float] | None = None,
+        staging_pad_overhang_clear: bool = False,
+        flip_avoid_xy: Sequence[float] | None = None,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -1181,6 +1234,21 @@ class FallbackPolicyRunner:
         self.flip_release_height_m = float(flip_release_height_m)
         self.staging_pad_height_m = max(0.0, float(staging_pad_height_m))
         self.flip_check_gripper_body = bool(flip_check_gripper_body)
+        if staging_pad_xy is not None:
+            pxy = tuple(float(v) for v in staging_pad_xy)
+            if len(pxy) != 2 or not all(math.isfinite(v) for v in pxy):
+                raise ValueError(f"staging_pad_xy must be 2 finite coordinates (x, y), got {staging_pad_xy!r}")
+            self.staging_pad_xy: tuple[float, float] | None = pxy
+        else:
+            self.staging_pad_xy = None
+        self.staging_pad_overhang_clear = bool(staging_pad_overhang_clear)
+        if flip_avoid_xy is not None:
+            axy = tuple(float(v) for v in flip_avoid_xy)
+            if len(axy) != 2 or not all(math.isfinite(v) for v in axy):
+                raise ValueError(f"flip_avoid_xy must be 2 finite coordinates (x, y), got {flip_avoid_xy!r}")
+            self.flip_avoid_xy: tuple[float, float] | None = axy
+        else:
+            self.flip_avoid_xy = None
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
         self._prev_detections: list[BlockDetection] | None = None
@@ -1613,6 +1681,27 @@ class FallbackPolicyRunner:
         """Top surface z (m) of the staging pad in robot base frame."""
         return float(self.floor.table_z_m) + self.staging_pad_height_m
 
+    def staging_pad_release_xy(self, staging_tcp: Sequence[float]) -> tuple[float, float]:
+        """Target XY (m) over the staging pad centre (defaults to real pad (0.561, 0.343) near real staging_above)."""
+        if self.staging_pad_xy is not None:
+            return self.staging_pad_xy
+        sx, sy = float(staging_tcp[0]), float(staging_tcp[1])
+        if math.hypot(sx - DEFAULT_REAL_STAGING_ABOVE_XY_M[0], sy - DEFAULT_REAL_STAGING_ABOVE_XY_M[1]) <= 0.06:
+            return DEFAULT_REAL_STAGING_PAD_XY_M
+        return (sx, sy)
+
+    def _resolve_flip_avoid_xy(self, rx: float, ry: float, avoid_xy: Sequence[float] | None = None) -> tuple[float, float] | None:
+        """Obstacle/reject-box XY to tilt away from (auto-uses real blue reject box when near it)."""
+        src = avoid_xy if avoid_xy is not None else self.flip_avoid_xy
+        if src is not None:
+            axy = tuple(float(v) for v in src)
+            if len(axy) != 2 or not all(math.isfinite(v) for v in axy):
+                raise ValueError(f"avoid_xy must be 2 finite coordinates (x, y), got {src!r}")
+            return axy
+        if math.hypot(rx - DEFAULT_REJECT_BOX_XY_M[0], ry - DEFAULT_REJECT_BOX_XY_M[1]) <= 0.35:
+            return DEFAULT_REJECT_BOX_XY_M
+        return None
+
     def safe_staging_grasp_z_m(
         self,
         x: float = 0.0,
@@ -1637,23 +1726,29 @@ class FallbackPolicyRunner:
         release_height_m: float | None = None,
         pad_z_m: float | None = None,
         check_gripper_body: bool | None = None,
+        pad_overhang_clear: bool | None = None,
+        release_xy: Sequence[float] | None = None,
+        avoid_xy: Sequence[float] | None = None,
         q_start: Sequence[float] | None = None,
         tilt_sign: int | None = None,
+        require_fk: bool = False,
     ) -> list[TiltFlipWaypoint]:
-        """Plan validated 100-110 deg tilt-release flip waypoints over `staging_tcp` (PLAN.md §5.3).
+        """Plan validated 85-125 deg (default 115 deg) tilt-release flip waypoints over the staging pad (PLAN.md §5.3).
 
-        Tilts the wrist around gripper `tool_x` (jaws stay horizontal so opening releases sideways rather than
-        driving a finger into the pad), lowers over the staging pad, opens to tip the block onto its opposite
-        face, retracts straight up, and restores vertical hover orientation for cam2 post-flip inspection.
+        Tilts the wrist around horizontal gripper `tool_x` (jaws stay horizontal so opening releases sideways rather
+        than driving a finger into the pad), lowers over the staging pad centre, opens to tip the block onto its
+        opposite face, retracts straight up, and restores vertical hover orientation for cam2 post-flip inspection.
 
         Strictly validates:
-          - `flip_tilt_deg` in [95.0, 115.0] deg
+          - `flip_tilt_deg` in [85.0, 125.0] deg
           - BOTH closed pink fingertips (`TCP + R @ [0, 0, FINGERTIP_BELOW_TCP_M]`) AND TCP >= `pad_z + min_floor_clearance_m`
-          - When `check_gripper_body=True` (default): pink finger sides, aluminium blocks, and 2F-140 body stay
-            >= `max(pad_z, floor_under) + min_floor_clearance_m` (never collides with staging pad or table)
-          - When `q_start` (real 6-joint state matching `staging_tcp`) is provided and `check_gripper_body=True`,
-            automatically selects a UR12e IK-reachable tilt direction (`tilt_sign` in {-1, +1}) and enforces exact
-            `forgis.fk` wrist/elbow/camera floor clearances so `wrist_2` and `cam2` never collide with the table/pad
+          - When `check_gripper_body=True` (default): aluminium finger blocks clear `pad_z + min_floor_clearance_m`, and
+            2F-140 body, cam2, wrist_3/flange, and wrist_2 stay clear of `surface_z` (or flat `table_z` when
+            `pad_overhang_clear=True` for raised-pedestal edge release) — EVEN when `q_start=None`!
+          - When `q_start` is provided or `require_fk=True` (live mode): fails closed if `q_start` is missing or
+            disagrees with `staging_tcp` by >= 5 cm, searches horizontal-jaw `(yaw_deg, sign)` tilt directions away
+            from `avoid_xy` (reject box), and verifies ALL 4 waypoints (and EVERY sampled joint row along descent `p2`
+            as well as `p1, p3, p4`) against exact UR12e IK + `forgis.fk` arm/wrist/camera/body/fingertip clearances
           - Every waypoint stays inside `self.workspace`
         """
         tcp_arr = [float(v) for v in staging_tcp]
@@ -1674,19 +1769,47 @@ class FallbackPolicyRunner:
         if not math.isfinite(pad_z):
             raise ValueError(f"pad_z_m must be finite, got {pad_z!r}")
         check_body = self.flip_check_gripper_body if check_gripper_body is None else bool(check_gripper_body)
+        overhang_clear = (
+            self.staging_pad_overhang_clear if pad_overhang_clear is None else bool(pad_overhang_clear)
+        )
         if tilt_sign is not None and int(tilt_sign) not in (-1, 1):
             raise ValueError(f"tilt_sign must be -1, +1, or None, got {tilt_sign!r}")
 
         sx, sy, sz = tcp_arr[0], tcp_arr[1], tcp_arr[2]
-        floor_here = self.floor_under_m(sx, sy)
+        if release_xy is not None:
+            rxy = tuple(float(v) for v in release_xy)
+            if len(rxy) != 2 or not all(math.isfinite(v) for v in rxy):
+                raise ValueError(f"release_xy must be 2 finite coordinates (x, y), got {release_xy!r}")
+            rx, ry = rxy
+        else:
+            rx, ry = self.staging_pad_release_xy(tcp_arr)
+
+        floor_here = self.floor_under_m(rx, ry)
         surface_z = max(pad_z, floor_here)
         min_pad_z = surface_z + self.min_floor_clearance_m
+        overhang_surface_z = floor_here if overhang_clear else surface_z
+        overhang_min_z = overhang_surface_z + self.min_floor_clearance_m
         desired_tips_z = surface_z + rel_h
+
+        avoid_pt = self._resolve_flip_avoid_xy(rx, ry, avoid_xy=avoid_xy)
+        v_to_avoid: np.ndarray | None = None
+        if avoid_pt is not None:
+            dv = np.array([avoid_pt[0] - rx, avoid_pt[1] - ry], dtype=np.float64)
+            dn = float(np.linalg.norm(dv))
+            if dn > 1e-6:
+                v_to_avoid = dv / dn
 
         R_vert = quat_xyzw_to_rotmat(*tcp_arr[3:7])
         q_vert = tuple(tcp_arr[3:7])
+        tcp_T_cam = getattr(self.calib, "tcp_T_camera", None)
 
-        def _geom_plan_for_sign(sign: int) -> tuple[np.ndarray, tuple[float, float, float, float], float, float]:
+        def _geom_plan_for(yaw_deg: float, sign: int) -> tuple[np.ndarray, tuple[float, float, float, float], float, float]:
+            yw = math.radians(float(yaw_deg))
+            Rz = np.array(
+                [[math.cos(yw), -math.sin(yw), 0.0], [math.sin(yw), math.cos(yw), 0.0], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            R_base_s = R_vert @ Rz
             th = math.radians(float(sign) * tilt)
             Rx = np.array(
                 [
@@ -1696,93 +1819,184 @@ class FallbackPolicyRunner:
                 ],
                 dtype=np.float64,
             )
-            R_tilted_s = R_vert @ Rx
+            R_tilted_s = R_base_s @ Rx
             q_tilted_s = tuple(rotmat_to_quat_xyzw(R_tilted_s))
 
             tips_z_off_tilted = FINGERTIP_BELOW_TCP_M * float(R_tilted_s[2, 2])
-            min_body_off_tilted = _min_tool_z_offset_from_tcp(R_tilted_s, check_gripper_body=check_body)
+            pad_contact_off = _min_pad_contact_z_offset_from_tcp(R_tilted_s) if check_body else min(0.0, tips_z_off_tilted)
+            min_body_off_tilted = _min_tool_z_offset_from_tcp(
+                R_tilted_s, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam
+            )
 
             rel_z = max(
                 self.workspace.z_min,
                 desired_tips_z - tips_z_off_tilted,
                 min_pad_z,
                 min_pad_z - tips_z_off_tilted,
-                min_pad_z - min_body_off_tilted,
+                min_pad_z - pad_contact_off,
+                overhang_min_z - min_body_off_tilted,
             )
 
             # Ensure transit/tilt height clears the entire 0 -> sign*tilt_deg wrist sweep.
-            worst_sweep_off = 0.0
+            worst_pad_off = 0.0
+            worst_body_off = 0.0
             for frac in np.linspace(0.0, 1.0, 19):
                 a = th * float(frac)
                 Rx_mid = np.array(
                     [[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]],
                     dtype=np.float64,
                 )
-                worst_sweep_off = min(
-                    worst_sweep_off,
-                    _min_tool_z_offset_from_tcp(R_vert @ Rx_mid, check_gripper_body=check_body),
+                R_mid = R_base_s @ Rx_mid
+                if check_body:
+                    worst_pad_off = min(worst_pad_off, _min_pad_contact_z_offset_from_tcp(R_mid))
+                worst_body_off = min(
+                    worst_body_off,
+                    _min_tool_z_offset_from_tcp(R_mid, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam),
                 )
             tr_z = max(
                 sz,
                 self._effective_transit_z_m(),
                 rel_z + 0.03,
-                min_pad_z - worst_sweep_off + 0.02,
+                min_pad_z - worst_pad_off + 0.02,
+                overhang_min_z - worst_body_off + 0.02,
             )
             return R_tilted_s, q_tilted_s, rel_z, tr_z
 
-        chosen_sign = -1 if tilt_sign is None else int(tilt_sign)
-        R_tilted, q_tilted, release_tcp_z, staging_transit_z = _geom_plan_for_sign(chosen_sign)
+        def _dot_avoid(R_c: np.ndarray) -> float:
+            if v_to_avoid is None:
+                return 0.0
+            tz_xy = np.array([float(R_c[0, 2]), float(R_c[1, 2])], dtype=np.float64)
+            n_xy = float(np.linalg.norm(tz_xy))
+            if n_xy < 1e-9:
+                return 0.0
+            return float(np.dot(tz_xy / n_xy, v_to_avoid))
 
-        # When real 6-DOF joint state matching `staging_tcp` is available (live UR12e_2), verify IK reachability
-        # and exact UR12e FK arm/wrist/camera clearances so wrist_1 never hits -180 deg and wrist_2/cam2 never hit table.
-        if (
-            check_body
-            and q_start is not None
-            and self.floor.has_table_z
-            and len(q_start) == 6
-            and all(math.isfinite(float(v)) for v in q_start)
-        ):
+        signs_to_try = (int(tilt_sign),) if tilt_sign is not None else (-1, 1)
+        yaws_to_try = (0.0,) if tilt_sign is not None else (0.0, 45.0, 60.0, 90.0, -45.0, -60.0, -90.0, 120.0, -120.0, 180.0)
+
+        # Pick initial pure-Cartesian orientation away from `avoid_xy` (never tilting toward reject box!)
+        R_tilted, q_tilted, release_tcp_z, staging_transit_z = _geom_plan_for(0.0, signs_to_try[0])
+        if v_to_avoid is not None:
+            best_geom: tuple[float, float, np.ndarray, tuple[float, float, float, float], float, float] | None = None
+            for yw_deg in yaws_to_try:
+                for sg in signs_to_try:
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for(yw_deg, sg)
+                    da = _dot_avoid(R_c)
+                    if da <= 0.25:
+                        cand_g = (da, abs(yw_deg), R_c, q_c, rel_c, tr_c)
+                        if best_geom is None or (cand_g[0], cand_g[1]) < (best_geom[0], best_geom[1]):
+                            best_geom = cand_g
+            if best_geom is not None:
+                _, _, R_tilted, q_tilted, release_tcp_z, staging_transit_z = best_geom
+
+        # Live UR12e IK + FK verification (mandatory when require_fk=True or q_start is provided with check_body=True).
+        if check_body and (require_fk or q_start is not None):
+            if q_start is None:
+                raise ValueError(
+                    "refused live tilt-release flip: cell.state() missing 6-DOF 'position' required for UR12e IK/FK verification"
+                )
+            if not self.floor.has_table_z:
+                raise ValueError(
+                    "refused tilt-release flip: floor.json missing measured table_z_m required for FK verification"
+                )
+            q_list = [float(v) for v in q_start]
+            if len(q_list) != 6 or not all(math.isfinite(v) for v in q_list):
+                raise ValueError(f"q_start must be 6 finite joint radians, got {q_start!r}")
+
             from forgis import fk
             from forgis.ik_move import plan_segmented_ik_path
 
-            q0_arr = np.asarray([float(v) for v in q_start], dtype=np.float64)
+            q0_arr = np.asarray(q_list, dtype=np.float64)
             T0_fk = fk.fk(q0_arr)
-            if float(np.linalg.norm(T0_fk[:3, 3] - np.array([sx, sy, sz], dtype=np.float64))) < 0.05:
-                fk_floor = self._fk_floor_arg()
-                eff_tip_floor = max(0.005, self.min_floor_clearance_m)
-                ws_x = (self.workspace.x_min, self.workspace.x_max)
-                signs_to_try = (int(tilt_sign),) if tilt_sign is not None else (-1, 1)
-                fk_ok = False
-                last_fk_err: Exception | None = None
+            fk_err_m = float(np.linalg.norm(T0_fk[:3, 3] - np.array([sx, sy, sz], dtype=np.float64)))
+            if fk_err_m >= 0.05:
+                raise ValueError(
+                    f"refused tilt-release flip: FK(q_start) disagrees with staging_tcp by {fk_err_m * 1000:.1f} mm (>= 50 mm)"
+                )
+
+            fk_floor = self._fk_floor_arg()
+            eff_tip_floor = max(0.005, self.min_floor_clearance_m)
+            ws_x = (min(self.workspace.x_min, -0.55), max(self.workspace.x_max, 0.90))
+            home_w3_deg = _load_home_wrist3_deg()
+
+            def _verify_path_links(plans: Sequence[Any]) -> str | None:
+                """Verify every sampled joint row across all 4 flip segments against pad, table, and avoid_xy clearances."""
+                for pl in plans:
+                    for row in pl.sampled_joints:
+                        pts = fk.link_points(np.asarray(row, dtype=np.float64))
+                        if float(pts["fingertips"][2]) < min_pad_z - 1e-4:
+                            return f"fingertips z={float(pts['fingertips'][2]):.4f} < pad {min_pad_z:.4f}"
+                        if float(pts["tcp"][2]) < min_pad_z - 1e-4:
+                            return f"tcp z={float(pts['tcp'][2]):.4f} < pad {min_pad_z:.4f}"
+                        for fb_key in ("finger_block_a", "finger_block_b"):
+                            if float(pts[fb_key][2]) < min_pad_z - 1e-4:
+                                return f"{fb_key} z={float(pts[fb_key][2]):.4f} < pad {min_pad_z:.4f}"
+                        if avoid_pt is not None:
+                            for arm_key in ("wrist_2", "wrist_3", "gripper_body"):
+                                d_av = math.hypot(
+                                    float(pts[arm_key][0]) - avoid_pt[0],
+                                    float(pts[arm_key][1]) - avoid_pt[1],
+                                )
+                                if d_av < 0.18:
+                                    return f"{arm_key} sweeps within {d_av * 100:.1f} cm of avoid_xy (< 18 cm)"
+                        # On raised wide pads (not overhang_clear), also verify upper arm/body/cam against pad surface
+                        if not overhang_clear and surface_z > floor_here + 1e-6:
+                            for ln in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
+                                if float(pts[ln][2]) - fk.ARM_LINK_RADIUS_M < surface_z + fk.ARM_FLOOR_MARGIN_M - 1e-4:
+                                    return f"{ln} below raised pad margin"
+                            if float(pts["camera"][2]) - fk.CAMERA_RADIUS_M < surface_z + fk.CAMERA_FLOOR_MARGIN_M - 1e-4:
+                                return "camera below raised pad margin"
+                            if (
+                                float(pts["gripper_body"][2]) - fk.GRIPPER_BODY_RADIUS_M
+                                < surface_z + fk.GRIPPER_BODY_FLOOR_MARGIN_M - 1e-4
+                            ):
+                                return "gripper_body below raised pad margin"
+                return None
+
+            best_fk: tuple[tuple[bool, float, float, float], np.ndarray, tuple[float, float, float, float], float, float] | None = None
+            last_fk_err: str = "no candidate orientation passed IK/FK"
+            for yw_deg in yaws_to_try:
                 for cand_sign in signs_to_try:
-                    R_c, q_c, rel_c, tr_c = _geom_plan_for_sign(cand_sign)
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for(yw_deg, cand_sign)
+                    da = _dot_avoid(R_c)
+                    if v_to_avoid is not None and da > 0.25:
+                        continue
                     try:
                         p_tilt = plan_segmented_ik_path(
                             q0_arr,
-                            [sx, sy, tr_c, *q_c],
+                            [rx, ry, tr_c, *q_c],
                             floor=fk_floor,
                             min_fingertip_floor_m=eff_tip_floor,
                             workspace_x_m=ws_x,
                         )
                     except Exception as exc:  # noqa: BLE001
-                        last_fk_err = exc
+                        last_fk_err = str(exc)
                         continue
 
                     q_tilted_tr = np.asarray(p_tilt.joint_waypoints[-1], dtype=np.float64)
                     pts_tr = fk.link_points(q_tilted_tr)
+                    if avoid_pt is not None:
+                        w2_dist_avoid = math.hypot(
+                            float(pts_tr["wrist_2"][0]) - avoid_pt[0],
+                            float(pts_tr["wrist_2"][1]) - avoid_pt[1],
+                        )
+                        if w2_dist_avoid < 0.18:
+                            last_fk_err = f"wrist_2 too close to avoid_xy ({w2_dist_avoid * 100:.1f} cm < 18 cm)"
+                            continue
+
                     tcp_z_tr = float(pts_tr["tcp"][2])
-                    req_above_surface = 0.0
+                    req_overhang = 0.0
                     for link_name in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
                         drop = tcp_z_tr - float(pts_tr[link_name][2]) + fk.ARM_LINK_RADIUS_M + fk.ARM_FLOOR_MARGIN_M
-                        req_above_surface = max(req_above_surface, drop)
+                        req_overhang = max(req_overhang, drop)
                     cam_drop = tcp_z_tr - float(pts_tr["camera"][2]) + fk.CAMERA_RADIUS_M + fk.CAMERA_FLOOR_MARGIN_M
-                    req_above_surface = max(req_above_surface, cam_drop)
-                    rel_fk_base = max(rel_c, surface_z + req_above_surface + 0.005)
+                    req_overhang = max(req_overhang, cam_drop)
+                    rel_fk_base = max(rel_c, overhang_surface_z + req_overhang + 0.005)
 
                     for bump in range(6):
                         rel_try = rel_fk_base + 0.01 * bump
                         tr_try = max(tr_c, rel_try + 0.03)
-                        if not self.workspace.contains((sx, sy, tr_try)):
+                        if not self.workspace.contains((rx, ry, tr_try)):
                             break
                         try:
                             p1 = (
@@ -1790,7 +2004,7 @@ class FallbackPolicyRunner:
                                 if abs(tr_try - tr_c) < 1e-9
                                 else plan_segmented_ik_path(
                                     q0_arr,
-                                    [sx, sy, tr_try, *q_c],
+                                    [rx, ry, tr_try, *q_c],
                                     floor=fk_floor,
                                     min_fingertip_floor_m=eff_tip_floor,
                                     workspace_x_m=ws_x,
@@ -1798,7 +2012,7 @@ class FallbackPolicyRunner:
                             )
                             p2 = plan_segmented_ik_path(
                                 p1.joint_waypoints[-1],
-                                [sx, sy, rel_try, *q_c],
+                                [rx, ry, rel_try, *q_c],
                                 floor=fk_floor,
                                 monotonic_z_dir="down",
                                 min_fingertip_floor_m=eff_tip_floor,
@@ -1806,30 +2020,37 @@ class FallbackPolicyRunner:
                             )
                             p3 = plan_segmented_ik_path(
                                 p2.joint_waypoints[-1],
-                                [sx, sy, tr_try, *q_c],
+                                [rx, ry, tr_try, *q_c],
                                 floor=fk_floor,
                                 monotonic_z_dir="up",
                                 min_fingertip_floor_m=eff_tip_floor,
                                 workspace_x_m=ws_x,
                             )
-                            plan_segmented_ik_path(
+                            p4 = plan_segmented_ik_path(
                                 p3.joint_waypoints[-1],
-                                [sx, sy, tr_try, *q_vert],
+                                [rx, ry, tr_try, *q_vert],
                                 floor=fk_floor,
                                 min_fingertip_floor_m=eff_tip_floor,
                                 workspace_x_m=ws_x,
                             )
-                            R_tilted, q_tilted, release_tcp_z, staging_transit_z = R_c, q_c, rel_try, tr_try
-                            fk_ok = True
-                            break
                         except Exception as exc:  # noqa: BLE001
-                            last_fk_err = exc
-                    if fk_ok:
+                            last_fk_err = str(exc)
+                            continue
+                        link_err = _verify_path_links((p1, p2, p3, p4))
+                        if link_err is not None:
+                            last_fk_err = link_err
+                            continue
+                        w3_from_home = abs(math.degrees(float(p2.joint_waypoints[-1][5])) - home_w3_deg)
+                        score = (w3_from_home > 170.0, round(da, 3), w3_from_home, abs(yw_deg))
+                        if best_fk is None or score < best_fk[0]:
+                            best_fk = (score, R_c, q_c, rel_try, tr_try)
                         break
-                if not fk_ok:
-                    raise ValueError(
-                        f"no IK/FK-safe {tilt:g} deg flip path from staging_above ({last_fk_err})"
-                    )
+
+            if best_fk is None:
+                raise ValueError(
+                    f"no IK/FK-safe {tilt:g} deg flip path from staging_above ({last_fk_err})"
+                )
+            _, R_tilted, q_tilted, release_tcp_z, staging_transit_z = best_fk
 
         def _make_wp(
             name: str,
@@ -1839,7 +2060,7 @@ class FallbackPolicyRunner:
             angle_deg: float,
             gripper_action: str | None = None,
         ) -> TiltFlipWaypoint:
-            xyz = (sx, sy, float(tcp_z))
+            xyz = (rx, ry, float(tcp_z))
             if not self.workspace.contains(xyz):
                 raise ValueError(
                     f"flip waypoint {name!r} target {[round(v, 4) for v in xyz]} outside safe workspace {self.workspace}"
@@ -1854,11 +2075,20 @@ class FallbackPolicyRunner:
                 raise ValueError(
                     f"flip waypoint {name!r} puts TCP at z={xyz[2]:.4f} m, below safe pad floor {min_pad_z:.4f} m"
                 )
-            lowest_tool_z = xyz[2] + _min_tool_z_offset_from_tcp(R, check_gripper_body=check_body)
-            if lowest_tool_z < min_pad_z - 1e-9:
+            if check_body:
+                lowest_pad_z = xyz[2] + _min_pad_contact_z_offset_from_tcp(R)
+                if lowest_pad_z < min_pad_z - 1e-9:
+                    raise ValueError(
+                        f"flip waypoint {name!r} puts finger/block at z={lowest_pad_z:.4f} m, "
+                        f"below safe pad floor {min_pad_z:.4f} m"
+                    )
+            lowest_tool_z = xyz[2] + _min_tool_z_offset_from_tcp(
+                R, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam
+            )
+            if lowest_tool_z < overhang_min_z - 1e-9:
                 raise ValueError(
-                    f"flip waypoint {name!r} puts lowest tool part at z={lowest_tool_z:.4f} m, "
-                    f"below safe pad floor {min_pad_z:.4f} m"
+                    f"flip waypoint {name!r} puts lowest tool/wrist part at z={lowest_tool_z:.4f} m, "
+                    f"below safe clearance floor {overhang_min_z:.4f} m"
                 )
             return TiltFlipWaypoint(
                 name=name,
@@ -2484,7 +2714,8 @@ class FallbackPolicyRunner:
                         best = proj
                 if best is not None:
                     return best
-        center = np.array([float(tcp[0]), float(tcp[1]), pad_z + self.h_c_m], dtype=np.float64)
+        pad_rx, pad_ry = self.staging_pad_release_xy(tcp)
+        center = np.array([pad_rx, pad_ry, pad_z + self.h_c_m], dtype=np.float64)
         return center if self.workspace.contains(center) else None
 
     def pick_from_staging_and_place(
@@ -2707,6 +2938,7 @@ class FallbackPolicyRunner:
                 flip_wps = self.plan_tilt_release_flip(
                     staging_tcp,
                     q_start=q_stage if isinstance(q_stage, (list, tuple, np.ndarray)) else None,
+                    require_fk=(not self.dry_run_motions),
                 )
                 after_width: float | None = None
                 for wp in flip_wps:
