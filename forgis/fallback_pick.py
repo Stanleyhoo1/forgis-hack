@@ -37,7 +37,7 @@ import cv2
 import numpy as np
 
 from forgis import tool as _tool
-from forgis.ik_move import move_l_with_ik_fallback
+from forgis.ik_move import _R_to_quat_xyzw, move_l_with_ik_fallback
 from forgis.inspector import detect_torn_rows, repair_torn_rows
 from forgis.kit_state import (
     InspectionVerdict,
@@ -1285,6 +1285,125 @@ class FallbackPolicyRunner:
                                # dip under the rim; above ~13 deg accepted poses put the 2F-140's outer fingers
                                # past the wall (final safety check of d7dade1). touch_off.py pose saves <= 10 deg.
 
+    def _wall_clearance_margin_m(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        opening_mm: float | None = None,
+        quat: Sequence[float] | None = None,
+        color: str | None = None,
+    ) -> tuple[bool, float, str]:
+        """Return (ok, min_wall_margin_m, reason) using the exact `check_bin_wall_clearance` geometry."""
+        ok, reason = self.check_bin_wall_clearance(x, y, z, opening_mm=opening_mm, quat=quat, color=color)
+        sb = self.floor.source_bin
+        if not ok or sb is None:
+            return ok, (-1.0 if not ok else float("inf")), reason
+        if quat is not None:
+            R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
+            tips_z = float(z) + FINGERTIP_BELOW_TCP_M * float(R[2, 2])
+        else:
+            R, tips_z = None, float(z) - FINGERTIP_BELOW_TCP_M
+        if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
+            return True, float("inf"), reason
+        below_rim = sb.wall_top_z_m + 0.005 - tips_z
+        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
+        if R is None:
+            mx = my = max(along, across)
+        else:
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2])))))
+            side = max(FINGERTIP_BELOW_TCP_M, below_rim - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
+            mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
+            my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
+        margin = min(
+            float(x) - (sb.x_min + mx),
+            (sb.x_max - mx) - float(x),
+            float(y) - (sb.y_min + my),
+            (sb.y_max - my) - float(y),
+        )
+        return True, margin, reason
+
+    def select_grasp_quat(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        base_quat: Sequence[float],
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+        block_angle_deg: float | None = None,
+    ) -> tuple[list[float], bool, str]:
+        """Choose a `wrist_3` yaw around tool Z maximizing `check_bin_wall_clearance` margin at full pre-open width.
+
+        Preserves `base_quat`'s tool-Z axis (and thus tilt angle <= `MAX_WALL_TILT_DEG = 10 deg`). Evaluates
+        `[0 deg, +90 deg, -90 deg]`, exact alignment of `tool_x` (jaw-closing axis) with `source_bin`'s longer
+        horizontal axis (Y on the real 230.9 x 334.4 mm bin), and optional block-short-axis yaw. Returns
+        `(best_quat, ok, reason)`. Fails closed (returns `(base_quat, False, reason)`) if no yaw clears the walls
+        or if tilt exceeds `MAX_WALL_TILT_DEG`.
+        """
+        q_base_arr = np.asarray([float(v) for v in base_quat], dtype=float)
+        q_norm = float(np.linalg.norm(q_base_arr))
+        if q_norm > 1e-12:
+            q_base_arr = q_base_arr / q_norm
+        R_base = quat_xyzw_to_rotmat(*[float(v) for v in q_base_arr])
+
+        def _wrap_pi(rad: float) -> float:
+            return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+        deltas: list[float] = [0.0, math.pi / 2.0, -math.pi / 2.0]
+        sb = self.floor.source_bin
+        if sb is not None:
+            # Align tool_x with the bin's longer axis so the wider open jaw span faces the roomy axis.
+            if (sb.y_max - sb.y_min) >= (sb.x_max - sb.x_min):
+                d_long = math.atan2(-float(R_base[0, 0]), float(R_base[0, 1]))
+            else:
+                d_long = math.atan2(-float(R_base[1, 0]), float(R_base[1, 1]))
+            deltas.extend([_wrap_pi(d_long), _wrap_pi(d_long + math.pi)])
+
+        if block_angle_deg is not None and math.isfinite(float(block_angle_deg)):
+            # Perpendicular to detected block long axis (closing across block short axis).
+            ang = math.radians(float(block_angle_deg))
+            deltas.extend([_wrap_pi(ang + math.pi / 2.0), _wrap_pi(ang - math.pi / 2.0)])
+
+        best_quat: list[float] | None = None
+        best_margin = -float("inf")
+        best_abs_delta = float("inf")
+        best_reason = ""
+        base_reason = ""
+
+        for idx, delta in enumerate(deltas):
+            c, s = math.cos(delta), math.sin(delta)
+            Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+            R_c = R_base @ Rz
+            q_c = _R_to_quat_xyzw(R_c)
+            if float(np.dot(q_c, q_base_arr)) < 0.0:
+                q_c = -q_c
+            q_list = [float(v) for v in q_c]
+            ok, margin, reason = self._wall_clearance_margin_m(
+                x, y, z, opening_mm=opening_mm, quat=q_list, color=color
+            )
+            if idx == 0:
+                base_reason = reason
+            if not ok:
+                continue
+            abs_d = abs(delta)
+            # Maximize wall margin; break near-ties (<= 1 mm) in favour of smaller wrist_3 rotation.
+            if (
+                best_quat is None
+                or margin > best_margin + 1e-3
+                or (abs(margin - best_margin) <= 1e-3 and abs_d < best_abs_delta)
+            ):
+                best_quat = q_list
+                best_margin = margin
+                best_abs_delta = abs_d
+                best_reason = reason
+
+        if best_quat is not None:
+            return best_quat, True, best_reason
+        return [float(v) for v in q_base_arr], False, base_reason
+
     def safe_grasp_z_m(self, x: float = 0.0, y: float = 0.0, width_mm: float | None = None) -> float:
         """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032, guarded against floor contact.
 
@@ -1483,6 +1602,8 @@ class FallbackPolicyRunner:
             monotonic_z_dir="up",
             ik_speed=self.move_j_speed,
             dry_run=False,
+            min_fingertip_floor_m=max(0.005, self.min_floor_clearance_m),
+            workspace_x_m=(self.workspace.x_min, self.workspace.x_max),
         )
         msgs = res.get("messages") or []
         return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
@@ -1572,6 +1693,8 @@ class FallbackPolicyRunner:
             monotonic_z_dir=monotonic_z_dir,
             ik_speed=self.move_j_speed,
             dry_run=False,
+            min_fingertip_floor_m=max(0.005, self.min_floor_clearance_m),
+            workspace_x_m=(self.workspace.x_min, self.workspace.x_max),
         )
 
     def _guarded_descend(
@@ -1700,9 +1823,11 @@ class FallbackPolicyRunner:
                 cand_w_mm = self.grasp_width_mm_for_color(cand.color)
                 cand_open_mm = self.preopen_actual_mm(cand.color)
                 grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=cand_w_mm)
-                wall_ok, _ = self.check_bin_wall_clearance(
+                _, wall_ok, _ = self.select_grasp_quat(
                     float(proj[0]), float(proj[1]), grasp_z_cand,
-                    opening_mm=cand_open_mm, quat=st["tcp_pose"][3:7],
+                    st["tcp_pose"][3:7],
+                    opening_mm=cand_open_mm,
+                    block_angle_deg=cand.angle_deg,
                 )
                 if not wall_ok:
                     continue
@@ -1753,9 +1878,11 @@ class FallbackPolicyRunner:
                     if refined is None or not self.workspace.contains(refined):
                         continue
                     ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]), width_mm=chosen_w_mm)
-                    ref_wall_ok, _ = self.check_bin_wall_clearance(
+                    _, ref_wall_ok, _ = self.select_grasp_quat(
                         float(refined[0]), float(refined[1]), ref_z,
-                        opening_mm=chosen_open_mm, quat=st_h["tcp_pose"][3:7],
+                        st_h["tcp_pose"][3:7],
+                        opening_mm=chosen_open_mm,
+                        block_angle_deg=det.angle_deg,
                     )
                     if not ref_wall_ok:
                         continue
@@ -1823,8 +1950,11 @@ class FallbackPolicyRunner:
             det_w_mm = self.grasp_width_mm_for_color(det.color)
             det_open_mm = self.preopen_actual_mm(det.color)
             gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=det_w_mm)
-            wall_ok, _ = self.check_bin_wall_clearance(
-                float(proj[0]), float(proj[1]), gz, opening_mm=det_open_mm, quat=st_h["tcp_pose"][3:7]
+            _, wall_ok, _ = self.select_grasp_quat(
+                float(proj[0]), float(proj[1]), gz,
+                st_h["tcp_pose"][3:7],
+                opening_mm=det_open_mm,
+                block_angle_deg=det.angle_deg,
             )
             if not wall_ok:
                 continue
@@ -1892,10 +2022,21 @@ class FallbackPolicyRunner:
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
+            # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg).
+            block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
+            grasp_quat, _, _ = self.select_grasp_quat(
+                float(hit[0]),
+                float(hit[1]),
+                grasp_z,
+                quat,
+                opening_mm=preopen_mm,
+                block_angle_deg=block_angle,
+            )
+
             # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6)
             self._command_gripper_mm(preopen_mm, stop_event=stop_event)
-            self._safe_move_l(above, quat, stop_event, opening_mm=preopen_mm, label="approach")
-            self._guarded_descend(grasp, quat, stop_event, opening_mm=preopen_mm)
+            self._safe_move_l(above, grasp_quat, stop_event, opening_mm=preopen_mm, label="approach")
+            self._guarded_descend(grasp, grasp_quat, stop_event, opening_mm=preopen_mm)
 
             self._check_not_stopped(stop_event)
             if self.dry_run_motions:
@@ -1910,7 +2051,7 @@ class FallbackPolicyRunner:
             # Always lift clear above bin rim before moving sideways (§6)
             self._safe_move_l(
                 lift,
-                quat,
+                grasp_quat,
                 stop_event,
                 opening_mm=preopen_mm,
                 monotonic_z_dir="up",

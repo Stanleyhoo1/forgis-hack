@@ -1815,6 +1815,145 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 # Ended back up at kit_above transit height
                 self.assertAlmostEqual(float(fk.fk(cell.q)[2, 3]), float(fk.fk(q_kit)[2, 3]), places=3)
 
+    def test_real_source_above_y_aligned_grasp_yaw_and_reject_above_grasp_z_ik_fallback(self) -> None:
+        from cell_api import CellError
+        from forgis import cell as cellmod, fk
+        from forgis.cell import MoveRefused
+        from forgis.fallback_pick import quat_xyzw_to_rotmat
+        from forgis.ik_move import solve_pose_ik
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        sa_quat = list(poses["source_above"]["tcp_pose"][3:7])
+        q_rej = np.radians(poses["reject_above"]["joints_deg"])
+        sb = fc.source_bin
+        cx = 0.5 * (sb.x_min + sb.x_max)
+        cy = 0.5 * (sb.y_min + sb.y_max)
+
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+
+        # 1. Raw source_above yaw closes near X -> 0% pickable even at center; select_grasp_quat aligns tool_x to Y!
+        for color, open_mm in (("blue", 60.5), ("grey", 54.9)):
+            with self.subTest(color=color):
+                gz = fb.safe_grasp_z_m(cx, cy, width_mm=fb.grasp_width_mm_for_color(color))
+                self.assertFalse(fb.check_bin_wall_clearance(cx, cy, gz, opening_mm=open_mm, quat=sa_quat)[0])
+                chosen_q, ok, reason = fb.select_grasp_quat(cx, cy, gz, sa_quat, opening_mm=open_mm)
+                self.assertTrue(ok, reason)
+                self.assertTrue(fb.check_bin_wall_clearance(cx, cy, gz, opening_mm=open_mm, quat=chosen_q)[0])
+                R = quat_xyzw_to_rotmat(*chosen_q)
+                tilt_deg = float(np.degrees(np.arccos(np.clip(-float(R[2, 2]), -1.0, 1.0))))
+                self.assertLessEqual(tilt_deg, fb.MAX_WALL_TILT_DEG)
+                # tool_x aligned cleanly with the long Y axis (near-zero X projection)
+                self.assertLess(abs(float(R[0, 0])), 0.05)
+
+        # Excessive tilt (> MAX_WALL_TILT_DEG = 10 deg) is still refused fail-closed by select_grasp_quat
+        tilted_20_q = [float(np.cos(np.radians(10.0))), 0.0, 0.0, float(-np.sin(np.radians(10.0)))]  # 20 deg about X
+        _, ok_tilted, reason_tilted = fb.select_grasp_quat(
+            cx, cy, fb.safe_grasp_z_m(cx, cy, width_mm=46.5), tilted_20_q, opening_mm=60.5
+        )
+        self.assertFalse(ok_tilted)
+        self.assertIn("tilted", reason_tilted)
+
+        # 2. Live FallbackPolicyRunner: IK fallback succeeds from real grasp_z (+5 mm tips) AND over real reject_above!
+        ur_refusal = "refused: target pose unreachable or outside the robot's safety limits"
+        gz_blue = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)
+        grasp_quat, ok_q, _ = fb.select_grasp_quat(cx, cy, gz_blue, sa_quat, opening_mm=60.5)
+        self.assertTrue(ok_q)
+        q_seed = np.radians([-130.7, -90.2, 125.1, -125.2, -89.9, -40.5])
+        q_at_grasp = solve_pose_ik(q_seed, [cx, cy, gz_blue] + grasp_quat, max_joint_jump_rad=float(np.pi))
+
+        class _RealConfigIKCell:
+            def __init__(self, q0: np.ndarray) -> None:
+                self.q = q0.copy()
+                self.width = gc.open_width_m
+                self.move_l_poses: list[list[float]] = []
+                self.move_j_calls: list[list[float]] = []
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "position": self.q.tolist(),
+                    "tcp_pose": TestFallbackPickReadyUnified._pose_from_q(self.q),
+                    "moving": False,
+                }
+
+            def move_l(self, pose, speed=0.0, acceleration=0.0) -> str:
+                self.move_l_poses.append(list(pose))
+                raise CellError(ur_refusal)
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                self.move_j_calls.append(list(joints))
+                self.q = np.asarray(joints, dtype=float).copy()
+                return "move_j ok"
+
+            def gripper_move(self, width, force) -> dict:
+                self.width = 0.0692 if width <= gc.empty_close_m + 1e-4 else float(width)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.width = gc.open_width_m
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        # (a) Direct vertical lift from real grasp_z (+5 mm tips) up to transit_z via _safe_move_l IK fallback
+        cell_grasp = _RealConfigIKCell(q_at_grasp)
+        fb_live = FallbackPolicyRunner(cell=cell_grasp, estop_cell=cell_grasp, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        fb_live._safe_move_l(
+            [cx, cy, fb_live._effective_transit_z_m()],
+            grasp_quat,
+            threading.Event(),
+            opening_mm=60.5,
+            monotonic_z_dir="up",
+            label="post-grasp lift",
+        )
+        self.assertGreaterEqual(len(cell_grasp.move_j_calls), 5)
+        self.assertAlmostEqual(float(fk.fk(cell_grasp.q)[2, 3]), fb_live._effective_transit_z_m(), places=3)
+
+        # (b) Floor penetration (< 5 mm tips, e.g. +2 mm above bin floor) STILL refused by IK fallback!
+        too_low_tcp_z = fc.z_at(cx, cy) + 0.002 + FINGERTIP_BELOW_TCP_M
+        with self.assertRaises(MoveRefused):
+            fb_live._safe_move_l(
+                [cx, cy, too_low_tcp_z],
+                grasp_quat,
+                threading.Event(),
+                check_walls=False,
+                monotonic_z_dir="down",
+            )
+
+        # (c) Full run_stage2(REJECT) starting from source_above yaw -> Y-aligned approach/descent/lift ->
+        #     release descent & post-release lift over real reject_above (x = +0.5433 m) with EVERY move_l refused!
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        cell_full = _RealConfigIKCell(q_sa)
+        fb_full = FallbackPolicyRunner(cell=cell_full, estop_cell=cell_full, floor=fc, gripper_calib=gc, dry_run_motions=False)
+        fb_full._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_full.h_c_m])
+
+        def _fake_go_home(_cell, *, pose="home", **_kw):
+            self.assertEqual(pose, "reject_above")
+            cell_full.q = q_rej.copy()
+            return {"final_deg": np.degrees(q_rej).tolist()}
+
+        with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
+                mock.patch.object(cellmod, "go_home", side_effect=_fake_go_home):
+            res = fb_full.run_stage2("reject defective blue block", RouteDecision.REJECT, threading.Event(), expected_color="blue")
+        self.assertTrue(res.ok, res.reason)
+        # All 4 source-bin moves (approach, pre-descent, guarded descent, post-grasp lift) used the exact same Y-aligned quat
+        chosen_live_quat = cell_full.move_l_poses[0][3:7]
+        np.testing.assert_allclose(chosen_live_quat, grasp_quat, atol=1e-3)
+        for pose_cmd in cell_full.move_l_poses[:4]:
+            np.testing.assert_allclose(pose_cmd[3:7], chosen_live_quat, atol=1e-9)
+        # Release descent + post-release lift over real reject_above (x=+0.5433 m) both ran via IK fallback & returned up
+        self.assertAlmostEqual(float(fk.fk(cell_full.q)[0, 3]), float(fk.fk(q_rej)[0, 3]), places=3)
+        self.assertAlmostEqual(float(fk.fk(cell_full.q)[2, 3]), float(fk.fk(q_rej)[2, 3]), places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,8 @@ DEFAULT_SOLVE_MAX_JOINT_JUMP_RAD = math.pi / 2  # 90 deg for standalone single-p
 DEFAULT_SEGMENT_MAX_JOINT_JUMP_RAD = math.radians(45.0)  # tighter per-segment cap to catch branch flips
 DEFAULT_MONOTONIC_Z_TOL_M = 1e-4  # 0.1 mm numerical tolerance
 MIN_FLIP_TIP_CLEARANCE_M = 0.005  # 5 mm minimum pink-fingertip clearance above floor_z_m
+MIN_SCRIPTED_FINGERTIP_FLOOR_M = 0.005  # hard floor for opt-in scripted grasp margin (never below Yubo's 5 mm)
+_MAX_PHYSICAL_WORKSPACE_X_M = (-1.5, 1.5)  # hard physical UR12e X envelope for opt-in workspace_x_m
 
 # Disqualifying substrings for `is_pose_move_refusal`: any match means transport/safety/mode failure, NOT a benign
 # UR `is_within_safety_limits(pose)` refusal.
@@ -431,13 +433,130 @@ def solve_pose_ik(
 # ----- segmented IK path planning & FK fence verification -----------------------------------------------------------
 
 
-def _verify_samples_with_fk_fence(samples: np.ndarray, floor: Any) -> str:
+def _validate_opt_in_fk_overrides(
+    min_fingertip_floor_m: float | None,
+    workspace_x_m: tuple[float, float] | None,
+) -> tuple[float | None, tuple[float, float] | None]:
+    """Validate optional scripted-phase FK overrides (strictly clamped so safety floors can never be bypassed)."""
+    eff_tip: float | None = None
+    if min_fingertip_floor_m is not None:
+        val = float(min_fingertip_floor_m)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"min_fingertip_floor_m must be finite and >= 0, got {min_fingertip_floor_m!r}")
+        eff_tip = max(MIN_SCRIPTED_FINGERTIP_FLOOR_M, val)
+
+    eff_ws_x: tuple[float, float] | None = None
+    if workspace_x_m is not None:
+        if not isinstance(workspace_x_m, (tuple, list)) or len(workspace_x_m) != 2:
+            raise ValueError(f"workspace_x_m must be a 2-tuple (x_min, x_max), got {workspace_x_m!r}")
+        x_lo, x_hi = float(workspace_x_m[0]), float(workspace_x_m[1])
+        if not (math.isfinite(x_lo) and math.isfinite(x_hi) and x_lo < x_hi):
+            raise ValueError(f"workspace_x_m must have finite x_min < x_max, got {workspace_x_m!r}")
+        eff_ws_x = (
+            max(_MAX_PHYSICAL_WORKSPACE_X_M[0], x_lo),
+            min(_MAX_PHYSICAL_WORKSPACE_X_M[1], x_hi),
+        )
+        if eff_ws_x[0] >= eff_ws_x[1]:
+            raise ValueError(f"workspace_x_m {workspace_x_m!r} outside physical envelope {_MAX_PHYSICAL_WORKSPACE_X_M}")
+
+    return eff_tip, eff_ws_x
+
+
+def _check_chunk_with_opt_in_overrides(
+    chunk: np.ndarray,
+    floor: Any,
+    *,
+    eff_tip_margin: float | None,
+    eff_ws_x: tuple[float, float] | None,
+) -> str:
+    """Run full `forgis.fk.evaluate` on `chunk` with opt-in scripted fingertip margin (>= 5 mm) and/or X bounds.
+
+    Preserves EVERY other `forgis.fk` check: fail-closed floor loading, joint limits (with 1 deg margin), joint
+    speed cap, Y/Z workspace bounds, and full floor clearances for finger blocks (5 mm), gripper body (20 mm),
+    wrist/elbow housings (20 mm), and wrist camera (15 mm).
+    """
+    try:
+        res = fk.evaluate(chunk, dt=fk.MAX_DT_S, floor=floor)
+    except Exception as exc:  # fail-closed on FenceError or any unexpected evaluation failure
+        raise MoveRefused(f"FK safety fence refused segmented IK path: {exc}") from None
+
+    lo = np.array([v[0] for v in fk.JOINT_LIMITS_RAD]) + fk.JOINT_LIMIT_MARGIN_RAD
+    hi = np.array([v[1] for v in fk.JOINT_LIMITS_RAD]) - fk.JOINT_LIMIT_MARGIN_RAD
+    for i, row in enumerate(chunk):
+        for j in np.flatnonzero((row < lo) | (row > hi)):
+            raise MoveRefused(
+                f"FK safety fence refused segmented IK path: row {i}: {fk.JOINT_NAMES[j]} "
+                f"{math.degrees(float(row[j])):+.1f} deg outside limits "
+                f"{math.degrees(float(lo[j])):+.1f} .. {math.degrees(float(hi[j])):+.1f} deg"
+            )
+
+    if res["max_speed_rad_s"] > fk.MAX_JOINT_SPEED_RAD_S + 1e-6:
+        raise MoveRefused(
+            f"FK safety fence refused segmented IK path: max joint speed "
+            f"{res['max_speed_rad_s']:.2f} rad/s > {fk.MAX_JOINT_SPEED_RAD_S} rad/s cap"
+        )
+
+    ws_x = eff_ws_x if eff_ws_x is not None else fk.WORKSPACE_X_M
+    tip_margin = eff_tip_margin if eff_tip_margin is not None else fk.FINGERTIP_FLOOR_MARGIN_M
+    worst: tuple[float, str, float] | None = None
+
+    for i, r in enumerate(res["rows"]):
+        x, y, z = (float(v) for v in r["tcp"])
+        if not (ws_x[0] <= x <= ws_x[1] and fk.WORKSPACE_Y_M[0] <= y <= fk.WORKSPACE_Y_M[1]):
+            raise MoveRefused(
+                f"FK safety fence refused segmented IK path: row {i}: TCP x, y ({x:+.3f}, {y:+.3f}) m "
+                f"outside workspace x {ws_x[0]:+.2f}..{ws_x[1]:+.2f}, "
+                f"y {fk.WORKSPACE_Y_M[0]:+.2f}..{fk.WORKSPACE_Y_M[1]:+.2f} m"
+            )
+        if z > fk.WORKSPACE_Z_MAX_M:
+            raise MoveRefused(
+                f"FK safety fence refused segmented IK path: row {i}: TCP z {z:.3f} m "
+                f"above workspace ceiling {fk.WORKSPACE_Z_MAX_M} m"
+            )
+        for key, (clr, margin) in r["clearance"].items():
+            if key.startswith("fingertips / "):
+                req = tip_margin
+                tol = 5e-5 if eff_tip_margin is not None else 0.0
+            elif key.startswith("open fingertips / ") and eff_tip_margin is not None:
+                # Scripted grasp phase: open 2F-140 tips sit ~8-12 mm higher than closed tips (not credited by
+                # fk.py), so enforce strict non-penetration (>= 0 mm) at closed-tip height while keeping the
+                # closed pink fingertips strictly >= tip_margin (>= 5 mm).
+                req = 0.0
+                tol = 0.0
+            else:
+                req = float(margin)
+                tol = 0.0
+            if float(clr) < req - tol:
+                raise MoveRefused(
+                    f"FK safety fence refused segmented IK path: row {i}: {key} "
+                    f"{float(clr) * 1000:+.1f} mm, needs >= {req * 1000:.1f} mm"
+                )
+            gap = float(clr) - req
+            if worst is None or gap < worst[0]:
+                worst = (gap, key, float(clr))
+
+    tail = f"; tightest: {worst[1]} {worst[2] * 1000:.0f} mm" if worst else ""
+    return f"ok: {len(res['rows'])} rows, max {res['max_speed_rad_s']:.2f} rad/s{tail}"
+
+
+def _verify_samples_with_fk_fence(
+    samples: np.ndarray,
+    floor: Any,
+    *,
+    min_fingertip_floor_m: float | None = None,
+    workspace_x_m: tuple[float, float] | None = None,
+) -> str:
     """Run `forgis.fk.check_batch(..., floor=floor)` across EVERY sample in `samples` (fail-closed).
 
     Linearly densifies any consecutive transition exceeding `0.9 * MAX_JOINT_SPEED_RAD_S * MAX_DT_S` so slow
     `move_j` paths aren't falsely rejected by the 15 Hz servo-tick speed check while checking even denser
     intermediate joint configurations, and chunks rows to `<= fk.MAX_ROWS` with overlap.
+
+    When `min_fingertip_floor_m` or `workspace_x_m` is explicitly supplied (scripted Stage-2 opt-in), delegates to
+    `forgis.fk.evaluate` enforcing ALL `fk.py` invariants with fingertip clearance clamped >= 5 mm.
     """
+    eff_tip, eff_ws_x = _validate_opt_in_fk_overrides(min_fingertip_floor_m, workspace_x_m)
+
     max_step = fk.MAX_JOINT_SPEED_RAD_S * fk.MAX_DT_S * 0.9  # 0.09 rad
     dense: list[np.ndarray] = [samples[0]]
     for prev, curr in zip(samples[:-1], samples[1:]):
@@ -458,9 +577,14 @@ def _verify_samples_with_fk_fence(samples: np.ndarray, floor: Any) -> str:
     i = 0
     while True:
         chunk = rows[i : i + max_rows]
-        ok, msg = fk.check_batch(chunk, dt=fk.MAX_DT_S, floor=floor)
-        if not ok:
-            raise MoveRefused(f"FK safety fence refused segmented IK path: {msg}")
+        if eff_tip is None and eff_ws_x is None:
+            ok, msg = fk.check_batch(chunk, dt=fk.MAX_DT_S, floor=floor)
+            if not ok:
+                raise MoveRefused(f"FK safety fence refused segmented IK path: {msg}")
+        else:
+            msg = _check_chunk_with_opt_in_overrides(
+                chunk, floor, eff_tip_margin=eff_tip, eff_ws_x=eff_ws_x
+            )
         summaries.append(msg)
         if i + max_rows >= n_rows:
             break
@@ -481,6 +605,8 @@ def plan_segmented_ik_path(
     max_rot_step_rad: float = DEFAULT_MAX_ROT_STEP_RAD,
     max_joint_jump_rad: float = DEFAULT_SEGMENT_MAX_JOINT_JUMP_RAD,
     monotonic_z_tol_m: float = DEFAULT_MONOTONIC_Z_TOL_M,
+    min_fingertip_floor_m: float | None = None,
+    workspace_x_m: tuple[float, float] | None = None,
 ) -> SegmentedIKPlan:
     """Plan and FK-verify a segmented `move_j` trajectory approximating a straight Cartesian move.
 
@@ -509,6 +635,7 @@ def plan_segmented_ik_path(
         raise ValueError(f"max_rot_step_rad must be > 0, got {max_rot_step_rad}")
     if not (math.isfinite(monotonic_z_tol_m) and monotonic_z_tol_m >= 0.0):
         raise ValueError(f"monotonic_z_tol_m must be >= 0, got {monotonic_z_tol_m}")
+    _validate_opt_in_fk_overrides(min_fingertip_floor_m, workspace_x_m)
 
     T0 = fk.fk(q0)
     start_pos = T0[:3, 3].copy()
@@ -549,6 +676,7 @@ def plan_segmented_ik_path(
         q_next = solve_pose_ik(
             q_prev,
             wp_pose,
+            pos_tol_m=1e-4,
             max_joint_jump_rad=max_joint_jump_rad,
         )
         T_next = fk.fk(q_next)
@@ -572,7 +700,12 @@ def plan_segmented_ik_path(
 
     samples_arr = np.asarray(sampled_joints_list, dtype=float)
     # Fail-closed FK fence verification across every sample (floor planes, workspace box, joint limits).
-    fk_summary = _verify_samples_with_fk_fence(samples_arr, floor=floor)
+    fk_summary = _verify_samples_with_fk_fence(
+        samples_arr,
+        floor=floor,
+        min_fingertip_floor_m=min_fingertip_floor_m,
+        workspace_x_m=workspace_x_m,
+    )
 
     # Check sideways XY drift (point-to-segment distance in XY from [start_xy, target_xy]) and 3D drift.
     start_xy = start_pos[:2]
@@ -636,6 +769,8 @@ def execute_segmented_ik_move(
     should_stop: Callable[[], bool] | Any = None,
     dry_run: bool = False,
     samples_per_segment: int = 8,
+    min_fingertip_floor_m: float | None = None,
+    workspace_x_m: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Read live state, plan & FK-verify the full segmented IK path, then execute via `cell.move_j`.
 
@@ -663,6 +798,8 @@ def execute_segmented_ik_move(
         monotonic_z_dir=monotonic_z_dir,
         floor=floor,
         samples_per_segment=samples_per_segment,
+        min_fingertip_floor_m=min_fingertip_floor_m,
+        workspace_x_m=workspace_x_m,
     )
 
     result: dict[str, Any] = {
@@ -710,6 +847,8 @@ def move_l_with_ik_fallback(
     ik_speed: float = 0.15,
     ik_acceleration: float = 0.5,
     samples_per_segment: int = 8,
+    min_fingertip_floor_m: float | None = None,
+    workspace_x_m: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Attempt `cell.move_l`; fall back to `execute_segmented_ik_move` iff `is_pose_move_refusal` triggers.
 
@@ -738,6 +877,8 @@ def move_l_with_ik_fallback(
             should_stop=should_stop,
             dry_run=True,
             samples_per_segment=samples_per_segment,
+            min_fingertip_floor_m=min_fingertip_floor_m,
+            workspace_x_m=workspace_x_m,
         )
         res["used_fallback"] = False
         return res
@@ -768,6 +909,8 @@ def move_l_with_ik_fallback(
             should_stop=should_stop,
             dry_run=False,
             samples_per_segment=samples_per_segment,
+            min_fingertip_floor_m=min_fingertip_floor_m,
+            workspace_x_m=workspace_x_m,
         )
         res["used_fallback"] = True
         res["move_l_refusal"] = str(exc)
@@ -969,6 +1112,7 @@ __all__ = [
     "MAX_IK_JOINT_ACCEL_RAD_S2",
     "MAX_IK_JOINT_SPEED_RAD_S",
     "MIN_FLIP_TIP_CLEARANCE_M",
+    "MIN_SCRIPTED_FINGERTIP_FLOOR_M",
     "MoveRefused",
     "SegmentedIKPlan",
     "StopRequested",

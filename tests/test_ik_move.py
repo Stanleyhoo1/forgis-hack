@@ -507,6 +507,80 @@ class TestMoveLWithIKFallback(unittest.TestCase):
         self.assertEqual(cell.move_l_calls, [])
         self.assertEqual(cell.move_j_calls, [])
 
+    def test_opt_in_scripted_5mm_floor_margin_and_reject_above_workspace_x(self):
+        import json
+
+        from forgis.fallback_pick import FallbackPolicyRunner, FloorConfig, GripperCalibration
+
+        fc = FloorConfig.load()
+        gc = GripperCalibration.load()
+        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        fk_floor = fc.to_fk_floor_dict()
+        ws_x = (fb.workspace.x_min, fb.workspace.x_max)
+        sb = fc.source_bin
+        cx = 0.5 * (sb.x_min + sb.x_max)
+        cy = 0.5 * (sb.y_min + sb.y_max)
+        grasp_z = fb.safe_grasp_z_m(cx, cy, width_mm=46.5)  # +5.0 mm closed tips above bin floor (~0.0205 m TCP)
+
+        # Solve real grasp configuration at (cx, cy, grasp_z) with Y-aligned vertical orientation
+        from forgis.ik_move import _R_to_quat_xyzw
+
+        q_down_y = _R_to_quat_xyzw(np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])).tolist()
+        q_grasp = solve_pose_ik(REFUSED_Q_RAD, [cx, cy, grasp_z] + q_down_y, max_joint_jump_rad=math.pi)
+        lift_target = [cx, cy, fb._effective_transit_z_m()] + q_down_y
+
+        # Default (min_fingertip_floor_m=None): strict 10 mm fk.check_batch refuses +5 mm grasp_z
+        with self.assertRaises(MoveRefused):
+            plan_segmented_ik_path(q_grasp, lift_target, monotonic_z_dir="up", floor=fk_floor)
+
+        # Opt-in min_fingertip_floor_m=0.005: succeeds lifting from real grasp_z (+5 mm) up to transit_z!
+        cell_lift = FakeCell(q_grasp, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
+        res_lift = move_l_with_ik_fallback(
+            cell_lift,
+            lift_target,
+            floor=fk_floor,
+            monotonic_z_dir="up",
+            min_fingertip_floor_m=0.005,
+            workspace_x_m=ws_x,
+        )
+        self.assertTrue(res_lift["used_fallback"])
+        self.assertGreaterEqual(len(cell_lift.move_j_calls), 5)
+        self.assertAlmostEqual(float(fk.fk(cell_lift.q)[2, 3]), fb._effective_transit_z_m(), places=3)
+
+        # Even if caller passes min_fingertip_floor_m=0.001 (below 5 mm), strictly clamped to >= 5 mm -> refuses +2 mm!
+        too_low_z = fc.z_at(cx, cy) + 0.002 + _tool.FINGERTIP_BELOW_TCP_M
+        q_low = solve_pose_ik(q_grasp, [cx, cy, too_low_z] + q_down_y, max_joint_jump_rad=0.5)
+        with self.assertRaises(MoveRefused):
+            plan_segmented_ik_path(q_low, lift_target, floor=fk_floor, min_fingertip_floor_m=0.001, workspace_x_m=ws_x)
+
+        # Real reject_above (x = +0.5433 m > fk.WORKSPACE_X_M[1] = 0.45) release descent & lift
+        poses = json.loads((Path(__file__).resolve().parents[1] / "config" / "poses.json").read_text(encoding="utf-8"))
+        q_rej = np.radians(poses["reject_above"]["joints_deg"])
+        p_rej = _pose_from_q(q_rej)
+        self.assertGreater(p_rej[0], fk.WORKSPACE_X_M[1])
+        rel_z = fb.safe_release_z_m(p_rej[0], p_rej[1], "reject")
+        rel_target = [p_rej[0], p_rej[1], rel_z] + p_rej[3:7]
+
+        # Default (workspace_x_m=None): strict fk.WORKSPACE_X_M refuses x=+0.5433
+        with self.assertRaises(MoveRefused):
+            plan_segmented_ik_path(q_rej, rel_target, monotonic_z_dir="down", floor=fk_floor)
+
+        # Opt-in workspace_x_m=(ws_x): succeeds on both release descent and post-release lift!
+        cell_rej = FakeCell(q_rej, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
+        res_down = move_l_with_ik_fallback(
+            cell_rej, rel_target, floor=fk_floor, monotonic_z_dir="down",
+            min_fingertip_floor_m=0.005, workspace_x_m=ws_x,
+        )
+        self.assertTrue(res_down["used_fallback"])
+        self.assertAlmostEqual(float(fk.fk(cell_rej.q)[2, 3]), rel_z, places=3)
+
+        res_up = move_l_with_ik_fallback(
+            cell_rej, p_rej, floor=fk_floor, monotonic_z_dir="up",
+            min_fingertip_floor_m=0.005, workspace_x_m=ws_x,
+        )
+        self.assertTrue(res_up["used_fallback"])
+        self.assertAlmostEqual(float(fk.fk(cell_rej.q)[2, 3]), p_rej[2], places=3)
+
 
 class TestPlanTiltFlipWaypoints(unittest.TestCase):
     def test_default_105_deg_flip_keeps_pink_fingertips_and_body_clear(self):
