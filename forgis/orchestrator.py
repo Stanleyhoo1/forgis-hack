@@ -575,8 +575,8 @@ class LiveCellPolicyRunner:
                 self._last_telemetry.mode = f"disconnected ({type(exc).__name__})"
                 return RobotTelemetry(**self._last_telemetry.__dict__)
 
-    def capture_frame(self, camera: str, flip_180: bool = False) -> bytes | None:
-        if self._servoing:
+    def capture_frame(self, camera: str, flip_180: bool = False, force_fresh: bool = False) -> bytes | None:
+        if self._servoing and not force_fresh:
             with self._cache_lock:
                 cached = self._cached_frames.get(camera)
             if cached:
@@ -589,7 +589,7 @@ class LiveCellPolicyRunner:
         with self._cache_lock:
             cached = self._cached_frames.get(camera)
             fresh = cached is not None and now - self._cached_at.get(camera, 0.0) < self.UI_FRAME_MIN_INTERVAL_S
-            if fresh or camera in self._fetching:
+            if not force_fresh and (fresh or camera in self._fetching):
                 return (_flip_jpeg_180(cached) if flip_180 else cached) if cached else None
             self._fetching.add(camera)
         try:
@@ -953,7 +953,7 @@ class LiveCellPolicyRunner:
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
         """Capture full-res cam2 and run inspection asynchronously while sending stationary hold batches."""
-        frame = self.capture_frame("cam2", flip_180=False) or b""
+        frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
         with self._cell_lock:
             hold_pos = list(self.cell.state()["position"])
         self._servoing = True

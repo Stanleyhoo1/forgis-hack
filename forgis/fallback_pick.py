@@ -727,6 +727,10 @@ class FallbackPolicyRunner:
         self._estop_latched = threading.Event()
         self._soft_stopped = threading.Event()
         self._cell_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._cached_frames: dict[str, bytes] = {}
+        self._cached_at: dict[str, float] = {}
+        self._fetching: set[str] = set()
 
     @staticmethod
     def _derive_workspace(floor: FloorConfig) -> WorkspaceBox:
@@ -851,15 +855,31 @@ class FallbackPolicyRunner:
         except Exception as exc:
             return RobotTelemetry(connected=False, mode=f"fallback disconnected ({type(exc).__name__})")
 
+    UI_FRAME_MIN_INTERVAL_S = 1.0  # share 1 UI image() per camera per second across console + /present tabs
+
     def capture_frame(self, camera: str, flip_180: bool = False) -> bytes | None:
         if self.cell is None:
             return None
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._cached_frames.get(camera)
+            fresh = cached is not None and now - self._cached_at.get(camera, 0.0) < self.UI_FRAME_MIN_INTERVAL_S
+            if fresh or camera in self._fetching:
+                return (_flip_jpeg_180(cached) if flip_180 else cached) if cached else None
+            self._fetching.add(camera)
         try:
             with self._cell_lock:
                 data = self.cell.image(camera)
+            if data:
+                with self._cache_lock:
+                    self._cached_frames[camera] = data
+                    self._cached_at[camera] = time.monotonic()
             return _flip_jpeg_180(data) if (flip_180 and data) else data
         except Exception:
             return None
+        finally:
+            with self._cache_lock:
+                self._fetching.discard(camera)
 
     def capture_settled_cam2(self, stop_event: threading.Event, retries: int = 2) -> tuple[np.ndarray | None, bytes, dict]:
         """Wait for arm to stop moving + >= 0.4 s settle (PLAN.md §4), grab cam2, re-grab on severe tear."""
