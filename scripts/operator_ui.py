@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage2", choices=VALID_STAGE_MODES, default="scripted", help="stage 2 mode (learned|scripted)")
     ap.add_argument("--color-agnostic-stage1", action="store_true", help="use colour-agnostic Stage-1 prompt")
     ap.add_argument("--stage1-timeout", type=float, default=90.0,
-                    help="learned stage 1 time limit, s (default 90, wall time: run 2's demos take 14-88 s, median 36)")
+                    help="learned stage 1 time limit, s (default 90; wall time, or policy seconds with --stop-and-go; run 2's demos take 14-88 s, median 36)")
     ap.add_argument("--stage1-handover", choices=("hover", "pause"), default="hover",
                     help="learned stage 1 ends at a pause only at hover height with the named block centred in cam2 "
                          "(hover, default), or at its first pause (pause)")
