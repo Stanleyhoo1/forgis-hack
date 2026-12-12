@@ -97,22 +97,6 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, next_j
                 return run_start, end
             run_start = None
     return None
-    speed = np.max(np.abs(np.diff(joints, axis=0)), axis=1) * fps  # (N-1,) fastest joint between steps
-    travelled = np.concatenate([[0.0], np.cumsum(np.max(np.abs(np.diff(joints, axis=0)), axis=1))])
-    closes = np.flatnonzero(gripper > 0.5)
-    stop = closes[0] if len(closes) else len(joints)
-    need = max(2, int(round(min_s * fps)))
-    run_start = None
-    for k in range(len(speed)):
-        still = speed[k] < still_rad_s and travelled[k] >= moved_rad and k < stop
-        if still and run_start is None:
-            run_start = k
-        if (not still or k == len(speed) - 1) and run_start is not None:
-            end = k + 2 if still else k  # still to the last diff: the final sample is part of the pause
-            if end - run_start >= need:
-                return run_start, end  # the last stage-1 step (end - 1) is still, so its action stays put
-            run_start = None
-    return None
 
 
 def decodable(jpeg: bytes) -> bool:
