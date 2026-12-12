@@ -73,7 +73,7 @@ PRESENT_HTML = r"""<!doctype html>
   .cam img { width: 100%; height: 100%; object-fit: contain; display: block; }
   .cam .label { position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.65); padding: 3px 9px;
                 border-radius: 6px; font-size: 13px; font-weight: 700; }
-  .cam.small { height: 200px; }
+  .cam-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; height: 210px; }
 
   /* kit tray */
   .slots { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
@@ -157,10 +157,13 @@ PRESENT_HTML = r"""<!doctype html>
 
   <main>
     <div class="card">
-      <h2><span>Live cameras</span><span id="camNote">wrist · overview</span></h2>
+      <h2><span>Live cameras</span><span id="camNote">wrist · overview · what GR00T sees</span></h2>
       <div class="cams">
         <div class="cam"><img id="cam2" alt="wrist camera" /><div class="label">Wrist camera (cam2)</div></div>
-        <div class="cam small"><img id="cam1" alt="overview camera" /><div class="label">Overview (cam1)</div></div>
+        <div class="cam-row">
+          <div class="cam"><img id="cam1" alt="overview camera" /><div class="label">Overview (cam1)</div></div>
+          <div class="cam"><img id="cam1p" alt="cam1 as GR00T sees it" /><div class="label">GR00T's view (cam1, cropped)</div></div>
+        </div>
       </div>
     </div>
 
@@ -396,6 +399,7 @@ function cams() {
   const t = Date.now();
   $('cam2').src = '/api/camera/cam2.jpg?t=' + t;
   $('cam1').src = '/api/camera/cam1.jpg?t=' + t;
+  $('cam1p').src = '/api/camera/cam1_policy.jpg?t=' + t;
 }
 function fit() {
   const app = document.querySelector('.app'), k = Math.min(innerWidth / 1920, innerHeight / 1080);
