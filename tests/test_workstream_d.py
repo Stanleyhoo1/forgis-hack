@@ -429,13 +429,24 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             def move_l(self, *_a, **_kw):
                 return "ok"
 
-        # Item 5: learned servo fails CLOSED when forgis.fk is missing and no explicit fk_checker is injected
+        # Item 5: learned servo fails CLOSED when forgis.fk is missing, AND auto-loads real forgis.fk.check_batch
+        # (which refuses every batch when config/floor.json is absent!).
         fake = _ServoFakeCell()
         r_no_fk = LiveCellPolicyRunner(cell=fake, policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0), require_forgis_fk=True)
-        res_fk = r_no_fk.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        # Real forgis/fk.py auto-loaded: refuses batch before cell.servo() because config/floor.json doesn't exist yet
+        self.assertIsNotNone(r_no_fk.fk_checker)
+        res_real_fk = r_no_fk.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertFalse(res_real_fk.ok)
+        self.assertEqual(res_real_fk.error_kind, "fk_violation")
+        self.assertFalse(fake.servo_called)
+        # Explicitly clearing fk_checker simulates missing forgis/fk.py -> refuses BEFORE servo_start()
+        fake_missing = _ServoFakeCell()
+        r_missing = LiveCellPolicyRunner(cell=fake_missing, policy_fn=lambda o, t: (np.zeros((16, 6)), 0.0), require_forgis_fk=True)
+        r_missing.fk_checker = None
+        res_fk = r_missing.run_stage1("approach and inspect the blue terminal block", threading.Event())
         self.assertFalse(res_fk.ok)
         self.assertEqual(res_fk.error_kind, "fk_missing")
-        self.assertFalse(fake.servo_started)
+        self.assertFalse(fake_missing.servo_started)
 
         # Medium 4: NaN policy output rejected BEFORE cell.servo(), servo_start() called, gripper_stop() called on E-STOP
         fake2 = _ServoFakeCell()
@@ -821,6 +832,94 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         self.assertEqual(s1_calls, 1)
         self.assertEqual(orch_p.snapshot()["stage"], Stage.STOPPED.value)
         self.assertFalse(orch_p.snapshot()["awaiting_recovery_confirm"])
+
+    def test_real_forgis_fk_and_go_home_should_stop_integration(self) -> None:
+        from forgis import fk as real_fk
+        from forgis.cell import StopRequested
+
+        # 1. LiveCellPolicyRunner passes current + latency-adjusted times to real forgis.fk.check_batch
+        home_q = np.radians([-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
+        floor_dict = {"table_plane_abc": [0.0, 0.0, 0.0], "table_z_m": 0.0}
+        fk_calls: list[tuple[int, bool]] = []
+
+        def _real_fk_with_floor(positions, *, current=None, times=None):
+            ok, reason = real_fk.check_batch(positions, current=current, times=times, floor=floor_dict)
+            fk_calls.append((len(positions), ok))
+            return ok, reason
+
+        class _HomeServoCell:
+            def __init__(self) -> None:
+                self.servo_calls = 0
+            def capabilities(self):
+                return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+            def state(self):
+                return {"position": home_q.tolist(), "tcp_pose": [-0.15, 0.65, 0.50, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+            def gripper_state(self):
+                return {"width": 0.138}
+            def image(self, _cam: str):
+                ok, buf = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+                return buf.tobytes()
+            def servo_start(self):
+                return "ok"
+            def servo(self, _t, _p):
+                self.servo_calls += 1
+                return "ok"
+            def servo_stop(self):
+                return "ok"
+            def stop(self):
+                return "ok"
+
+        c_ok = _HomeServoCell()
+        # Simulate 150ms inference latency with gentle 0.15 rad/s joint-0 drift from home_q
+        def _slow_policy(obs, _prompt):
+            time.sleep(0.05)
+            rows = [home_q + np.array([0.15 * (k + 1) * (1.0 / 15.0), 0, 0, 0, 0, 0]) for k in range(10)]
+            return np.asarray(rows), 1.0
+
+        runner = LiveCellPolicyRunner(
+            cell=c_ok,
+            policy_fn=_slow_policy,
+            fk_checker=_real_fk_with_floor,
+            step_s=1.0 / 15.0,
+            every_s=0.02,
+            stage1_timeout_s=0.12,
+        )
+        runner.run_stage1("approach and inspect the blue terminal block", threading.Event())
+        self.assertGreaterEqual(len(fk_calls), 1)
+        self.assertTrue(all(ok for _, ok in fk_calls))
+        self.assertGreaterEqual(c_ok.servo_calls, 1)
+
+        # 2. forgis.cell.go_home should_stop= raises StopRequested when E-STOP/soft-stop fires between lift and move_j
+        move_j_called = False
+
+        class _LiftThenStopCell:
+            def __init__(self, on_lift) -> None:
+                self._on_lift = on_lift
+            def capabilities(self):
+                return {
+                    "joint_names": [f"j{i}" for i in range(6)],
+                    "joint_min": [-3.14] * 6,
+                    "joint_max": [3.14] * 6,
+                }
+            def state(self):
+                return {"position": home_q.tolist(), "tcp_pose": [-0.15, 0.65, 0.10, 1, 0, 0, 0], "mode": "ready"}
+            def move_l(self, *_a, **_kw):
+                self._on_lift()
+                return "lifted"
+            def move_j(self, *_a, **_kw):
+                nonlocal move_j_called
+                move_j_called = True
+                return "ok"
+            def stop(self):
+                return "stopped"
+
+        r_home_ref: list[LiveCellPolicyRunner] = []
+        c_lift = _LiftThenStopCell(on_lift=lambda: r_home_ref[0].emergency_stop())
+        r_home = LiveCellPolicyRunner(cell=c_lift, estop_cell=c_lift, policy_fn=None)
+        r_home_ref.append(r_home)
+        with self.assertRaises((StopRequested, RuntimeError)):
+            r_home.go_home()
+        self.assertFalse(move_j_called)
 
 
 if __name__ == "__main__":

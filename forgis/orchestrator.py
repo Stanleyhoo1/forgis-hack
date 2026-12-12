@@ -372,7 +372,7 @@ def _builtin_fk_checker(
     return _check
 
 
-def _load_forgis_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]] | None:
+def _load_forgis_fk_checker() -> Callable[..., tuple[bool, str]] | None:
     """Load forgis/fk.py check_batch() (owned by yubo's agent per PLAN.md §2.2); returns None if unavailable."""
     try:
         import forgis.fk as fk_mod  # type: ignore[import-not-found]
@@ -381,8 +381,17 @@ def _load_forgis_fk_checker() -> Callable[[list[list[float]]], tuple[bool, str]]
     for name in ("check_batch", "check_targets", "validate_batch"):
         fn = getattr(fk_mod, name, None)
         if callable(fn):
-            def _wrapped(positions: list[list[float]], _fn: Any = fn) -> tuple[bool, str]:
-                res = _fn(positions)
+            def _wrapped(
+                positions: list[list[float]],
+                *,
+                current: Any = None,
+                times: list[float] | None = None,
+                _fn: Any = fn,
+            ) -> tuple[bool, str]:
+                try:
+                    res = _fn(positions, current=current, times=times)
+                except TypeError:
+                    res = _fn(positions)
                 if isinstance(res, tuple):
                     return bool(res[0]), str(res[1])
                 return bool(res), "" if res else "forgis.fk batch violation"
@@ -608,8 +617,17 @@ class LiveCellPolicyRunner:
                     target_z = max(target_z, float(fdata["source_bin"]["wall_top_z_m"]) + 0.12)
             except Exception:
                 pass
-        # Never hold _cell_lock across blocking move_j; _StopGuardedCell checks latch before every RPC!
-        res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
+        # Never hold _cell_lock across blocking move_j; both _StopGuardedCell AND go_home(..., should_stop=...)
+        # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or between lift and move_j!
+        stop_pred = lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        )
+        try:
+            res = safe_go_home(guarded, safe_z_m=target_z, verbose=False, should_stop=stop_pred)
+        except TypeError:
+            res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
         return f"moved to home ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
@@ -816,7 +834,16 @@ class LiveCellPolicyRunner:
                             elapsed_s=time.monotonic() - t0,
                         )
                     active_fk = self.fk_checker if self.fk_checker is not None else self._builtin_fk
-                    fk_ok, fk_reason = active_fk(positions)
+                    # Per forgis/fk.py check_batch docstring: when passing `current`, `times` must count from when
+                    # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
+                    # obs["position"] + [t + elapsed for t in times] so inference latency doesn't cause false refusals).
+                    arm_moved = float(np.max(np.abs(q_send - obs["position"]))) > 1e-4
+                    fk_current = q_send if arm_moved else obs["position"]
+                    fk_times = times if arm_moved else [round(t + max(0.0, elapsed), 4) for t in times]
+                    try:
+                        fk_ok, fk_reason = active_fk(positions, current=fk_current, times=fk_times)
+                    except TypeError:
+                        fk_ok, fk_reason = active_fk(positions)
                     if not fk_ok:
                         self.emergency_stop()
                         return StageResult(

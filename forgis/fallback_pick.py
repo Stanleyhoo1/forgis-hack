@@ -902,12 +902,27 @@ class FallbackPolicyRunner:
             msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
             self._planned_motions.append(msg)
             return msg
-        # Wrap cell in _StopGuardedCell so E-STOP / Soft Stop is checked right before capabilities(), state(),
-        # lift move_l(), and move_j() — never lost between RPCs!
+        # Wrap cell in _StopGuardedCell AND pass should_stop= to forgis.cell.go_home so E-STOP / Soft Stop is checked
+        # before capabilities(), state(), lift move_l(), AND move_j() — never lost between RPCs!
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
-        res = safe_go_home(
-            guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+        stop_pred = lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
         )
+        try:
+            res = safe_go_home(
+                guarded,
+                pose=pose_name,
+                speed=self.move_j_speed,
+                safe_z_m=self._effective_transit_z_m(),
+                verbose=False,
+                should_stop=stop_pred,
+            )
+        except TypeError:
+            res = safe_go_home(
+                guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+            )
         return f"moved to {pose_name} ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def go_home(self, stop_event: threading.Event | None = None) -> str:
