@@ -45,8 +45,81 @@ class Inspector(Protocol):
     def inspect(self, image_jpeg: bytes) -> InspectionVerdict: ...
 
 
-def center_crop_jpeg(image_jpeg: bytes, frac: float = 0.6) -> bytes:
-    """Crop the central fraction of a JPEG for higher-detail VLM/HSV inspection (returns original if cv2 fails)."""
+def detect_torn_rows(bgr: np.ndarray, abs_thresh: float = 14.0, mult_thresh: float = 5.0) -> np.ndarray:
+    """Return boolean mask of rows affected by GigE horizontal packet-loss tearing.
+
+    Tuned on UR12e_2 2048x1536 stills (clean row-diff median ~2.4, p99 ~6.9; torn rows spike to 20-55).
+    """
+    import cv2
+
+    if bgr is None or bgr.shape[0] < 8:
+        return np.zeros(0 if bgr is None else bgr.shape[0], dtype=bool)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    row_diff = np.mean(np.abs(np.diff(gray, axis=0)), axis=1)
+    med = float(np.median(row_diff))
+    thresh = max(abs_thresh, med * mult_thresh)
+    spikes = np.flatnonzero(row_diff > thresh)
+    mask = np.zeros(bgr.shape[0], dtype=bool)
+    if spikes.size == 0:
+        return mask
+    # Group closely spaced spike boundaries (<= 16 rows apart) into contiguous torn bands.
+    bands: list[tuple[int, int]] = []
+    start = int(spikes[0])
+    prev = start
+    for idx in spikes[1:]:
+        idx_i = int(idx)
+        if idx_i - prev <= 16:
+            prev = idx_i
+        else:
+            bands.append((start, prev + 1))
+            start = prev = idx_i
+    bands.append((start, prev + 1))
+    for a, b in bands:
+        # Ignore a single isolated sharp horizontal edge (e.g. table border); a tear has >= 2 spike transitions
+        # (top and bottom of the corrupted packet strip) within a narrow band.
+        if b - a >= 2:
+            mask[max(0, a) : min(bgr.shape[0], b + 1)] = True
+    return mask
+
+
+def repair_torn_rows(bgr: np.ndarray, max_band_rows: int = 32) -> tuple[np.ndarray, int]:
+    """Linearly interpolate narrow GigE torn horizontal row bands from adjacent clean rows.
+
+    Returns (repaired_bgr, num_repaired_rows). Bands wider than max_band_rows are left untouched to avoid
+    hallucinating large regions.
+    """
+    mask = detect_torn_rows(bgr)
+    total_torn = int(np.count_nonzero(mask))
+    if total_torn == 0:
+        return bgr, 0
+    out = bgr.copy()
+    h = bgr.shape[0]
+    repaired = 0
+    r = 0
+    while r < h:
+        if not mask[r]:
+            r += 1
+            continue
+        end = r
+        while end < h and mask[end]:
+            end += 1
+        band_len = end - r
+        if band_len <= max_band_rows:
+            top = r - 1 if r > 0 else end
+            bot = end if end < h else r - 1
+            if 0 <= top < h and 0 <= bot < h:
+                top_row = out[top].astype(np.float32)
+                bot_row = out[bot].astype(np.float32)
+                for k in range(band_len):
+                    alpha = (k + 1) / float(band_len + 1)
+                    out[r + k] = np.clip((1.0 - alpha) * top_row + alpha * bot_row, 0, 255).astype(np.uint8)
+                repaired += band_len
+        r = end
+    return out, repaired
+
+
+def center_crop_jpeg(image_jpeg: bytes, frac: float = 0.6, repair_tears: bool = True) -> bytes:
+    """Crop the central fraction of a JPEG for higher-detail VLM/HSV inspection (repairs narrow GigE tears)."""
     if not 0.1 <= frac < 1.0:
         return image_jpeg
     try:
@@ -57,6 +130,8 @@ def center_crop_jpeg(image_jpeg: bytes, frac: float = 0.6) -> bytes:
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if bgr is None or bgr.size == 0:
         return image_jpeg
+    if repair_tears:
+        bgr, _ = repair_torn_rows(bgr)
     h, w = bgr.shape[:2]
     cw, ch = max(1, int(w * frac)), max(1, int(h * frac))
     x0, y0 = (w - cw) // 2, (h - ch) // 2

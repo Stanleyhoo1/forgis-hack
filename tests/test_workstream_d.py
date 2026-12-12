@@ -20,13 +20,24 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import tempfile
 from forgis.fallback_pick import (
     DEFAULT_TABLE_Z_M,
+    FallbackPolicyRunner,
     FisheyeCalibration,
+    FloorConfig,
+    GripperCalibration,
     WorkspaceBox,
     detect_blocks,
 )
-from forgis.inspector import CosmosReason2Inspector, MockInspector, classify_color_hsv, parse_vlm_json
+from forgis.inspector import (
+    CosmosReason2Inspector,
+    MockInspector,
+    classify_color_hsv,
+    detect_torn_rows,
+    parse_vlm_json,
+    repair_torn_rows,
+)
 from forgis.kit_state import (
     STAGE1_PROMPT,
     InspectionVerdict,
@@ -282,6 +293,37 @@ class TestFallbackPick(unittest.TestCase):
         box = WorkspaceBox()
         self.assertTrue(box.contains([-0.20, 0.65, 0.15]))
         self.assertFalse(box.contains([-0.20, 0.65, 0.005]))  # below z_min (15 mm)
+
+    def test_floor_and_gripper_config_fingertip_drop_clearance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "floor.json"
+            gp = Path(td) / "gripper.json"
+            fp.write_text(json.dumps({"bin_floor_z_m": 0.010, "table_z_m": 0.0035}), encoding="utf-8")
+            gp.write_text(json.dumps({"empty_close_m": 0.0148, "open_width_m": 0.1384, "fingertip_rise_m": 0.023}),
+                          encoding="utf-8")
+            floor = FloorConfig.load(fp)
+            grip = GripperCalibration.load(gp)
+            runner = FallbackPolicyRunner(cell=None, floor=floor, gripper_calib=grip, dry_run_motions=True)
+            # 0.010 floor + 0.023 tip drop + 0.004 clearance = 0.037 m
+            self.assertAlmostEqual(runner.safe_grasp_z_m(), 0.037, places=6)
+
+    def test_torn_row_detection_and_repair(self) -> None:
+        # Smooth gradient image has zero torn rows
+        y = np.linspace(40, 200, 160, dtype=np.uint8)[:, None]
+        clean = np.repeat(np.repeat(y, 200, axis=1)[..., None], 3, axis=2)
+        self.assertEqual(int(np.count_nonzero(detect_torn_rows(clean))), 0)
+
+        # Inject a 10-row horizontal GigE packet-loss tear (rows 80..89)
+        torn = clean.copy()
+        torn[80:90:2] = 250
+        torn[81:90:2] = 15
+        mask = detect_torn_rows(torn)
+        self.assertGreaterEqual(int(np.count_nonzero(mask)), 10)
+        repaired, n_fixed = repair_torn_rows(torn)
+        self.assertGreaterEqual(n_fixed, 10)
+        # Repaired band should be close to original smooth gradient
+        err = float(np.mean(np.abs(repaired[80:90].astype(np.float32) - clean[80:90].astype(np.float32))))
+        self.assertLess(err, 8.0)
 
 
 if __name__ == "__main__":

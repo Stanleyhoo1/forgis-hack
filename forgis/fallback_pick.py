@@ -22,6 +22,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
+from forgis.inspector import repair_torn_rows
 from forgis.kit_state import InspectionVerdict, RouteDecision
 from forgis.orchestrator import (
     RobotTelemetry,
@@ -31,8 +32,67 @@ from forgis.orchestrator import (
 
 ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
+FLOOR_CONFIG_PATH = ROOT / "config" / "floor.json"
+GRIPPER_CONFIG_PATH = ROOT / "config" / "gripper.json"
 DEFAULT_TABLE_Z_M = 0.0035  # from cam2.json _about (table top near boards)
 VALID_RADIUS_FULLRES_PX = 900.0
+
+
+@dataclass(frozen=True)
+class FloorConfig:
+    """Bin-floor plane height in UR12e base frame (loaded from config/floor.json when available)."""
+
+    bin_floor_z_m: float = DEFAULT_TABLE_Z_M + 0.005
+    table_z_m: float = DEFAULT_TABLE_Z_M
+    source: str = "default"
+
+    @classmethod
+    def load(cls, path: Path | str = FLOOR_CONFIG_PATH) -> "FloorConfig":
+        p = Path(path)
+        if not p.is_file():
+            return cls()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        table_z = float(data.get("table_z_m", DEFAULT_TABLE_Z_M))
+        for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
+            if key in data and data[key] is not None:
+                return cls(bin_floor_z_m=float(data[key]), table_z_m=table_z, source=str(p))
+        if "plane" in data and isinstance(data["plane"], dict) and "z_m" in data["plane"]:
+            return cls(bin_floor_z_m=float(data["plane"]["z_m"]), table_z_m=table_z, source=str(p))
+        return cls(bin_floor_z_m=table_z + 0.005, table_z_m=table_z, source=str(p))
+
+
+@dataclass(frozen=True)
+class GripperCalibration:
+    """Robotiq 2F-140 width & fingertip-rise calibration (loaded from config/gripper.json when available).
+
+    On a 2F-140 parallel linkage, open fingertips sit up to ~23 mm higher than closed fingertips; when descending
+    with fingers open and then closing to grasp a 5-6 mm block, the tips sweep downward by fingertip_drop_on_close_m.
+    """
+
+    empty_close_m: float = 0.0148
+    open_width_m: float = 0.1384
+    fingertip_drop_on_close_m: float = 0.023  # conservative default until config/gripper.json specifies measured curve
+    source: str = "default"
+
+    @classmethod
+    def load(cls, path: Path | str = GRIPPER_CONFIG_PATH) -> "GripperCalibration":
+        p = Path(path)
+        if not p.is_file():
+            return cls()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        empty_close = float(data.get("empty_close_m", data.get("closed_width_m", 0.0148)))
+        open_width = float(data.get("open_width_m", 0.1384))
+        drop = 0.023
+        for key in ("fingertip_drop_on_close_m", "fingertip_rise_m", "tip_rise_open_m", "max_tip_rise_m"):
+            if key in data and data[key] is not None:
+                drop = float(data[key])
+                break
+        return cls(
+            empty_close_m=empty_close,
+            open_width_m=open_width,
+            fingertip_drop_on_close_m=max(0.0, drop),
+            source=str(p),
+        )
 
 
 def quat_xyzw_to_rotmat(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -240,9 +300,12 @@ class FallbackPolicyRunner:
         self,
         cell: Any,
         calib: FisheyeCalibration | None = None,
+        floor: FloorConfig | None = None,
+        gripper_calib: GripperCalibration | None = None,
         workspace: WorkspaceBox | None = None,
-        bin_floor_z_m: float = DEFAULT_TABLE_Z_M + 0.005,
-        grasp_z_offset_m: float = 0.018,
+        bin_floor_z_m: float | None = None,
+        grasp_z_offset_m: float = 0.012,
+        min_floor_clearance_m: float = 0.004,
         inspect_height_m: float = 0.14,
         approach_height_m: float = 0.12,
         safe_transit_z_m: float = 0.28,
@@ -252,12 +315,16 @@ class FallbackPolicyRunner:
         kit_pose: str = "kit_above",
         reject_pose: str = "reject_above",
         gripper_force_n: float = 20.0,
+        dry_run_motions: bool = False,
     ) -> None:
         self.cell = cell
         self.calib = calib or FisheyeCalibration.load()
+        self.floor = floor or FloorConfig.load()
+        self.gripper_calib = gripper_calib or GripperCalibration.load()
         self.workspace = workspace or WorkspaceBox()
-        self.bin_floor_z_m = float(bin_floor_z_m)
+        self.bin_floor_z_m = float(self.floor.bin_floor_z_m if bin_floor_z_m is None else bin_floor_z_m)
         self.grasp_z_offset_m = float(grasp_z_offset_m)
+        self.min_floor_clearance_m = float(min_floor_clearance_m)
         self.inspect_height_m = float(inspect_height_m)
         self.approach_height_m = float(approach_height_m)
         self.safe_transit_z_m = float(safe_transit_z_m)
@@ -267,8 +334,19 @@ class FallbackPolicyRunner:
         self.kit_pose = kit_pose
         self.reject_pose = reject_pose
         self.gripper_force_n = float(gripper_force_n)
+        self.dry_run_motions = bool(dry_run_motions)
         self._target_xyz: np.ndarray | None = None
+        self._planned_motions: list[str] = []
         self._cell_lock = threading.Lock()
+
+    def safe_grasp_z_m(self) -> float:
+        """Compute TCP z for grasping so closed 2F-140 fingertips clear the bin floor.
+
+        Accounts for the 2F-140 linkage fingertip drop when closing from open (~23 mm in config/gripper.json).
+        """
+        nominal = self.bin_floor_z_m + self.grasp_z_offset_m
+        min_safe = self.bin_floor_z_m + self.gripper_calib.fingertip_drop_on_close_m + self.min_floor_clearance_m
+        return max(self.workspace.z_min, nominal, min_safe)
 
     def telemetry(self) -> RobotTelemetry:
         try:
@@ -298,6 +376,10 @@ class FallbackPolicyRunner:
     def _move_pose(self, pose_name: str) -> str:
         from forgis.cell import go_home as safe_go_home
 
+        if self.dry_run_motions:
+            msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
+            self._planned_motions.append(msg)
+            return msg
         with self._cell_lock:
             res = safe_go_home(
                 self.cell, pose=pose_name, speed=self.move_j_speed, safe_z_m=self.safe_transit_z_m, verbose=False
@@ -313,6 +395,9 @@ class FallbackPolicyRunner:
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
         pose = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])]
+        if self.dry_run_motions:
+            self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={self.move_l_speed}")
+            return
         with self._cell_lock:
             self.cell.move_l(pose, speed=self.move_l_speed)
 
@@ -333,16 +418,19 @@ class FallbackPolicyRunner:
                 return StageResult(ok=False, reason="stopped before scan", elapsed_s=time.monotonic() - t0)
 
             with self._cell_lock:
-                self.cell.gripper_open()
+                if not self.dry_run_motions:
+                    self.cell.gripper_open()
                 st = self.cell.state()
                 raw = self.cell.image("cam2")
             bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                bgr, _ = repair_torn_rows(bgr)
             dets = detect_blocks(bgr, calib=self.calib)
             if not dets:
                 return StageResult(ok=False, reason="no block detected in cam2 source ROI", elapsed_s=time.monotonic() - t0)
 
             h, w = bgr.shape[:2]
-            pick_plane_z = self.bin_floor_z_m + self.grasp_z_offset_m
+            pick_plane_z = self.safe_grasp_z_m()
             hit = self.calib.pixel_to_plane_base(dets[0].u, dets[0].v, w, h, st["tcp_pose"], plane_z_m=pick_plane_z)
             if hit is None:
                 return StageResult(ok=False, reason="ray did not intersect bin floor", elapsed_s=time.monotonic() - t0)
@@ -387,16 +475,21 @@ class FallbackPolicyRunner:
             quat = list(st["tcp_pose"][3:])
             hit = self._target_xyz
 
-            above = [float(hit[0]), float(hit[1]), float(hit[2]) + self.approach_height_m]
-            grasp = [float(hit[0]), float(hit[1]), max(self.workspace.z_min, float(hit[2]))]
+            grasp_z = max(self.safe_grasp_z_m(), float(hit[2]))
+            above = [float(hit[0]), float(hit[1]), grasp_z + self.approach_height_m]
+            grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), max(above[2], self.safe_transit_z_m)]
 
             self._safe_move_l(above, quat, stop_event)
             self._safe_move_l(grasp, quat, stop_event)
-            with self._cell_lock:
-                self.cell.gripper_close(force=self.gripper_force_n)
-                gs = self.cell.gripper_state()
-            held_width = gs.get("width") if isinstance(gs, dict) else None
+            if self.dry_run_motions:
+                self._planned_motions.append(f"dry-run: gripper_close(force={self.gripper_force_n})")
+                held_width = self.gripper_calib.empty_close_m + 0.0055
+            else:
+                with self._cell_lock:
+                    self.cell.gripper_close(force=self.gripper_force_n)
+                    gs = self.cell.gripper_state()
+                held_width = gs.get("width") if isinstance(gs, dict) else None
             self._safe_move_l(lift, quat, stop_event)
 
             dest_pose = self.kit_pose if decision == RouteDecision.KIT else self.reject_pose
@@ -404,14 +497,19 @@ class FallbackPolicyRunner:
             if stop_event.is_set():
                 return StageResult(ok=False, reason="stopped before release", min_gripper_width_m=held_width,
                                    elapsed_s=time.monotonic() - t0)
-            with self._cell_lock:
-                self.cell.gripper_open()
-                gs_after = self.cell.gripper_state()
+            if self.dry_run_motions:
+                self._planned_motions.append("dry-run: gripper_open()")
+                after_width = self.gripper_calib.open_width_m
+            else:
+                with self._cell_lock:
+                    self.cell.gripper_open()
+                    gs_after = self.cell.gripper_state()
+                after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
             return StageResult(
                 ok=True,
                 reason=f"placed in {dest_pose}",
                 min_gripper_width_m=held_width,
-                last_gripper_width_m=gs_after.get("width") if isinstance(gs_after, dict) else None,
+                last_gripper_width_m=after_width,
                 steps=5,
                 elapsed_s=time.monotonic() - t0,
             )
