@@ -35,6 +35,7 @@ def test_round_trip():
     assert sent["video"]["front"].shape == (1, 1, 48, 64, 3) and sent["video"]["front"][0, 0, 0, 0, 2] == 255  # RGB
     assert sent["state"]["single_arm"].dtype == np.float32 and sent["state"]["gripper"].shape == (1, 1, 1)
     assert sent["language"][g.LANGUAGE_KEY] == [["approach and inspect the terminal block"]]
-    assert targets.shape == (16, 6) and np.allclose(targets[0], obs["position"], atol=1e-6)
+    assert isinstance(targets, list) and np.shape(targets) == (16, 6)
+    assert np.allclose(targets[0], obs["position"], atol=1e-6)
     assert abs(width - 0.035) < 1e-6
     socket.close(linger=0)

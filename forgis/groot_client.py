@@ -8,7 +8,7 @@ turned upright, as the dataset is with --flip cam1), cam2 -> "wrist", state "sin
     policy = GrootPolicy(host="<server>", port=5555)
     targets, gripper = policy(obs, task)   # obs: {"position": (6,), "gripper": 0..1, "images": {"cam1": bgr, "cam2": bgr}}
 
-targets is the (16, 6) chunk of absolute joint targets (rad), one per dataset frame (1/15 s) from the observation;
+targets is the 16 x 6 chunk (lists) of absolute joint targets (rad), one per dataset frame (1/15 s) from the observation;
 gripper is the first step's 0..1 command, or a width in metres when open_m and closed_m are given (policy_loop.py's form).
 
 Server, on the GPU box:  uv run python gr00t/eval/run_gr00t_server.py --model-path <checkpoint> \
@@ -99,9 +99,9 @@ class GrootPolicy:
     def reset(self) -> None:
         self.call("reset", {"options": None})
 
-    def __call__(self, obs: dict, task: str) -> tuple[np.ndarray, float | None]:
+    def __call__(self, obs: dict, task: str) -> tuple[list[list[float]], float | None]:
         action, _info = self.call("get_action", {"observation": observation(obs, task), "options": None})
-        targets = np.asarray(action["single_arm"], dtype=np.float64)[0]
+        targets = np.asarray(action["single_arm"], dtype=np.float64)[0].tolist()  # lists, as policy_loop.py checks them
         grip = float(np.clip(np.asarray(action["gripper"]).reshape(-1)[0], 0.0, 1.0))
         if self.open_m is not None and self.closed_m is not None:
             grip = self.open_m - grip * (self.open_m - self.closed_m)
@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         t0 = time.monotonic()
         targets, grip = policy(obs, args.task)
         times.append(time.monotonic() - t0)
-    print(f"targets {targets.shape}, gripper {grip:.2f}; round trip median {np.median(times) * 1000:.0f} ms, "
+    print(f"targets {len(targets)} x {len(targets[0])}, gripper {grip:.2f}; round trip median {np.median(times) * 1000:.0f} ms, "
           f"max {max(times) * 1000:.0f} ms over {args.n} (first {times[0] * 1000:.0f} ms)")
     return 0
 
