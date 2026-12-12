@@ -69,7 +69,7 @@ def gripper_closed(steps: dict) -> tuple[np.ndarray, np.ndarray]:
 
 def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, still_rad_s: float = 0.02,
                      min_s: float = 0.5, moved_rad: float = 0.05) -> tuple[int, int] | None:
-    """(first, end) steps of the inspection pause, or None.
+    """(first, end) steps of the inspection pause (end exclusive: where stage 2 starts), or None.
 
     The first run of at least min_s where every joint moves slower than still_rad_s, after the arm has moved
     moved_rad in total and before the gripper first closes past half.
@@ -89,7 +89,7 @@ def inspection_pause(joints: np.ndarray, gripper: np.ndarray, fps: float, still_
         if (not still or k == len(speed) - 1) and run_start is not None:
             end = k + 1 if still else k
             if end - run_start >= need:
-                return run_start, min(end + 1, len(joints))
+                return run_start, end  # the last stage-1 step (end - 1) is still, so its action stays put
             run_start = None
     return None
 
