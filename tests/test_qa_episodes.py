@@ -897,6 +897,8 @@ def test_exclude_out_consumed_directly_by_mcap_to_lerobot(tmp_path, monkeypatch)
             "whole": len(folders),
             "gripper_commands": 0,
             "servo_actions": 0,
+            "stage1_fallback": 0,
+            "stage1_only": 0,
             "skipped": [],
         }
 
