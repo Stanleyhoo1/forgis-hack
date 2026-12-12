@@ -178,3 +178,37 @@ def test_repeated_corrupt_frame_takes_nearest_per_row():
     frames = [jpeg(10)] * 2 + [b"\xff\xd8broken"] * 4 + [jpeg(200)] * 2
     fixed, bad, _ = m.patch_corrupt(frames)
     assert bad == 1 and fixed[2:4] == [frames[0]] * 2 and fixed[4:6] == [frames[7]] * 2
+
+
+def test_skill_log_commands_and_prompts(tmp_path, monkeypatch):
+    s = synthetic(task=json.dumps({"stage1": "approach and inspect the blue terminal block", "stage2": "unused"}))
+    folder = tmp_path / "ep"
+    folder.mkdir()
+    (folder / "episode.json").write_text("{}")
+    clock = 100.0
+    (folder / "skills.jsonl").write_text(
+        json.dumps({"skill": "approach_inspect", "stage": 1, "start": clock, "end": clock + 2, "prompt": "p1"}) + "\n"
+        + json.dumps({"skill": "pick", "stage": 2, "start": clock + 2.0, "end": clock + 4, "prompt": "p2"}) + "\n")
+    servo_q = np.full(6, 0.5)
+    told = {"start": clock, "gripper": [(clock + 3.0, 1.0)], "servo": [(clock + 2.5, servo_q)]}
+    monkeypatch.setattr(m, "read", lambda folder, fps=None: s)
+    monkeypatch.setattr(m, "read_commands", lambda folder, middle: told)
+    out = tmp_path / "ds"
+    report = m.convert([folder], out)
+    assert report["by_skill_log"] == 1 and report["written"] == 2
+    tasks = [json.loads(l)["task"] for l in (out / "meta/tasks.jsonl").read_text().splitlines()]
+    assert tasks == ["p1", "p2"]
+    one = pd.read_parquet(out / "data/chunk-000/episode_000000.parquet")
+    two = pd.read_parquet(out / "data/chunk-000/episode_000001.parquet")
+    assert len(one) == 30 - 15 and one["timestamp"].iloc[0] >= 0  # first second skipped, cut at the stage-2 stamp
+    actions = np.stack(two["action"].to_numpy())
+    t = 2.0 + np.arange(len(two)) / FPS + 1 / FPS  # each row's action time, from the episode's first step
+    assert np.all(actions[t >= 3.0, 6] == 1.0)  # commanded close carried forward
+    near = (t >= 2.5) & (t - 2.5 <= 0.1)
+    assert near.any() and np.allclose(actions[near, :6], servo_q)
+
+
+def test_task_prompts():
+    assert m.task_prompts(None) == (None, None)
+    assert m.task_prompts("pick it") == (None, "pick it")
+    assert m.task_prompts(json.dumps({"stage1": "a", "stage2": "b", "colour": "blue"})) == ("a", "b")

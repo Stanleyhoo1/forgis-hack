@@ -5,11 +5,17 @@
 
 Needs: pip install mcap mcap-ros2-support numpy pandas pyarrow, and ffmpeg on the PATH. No ROS and no cell.
 
-Each episode is read with example_scripts/read_episode.py (one step per camera frame, actions = the next step's
-joints and gripper), then, unless --no-split, cut at the inspection pause (PLAN.md): the first time the arm holds
-still after moving and before the gripper closes. The part up to the end of the pause becomes a "stage 1" episode
-with --stage1-task; the rest a "stage 2" episode with the episode's own task (episode.json) or --stage2-task. An
-episode with no pause is kept whole, with its own task, and reported.
+Each episode is read with example_scripts/read_episode.py: messages matched by header.stamp, one step per frame on a
+timeline shared by cam1 and cam2, actions = the next step's joints and gripper. Where the bag holds them, the actions
+are what was commanded instead (PLAN.md 7.2): /robot/servo_applied's targets while the servo drove the arm, and
+/gripper/command as binary open/close carried forward. The first --skip-s seconds are dropped.
+
+Unless --no-split, each episode is cut into "stage 1" and "stage 2" at the first stage-2 skill in its skill log
+(<episode>/skills.jsonl or --skill-logs/<episode id>.skills.jsonl; one JSON line per skill: "skill", "stage",
+"start", "end" in the cell clock's seconds, "prompt"), each part trained on its skill's canonical prompt. Without a
+log, the cut is the inspection pause: the first time the arm holds still after moving and before the gripper closes;
+the prompts come from record_start's task when it is JSON {"stage1", "stage2", ...} (a plain task is the stage-2
+prompt), else --stage1-task and --stage2-task. An episode with neither is kept whole and reported.
 
 Output (GR00T-flavoured LeRobot v2, laid out like Isaac-GR00T's demo_data/cube_to_bowl_5):
   meta/info.json, meta/episodes.jsonl, meta/tasks.jsonl, meta/modality.json (stats: GR00T's gr00t/data/stats.py)
@@ -42,6 +48,98 @@ OPEN_M, CLOSED_M = 0.1384, 0.0148
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"]
 VIDEO_NAMES = {"cam2": "wrist", "cam1": "front"}  # modality.json keys GR00T sees: video.wrist, video.front
 FAILED = {"fail", "failed", "failure", "discard", "discarded"}
+SKIP_S = 1.0  # dropped from each episode's start (PLAN.md 7.2)
+
+
+def task_prompts(task: str | None) -> tuple[str | None, str | None]:
+    """(stage-1, stage-2) prompts from record_start's task: JSON {"stage1": ..., "stage2": ..., ...} (PLAN.md 7.1), or
+    a plain string, taken as the stage-2 prompt."""
+    if not task:
+        return None, None
+    try:
+        data = json.loads(task)
+    except ValueError:
+        return None, task
+    if isinstance(data, dict):
+        return data.get("stage1"), data.get("stage2")
+    return None, task
+
+
+def skill_log(folder: Path, info: dict, logs: Path | None) -> list[dict]:
+    """The episode's skill log: <folder>/skills.jsonl, else <logs>/<episode id>.skills.jsonl. One JSON object per
+    line: {"skill", "stage": 1|2, "start", "end" (s, the cell's clock: state()['stamp']), "prompt"}."""
+    names = [n for n in (info.get("id"), info.get("episode_id"), info.get("episode"), folder.name) if isinstance(n, str)]
+    for path in [folder / "skills.jsonl", *((logs / f"{n}.skills.jsonl") for n in names if logs)]:
+        if path.is_file():
+            return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return []
+
+
+def command_closed(msg, middle: float) -> float | None:
+    """A /gripper/command message as 1 (close) or 0 (open), or None if its fields aren't recognised."""
+    for name in ("command", "action", "mode", "type"):
+        value = getattr(msg, name, None)
+        if isinstance(value, str):
+            value = value.lower()
+            if "close" in value or "grip" in value:
+                return 1.0
+            if "open" in value or "release" in value:
+                return 0.0
+    for name in ("width", "position", "target_width"):
+        value = getattr(msg, name, None)
+        if isinstance(value, (int, float)) and np.isfinite(value):
+            return 1.0 if value < middle else 0.0
+    return None
+
+
+def servo_target(msg) -> np.ndarray | None:
+    """A /robot/servo_applied message's joint targets (rad), or None if its fields aren't recognised."""
+    for name in ("position", "positions", "target", "targets", "q"):
+        value = getattr(msg, name, None)
+        if value is not None and not isinstance(value, str):
+            try:
+                q = np.asarray(list(value), dtype=float)
+            except (TypeError, ValueError):
+                continue
+            if q.ndim == 1 and q.size:
+                return q
+    return None
+
+
+def read_commands(folder: Path, middle: float) -> dict:
+    """What the arm and gripper were told, from the bag: "start" (the cell-clock time of read()'s first step),
+    "gripper" [(t, 0|1)] from /gripper/command, "servo" [(t, joints)] from /robot/servo_applied. {} without a bag."""
+    bag = folder / "bag" / "bag_0.mcap"
+    if not bag.is_file():
+        return {}
+    from mcap.reader import make_reader
+    from mcap_ros2.decoder import DecoderFactory
+    from read_episode import taken
+
+    first: dict[str, float] = {}
+    gripper, servo, unknown = [], [], set()
+    with open(bag, "rb") as f:
+        for _, channel, _, msg in make_reader(f, decoder_factories=[DecoderFactory()]).iter_decoded_messages():
+            topic = channel.topic
+            if topic == "/robot/state" or (topic.startswith("/cameras/") and topic.endswith("/image")):
+                first[topic] = min(first.get(topic, np.inf), taken(msg))
+            elif topic == "/gripper/command":
+                value = command_closed(msg, middle)
+                gripper.append((taken(msg), value)) if value is not None else unknown.add(topic)
+            elif topic == "/robot/servo_applied":
+                q = servo_target(msg)
+                servo.append((taken(msg), q)) if q is not None else unknown.add(topic)
+    for topic in unknown:
+        print(f"{folder.name}: {topic} fields not recognised; using the measured next step instead")
+    return {"start": max(first.values()) if first else None, "gripper": sorted(gripper, key=lambda c: c[0]),
+            "servo": sorted(servo, key=lambda c: c[0])}
+
+
+def held(commands: list[tuple[float, object]], times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For each time, the index of the last command at or before it, and whether there was one."""
+    stamps = np.array([t for t, _ in commands])
+    index = np.searchsorted(stamps, times, side="right") - 1
+    return np.maximum(index, 0), index >= 0
 
 
 def episode_folders(paths: list[str]) -> list[Path]:
@@ -305,7 +403,7 @@ class Writer:
 
 def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str = STAGE1_TASK,
             stage2_task: str | None = None, flip: set[str] = frozenset(), fps: float | None = None,
-            keep_failed: bool = False) -> dict:
+            keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None) -> dict:
     """Write the dataset; returns counts of what was written and skipped."""
     if out.exists():
         out_abs = out.resolve()
@@ -314,7 +412,8 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             raise ValueError(f"--out {out} holds the episodes being converted ({inside[0]}); pick another folder")
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip))
-    report = {"episodes_in": len(folders), "written": 0, "split": 0, "whole": 0, "skipped": []}
+    report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
+              "gripper_commands": 0, "servo_actions": 0, "skipped": []}
     for folder in folders:
         try:
             steps = read(folder, fps)
@@ -327,18 +426,50 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             report["skipped"].append(f"{folder.name}: outcome {outcome}")
             continue
         g, g_next = gripper_closed(steps)
+        joints = steps["joints"].shape[1]
+        next_joints = steps["action"][:, :joints].copy()
+        gripper_info = info.get("gripper") or {}
+        middle = 0.5 * (gripper_info.get("open_width_m", OPEN_M) + gripper_info.get("closed_width_m", CLOSED_M))
+        told = read_commands(folder, middle)
+        clock = told.get("start")
+        if clock is not None:
+            action_t = clock + steps["t"] + 1.0 / steps["fps"]  # an action is where things are at the next step
+            if told["gripper"]:  # binary open/close as commanded, carried forward; measured before the first one
+                index, known = held(told["gripper"], action_t)
+                g_next = np.where(known, [told["gripper"][i][1] for i in index], g_next)
+                report["gripper_commands"] += 1
+            if told["servo"]:  # the servo's own targets while it drove the arm (within 0.1 s of a target)
+                index, known = held(told["servo"], action_t)
+                for k in np.flatnonzero(known):
+                    t, q = told["servo"][index[k]]
+                    if action_t[k] - t <= 0.1 and len(q) == joints:
+                        next_joints[k] = q
+                report["servo_actions"] += 1
         state = np.column_stack([steps["joints"], g])
-        action = np.column_stack([steps["action"][:, : steps["joints"].shape[1]], g_next])
-        task = stage2_task or info.get("task") or "pick the terminal block and place it"
-        pause = inspection_pause(steps["joints"], g, steps["fps"], steps["action"][:, : steps["joints"].shape[1]]) if split else None
-        if pause is None:
-            cuts = [(0, len(state), task)]
-            report["whole"] += 1
-            if split:
-                print(f"{folder.name}: no inspection pause found, kept whole")
+        action = np.column_stack([next_joints, g_next])
+        stage1_prompt, stage2_prompt = task_prompts(info.get("task"))
+        task = stage2_task or stage2_prompt or "pick the terminal block and place it"
+        first_task = stage1_prompt or stage1_task
+        log = skill_log(folder, info, skill_logs) if split else []
+        stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
+        begin = int(np.searchsorted(steps["t"], skip_s))  # the first second or so: cameras settling
+        if stage2 and clock is not None:
+            first2 = min(stage2, key=lambda entry: entry["start"])
+            cut = int(np.searchsorted(clock + steps["t"], first2["start"]))
+            stage1 = [entry for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
+            first_task = stage1[0]["prompt"] if stage1 else first_task
+            cuts = [(begin, cut, first_task), (max(begin, cut), len(state), stage2_task or first2.get("prompt") or task)]
+            report["by_skill_log"] += 1
         else:
-            cuts = [(0, pause[1], stage1_task), (pause[1], len(state), task)]
-            report["split"] += 1
+            pause = inspection_pause(steps["joints"], g, steps["fps"], steps["action"][:, :joints]) if split else None
+            if pause is None:
+                cuts = [(begin, len(state), task)]
+                report["whole"] += 1
+                if split:
+                    print(f"{folder.name}: no skill log or inspection pause found, kept whole")
+            else:
+                cuts = [(begin, pause[1], first_task), (max(begin, pause[1]), len(state), task)]
+                report["split"] += 1
         for a, b, text in cuts:
             if b - a < 2:
                 continue
@@ -359,6 +490,8 @@ def main(argv=None) -> int:
     parser.add_argument("--flip", nargs="*", default=[], metavar="CAMERA", help="turn these cameras 180 degrees")
     parser.add_argument("--fps", type=float, help="steps a second (the cameras' rate unless given)")
     parser.add_argument("--keep-failed", action="store_true", help="also convert episodes recorded as failed")
+    parser.add_argument("--skip-s", type=float, default=SKIP_S, help="seconds dropped from each episode's start")
+    parser.add_argument("--skill-logs", help="folder of <episode id>.skills.jsonl (else <episode>/skills.jsonl)")
     args = parser.parse_args(argv)
     folders = episode_folders(args.episodes)
     if not folders:
@@ -366,11 +499,14 @@ def main(argv=None) -> int:
         return 1
     try:
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
-                         set(args.flip), args.fps, args.keep_failed)
+                         set(args.flip), args.fps, args.keep_failed, args.skip_s,
+                         Path(args.skill_logs) if args.skill_logs else None)
     except ValueError as e:
         print(e)
         return 1
-    print(f"{report['episodes_in']} episodes in: {report['split']} split, {report['whole']} whole, "
+    print(f"{report['episodes_in']} episodes in: {report['by_skill_log']} split by skill log, {report['split']} at "
+          f"the inspection pause, {report['whole']} whole; gripper commands used in {report['gripper_commands']}, "
+          f"servo targets in {report['servo_actions']}; "
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:
         print("  skipped", line)
