@@ -101,9 +101,45 @@ def test_corrupt_frames_keep_count(tmp_path):
     import subprocess
     frames = [jpeg(i * 20) for i in range(10)]
     frames[0], frames[4], frames[9] = b"garbage", frames[4][: len(frames[4]) // 2], b""
-    fixed, bad = m.patch_corrupt(frames)
+    fixed, bad, torn = m.patch_corrupt(frames)
     assert bad == 3 and fixed[0] == frames[1] and fixed[9] == frames[8] and len(fixed) == 10
     m.encode(fixed, tmp_path / "v.mp4", 10, False)
     n = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames",
                         "-of", "csv=p=0", str(tmp_path / "v.mp4")], capture_output=True, text=True).stdout
     assert int(n) == 10
+
+
+def scene(seed=0, h=480, w=640):
+    rng = np.random.default_rng(seed)
+    blobs = Image.fromarray(rng.integers(30, 170, (h // 40, w // 40)).astype(np.uint8)).resize((w, h), Image.BILINEAR)
+    img = np.asarray(blobs, dtype=np.float32) + rng.normal(0, 6, (h, w))
+    img[h // 2:] += 70  # a real full-width edge (table), coherent in sign
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def encoded(grey):
+    buf = io.BytesIO()
+    Image.fromarray(np.repeat(grey[..., None], 3, axis=2)).save(buf, "JPEG", quality=90)
+    return buf.getvalue()
+
+
+def test_torn_frames():
+    base = scene()
+    rng = np.random.default_rng(1)
+    still = [np.clip(base + rng.normal(0, 3, base.shape), 0, 255).astype(np.uint8) for _ in range(8)]
+    moving = [np.roll(base, 4 * k, axis=1) for k in range(8)]  # the wrist camera sweeping
+    for clip in (still, moving):
+        assert m.frame_states([encoded(f) for f in clip]) == ["ok"] * 8
+    filled = still[3].copy()
+    filled[200:260] = 128  # packet loss filled with grey
+    shifted = still[5].copy()
+    shifted[300:] = np.roll(still[5][300:], 37, axis=1)  # rows shifted sideways
+    frames = [encoded(f) for f in still]
+    frames[3], frames[5] = encoded(filled), encoded(shifted)
+    assert m.frame_states(frames) == ["ok"] * 3 + ["torn", "ok", "torn", "ok", "ok"]
+    fixed, bad, torn = m.patch_corrupt(frames)
+    assert (bad, torn) == (2, 2) and fixed[3] in (frames[2], frames[4])
+    frames[1:6] = [encoded(filled)] * 5
+    frames[2] = encoded(shifted)
+    _, bad, torn = m.patch_corrupt(frames, max_torn_share=0.2)  # mostly torn: warn, don't patch
+    assert bad == 0 and torn > 0
