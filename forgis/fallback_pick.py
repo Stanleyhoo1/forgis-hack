@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
 FLOOR_CONFIG_PATH = ROOT / "config" / "floor.json"
 GRIPPER_CONFIG_PATH = ROOT / "config" / "gripper.json"
-DEFAULT_TABLE_Z_M = 0.0035  # calibration board top near (-0.16, 0.86) m
+DEFAULT_TABLE_Z_M = 0.0  # placeholder for dry-run/tests only (table moved; live mode requires config/floor.json from touch_off.py)
 VALID_RADIUS_FULLRES_PX = 900.0
 
 # PLAN.md §4 motion defaults (always pass speed & accel explicitly; 0 uses cell's slow default)
@@ -74,9 +74,13 @@ class FloorConfig:
     table_z_m: float = DEFAULT_TABLE_Z_M
     source_bin: BinFootprint | None = None
     source: str = "default"
+    has_bin_floor: bool = False
+    mean_bin_floor_z_m: float | None = None
 
     @property
     def bin_floor_z_m(self) -> float:
+        if self.mean_bin_floor_z_m is not None:
+            return self.mean_bin_floor_z_m
         return self.plane_abc[2]
 
     def z_at(self, x: float, y: float) -> float:
@@ -90,6 +94,13 @@ class FloorConfig:
             return cls()
         data = json.loads(p.read_text(encoding="utf-8"))
         table_z = float(data.get("table_z_m", DEFAULT_TABLE_Z_M))
+        mean_bin_z: float | None = None
+        if data.get("bin_floor_z_m") is not None:
+            mean_bin_z = float(data["bin_floor_z_m"])
+        elif isinstance(data.get("bin_floor"), dict) and isinstance(data["bin_floor"].get("points"), list):
+            pts = data["bin_floor"]["points"]
+            if pts:
+                mean_bin_z = float(np.mean([float(pt[2]) for pt in pts if len(pt) >= 3]))
         src_bin: BinFootprint | None = None
         sb = data.get("source_bin")
         if isinstance(sb, dict) and all(k in sb for k in ("x_min", "x_max", "y_min", "y_max")):
@@ -102,7 +113,14 @@ class FloorConfig:
             )
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
             a, b, c = (float(v) for v in data["plane_abc"])
-            return cls(plane_abc=(a, b, c), table_z_m=table_z, source_bin=src_bin, source=str(p))
+            return cls(
+                plane_abc=(a, b, c),
+                table_z_m=table_z,
+                source_bin=src_bin,
+                source=str(p),
+                has_bin_floor=True,
+                mean_bin_floor_z_m=mean_bin_z,
+            )
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
             if all(k in pl for k in ("a", "b", "c")):
@@ -111,23 +129,39 @@ class FloorConfig:
                     table_z_m=table_z,
                     source_bin=src_bin,
                     source=str(p),
+                    has_bin_floor=True,
+                    mean_bin_floor_z_m=mean_bin_z,
                 )
             if "z_m" in pl:
+                z_val = float(pl["z_m"])
                 return cls(
-                    plane_abc=(0.0, 0.0, float(pl["z_m"])),
+                    plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
                     source_bin=src_bin,
                     source=str(p),
+                    has_bin_floor=True,
+                    mean_bin_floor_z_m=mean_bin_z if mean_bin_z is not None else z_val,
                 )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
+                z_val = float(data[key])
                 return cls(
-                    plane_abc=(0.0, 0.0, float(data[key])),
+                    plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
                     source_bin=src_bin,
                     source=str(p),
+                    has_bin_floor=True,
+                    mean_bin_floor_z_m=z_val,
                 )
-        return cls(plane_abc=(0.0, 0.0, table_z + 0.005), table_z_m=table_z, source_bin=src_bin, source=str(p))
+        # table_only floor.json (e.g. touch_off.py table ran, but touch_off.py bin has not run yet)
+        return cls(
+            plane_abc=(0.0, 0.0, table_z + 0.005),
+            table_z_m=table_z,
+            source_bin=src_bin,
+            source=f"{p}:table_only",
+            has_bin_floor=False,
+            mean_bin_floor_z_m=None,
+        )
 
 
 @dataclass(frozen=True)
@@ -142,8 +176,9 @@ class GripperCalibration:
     empty_close_m: float = 0.0148
     open_width_m: float = 0.1384
     reading_slope: float = 0.88
-    # Optional piecewise-linear tables: sorted pairs of (actual_mm, commanded_or_reading_m) and (actual_mm, rise_m)
+    # Optional piecewise-linear tables: sorted pairs of (actual_mm, command_m), (actual_mm, reading_m), (actual_mm, rise_m)
     width_table: tuple[tuple[float, float], ...] = ()
+    reading_table: tuple[tuple[float, float], ...] = ()
     delta_table: tuple[tuple[float, float], ...] = (
         (0.0, 0.0),
         (20.0, 0.003),
@@ -170,10 +205,12 @@ class GripperCalibration:
     def reading_m_to_actual_mm(self, reading_m: float) -> float:
         """Inverse map from cell gripper_state()['width'] (m) to physical opening (actual mm)."""
         r = float(reading_m)
-        if len(self.width_table) >= 2:
-            ys = [pt[0] for pt in self.width_table]
-            xs = [pt[1] for pt in self.width_table]
-            return float(np.interp(r, xs, ys))
+        table = self.reading_table if len(self.reading_table) >= 2 else self.width_table
+        if len(table) >= 2:
+            ys = [pt[0] for pt in table]
+            xs = [pt[1] for pt in table]
+            order = np.argsort(xs)
+            return float(np.interp(r, [xs[i] for i in order], [ys[i] for i in order]))
         return max(0.0, (r - self.empty_close_m) * 1000.0 / max(1e-6, self.reading_slope))
 
     def delta_m(self, actual_mm: float) -> float:
@@ -196,19 +233,27 @@ class GripperCalibration:
         slope = float(data.get("reading_slope", 0.88))
 
         width_table: list[tuple[float, float]] = []
+        reading_table: list[tuple[float, float]] = []
         raw_wm = data.get("width_map") or data.get("width_table")
         if isinstance(raw_wm, dict):
             for k, v in raw_wm.items():
                 width_table.append((float(k), float(v)))
+                reading_table.append((float(k), float(v)))
         elif isinstance(raw_wm, list):
             for item in raw_wm:
                 if isinstance(item, dict) and "actual_mm" in item:
+                    actual = float(item["actual_mm"])
                     cmd = item.get("command_m", item.get("reading_m"))
+                    rd = item.get("reading_m", item.get("command_m"))
                     if cmd is not None:
-                        width_table.append((float(item["actual_mm"]), float(cmd)))
+                        width_table.append((actual, float(cmd)))
+                    if rd is not None:
+                        reading_table.append((actual, float(rd)))
                 elif isinstance(item, (list, tuple)) and len(item) == 2:
                     width_table.append((float(item[0]), float(item[1])))
+                    reading_table.append((float(item[0]), float(item[1])))
         width_table.sort(key=lambda pair: pair[0])
+        reading_table.sort(key=lambda pair: pair[0])
 
         delta_table: list[tuple[float, float]] = []
         raw_dt = data.get("delta_w_m") or data.get("fingertip_rise_table") or data.get("delta_table")
@@ -223,6 +268,19 @@ class GripperCalibration:
                         delta_table.append((float(item["actual_mm"]), float(rise)))
                 elif isinstance(item, (list, tuple)) and len(item) == 2:
                     delta_table.append((float(item[0]), float(item[1])))
+        if not delta_table and isinstance(data.get("delta_by_reading"), list):
+            # Fallback when touch_off.py gripper skipped ruler gaps: map reading_m -> approx actual_mm
+            tmp_cal = cls(
+                empty_close_m=empty_close,
+                open_width_m=open_width,
+                reading_slope=slope,
+                width_table=tuple(width_table),
+                reading_table=tuple(reading_table),
+            )
+            for item in data["delta_by_reading"]:
+                if isinstance(item, dict) and "reading_m" in item and item.get("rise_m") is not None:
+                    actual_est = tmp_cal.reading_m_to_actual_mm(float(item["reading_m"]))
+                    delta_table.append((actual_est, float(item["rise_m"])))
         delta_table.sort(key=lambda pair: pair[0])
 
         drop = cls.fingertip_drop_on_close_m
@@ -238,6 +296,7 @@ class GripperCalibration:
             open_width_m=open_width,
             reading_slope=slope,
             width_table=tuple(width_table),
+            reading_table=tuple(reading_table),
             delta_table=tuple(delta_table) if delta_table else cls.delta_table,
             fingertip_drop_on_close_m=max(0.0, drop),
             source=str(p),
@@ -552,12 +611,28 @@ class FallbackPolicyRunner:
         self.estop_cell = estop_cell if estop_cell is not None else cell
         self.calib = calib or FisheyeCalibration.load()
         self.floor = (
-            FloorConfig(plane_abc=(0.0, 0.0, float(bin_floor_z_m)), source="override")
+            FloorConfig(
+                plane_abc=(0.0, 0.0, float(bin_floor_z_m)),
+                table_z_m=float(bin_floor_z_m),
+                source="override",
+                has_bin_floor=True,
+                mean_bin_floor_z_m=float(bin_floor_z_m),
+            )
             if bin_floor_z_m is not None
             else (floor or FloorConfig.load())
         )
         self.gripper_calib = gripper_calib or GripperCalibration.load()
-        self.workspace = workspace or WorkspaceBox()
+        if workspace is not None:
+            self.workspace = workspace
+        elif self.floor.has_bin_floor:
+            # Adapt Z bounds to the measured table/bin-floor height (the table can move up or down)
+            low_z = min(self.floor.table_z_m, self.floor.bin_floor_z_m)
+            self.workspace = WorkspaceBox(
+                z_min=low_z - 0.030,
+                z_max=max(0.70, self.floor.table_z_m + 0.70),
+            )
+        else:
+            self.workspace = WorkspaceBox()
         self.h_c_m = float(h_c_m)
         self.min_floor_clearance_m = float(min_floor_clearance_m)
         self.block_grasp_width_mm = float(block_grasp_width_mm)
@@ -592,14 +667,15 @@ class FallbackPolicyRunner:
         self._estop_latched.clear()
 
     def _effective_transit_z_m(self) -> float:
-        wall_clear = (self.floor.source_bin.wall_top_z_m + 0.12) if self.floor.source_bin is not None else 0.25
-        return max(self.safe_transit_z_m, wall_clear, 0.25)
+        table_clear = self.floor.table_z_m + 0.25
+        wall_clear = (self.floor.source_bin.wall_top_z_m + 0.12) if self.floor.source_bin is not None else table_clear
+        return max(self.safe_transit_z_m, wall_clear, table_clear, 0.25)
 
     def _require_live_calibration(self) -> str | None:
         if self.dry_run_motions or self.allow_uncalibrated_floor:
             return None
-        if self.floor.source == "default":
-            return "refused live fallback: config/floor.json not loaded"
+        if self.floor.source == "default" or not self.floor.has_bin_floor:
+            return "refused live fallback: config/floor.json missing measured bin floor plane (run scripts/touch_off.py bin)"
         if self.floor.source_bin is None:
             return "refused live fallback: floor.json missing measured source_bin XY bounds"
         return None

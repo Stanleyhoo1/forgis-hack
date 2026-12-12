@@ -500,6 +500,104 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         orch.reset()
         self.assertFalse(orch.snapshot()["estop_latched"])
 
+    def test_touch_off_schema_and_moved_table_height(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. table-only floor.json from `touch_off.py table` MUST refuse live fallback
+            floor_p = Path(td) / "floor.json"
+            floor_p.write_text(
+                json.dumps({"table_plane_abc": [0.0, 0.0, 0.12], "table_z_m": 0.12}),
+                encoding="utf-8",
+            )
+            fc_table_only = FloorConfig.load(floor_p)
+            self.assertFalse(fc_table_only.has_bin_floor)
+            fb_only = FallbackPolicyRunner(cell=None, floor=fc_table_only, dry_run_motions=False)
+            self.assertIsNotNone(fb_only._require_live_calibration())
+
+            # 2. Raised table (+0.12 m) with tilted plane_abc + bin_floor_z_m + source_bin
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.002, -0.001, 0.12],
+                        "table_z_m": 0.12,
+                        "plane_abc": [0.01, 0.0, 0.130],
+                        "bin_floor_z_m": 0.128,
+                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_high = FloorConfig.load(floor_p)
+            self.assertTrue(fc_high.has_bin_floor)
+            self.assertAlmostEqual(fc_high.bin_floor_z_m, 0.128, places=4)
+            self.assertAlmostEqual(fc_high.source_bin.wall_top_z_m, 0.245, places=4)
+            fb_high = FallbackPolicyRunner(cell=None, floor=fc_high, dry_run_motions=False)
+            self.assertIsNone(fb_high._require_live_calibration())
+            self.assertGreaterEqual(fb_high._effective_transit_z_m(), 0.37)
+
+            # 3. Lowered table (-0.08 m): workspace z_min adapts below 0.015 so valid grasps aren't clamped
+            floor_p.write_text(
+                json.dumps(
+                    {
+                        "table_plane_abc": [0.0, 0.0, -0.08],
+                        "table_z_m": -0.08,
+                        "plane_abc": [0.0, 0.0, -0.075],
+                        "bin_floor_z_m": -0.075,
+                        "source_bin": {"x_min": -0.4, "x_max": 0.0, "y_min": 0.4, "y_max": 0.8},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fc_low = FloorConfig.load(floor_p)
+            fb_low = FallbackPolicyRunner(cell=None, floor=fc_low, dry_run_motions=False)
+            self.assertLess(fb_low.workspace.z_min, -0.09)
+            gz_low = fb_low.safe_grasp_z_m(-0.2, 0.6, width_mm=6.0)
+            self.assertAlmostEqual(gz_low, -0.073, places=3)
+
+            # 4. Exact touch_off.py gripper schema (distinct command_m vs reading_m + delta_w_m + delta_by_reading)
+            grip_p = Path(td) / "gripper.json"
+            grip_p.write_text(
+                json.dumps(
+                    {
+                        "empty_close_m": 0.0148,
+                        "open_width_m": 0.1384,
+                        "width_map": [
+                            {"command_m": 0.015, "reading_m": 0.0148, "actual_mm": 0.0},
+                            {"command_m": 0.060, "reading_m": 0.0560, "actual_mm": 45.0},
+                            {"command_m": 0.138, "reading_m": 0.1384, "actual_mm": 140.0},
+                        ],
+                        "delta_w_m": [
+                            {"actual_mm": 0.0, "rise_m": 0.0},
+                            {"actual_mm": 45.0, "rise_m": 0.011},
+                            {"actual_mm": 140.0, "rise_m": 0.024},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gc = GripperCalibration.load(grip_p)
+            self.assertAlmostEqual(gc.actual_mm_to_command_m(45.0), 0.060, places=4)
+            self.assertAlmostEqual(gc.reading_m_to_actual_mm(0.0560), 45.0, places=2)
+            self.assertAlmostEqual(gc.delta_m(45.0), 0.011, places=4)
+
+            # delta_by_reading fallback when ruler gaps were skipped
+            grip_p.write_text(
+                json.dumps(
+                    {
+                        "empty_close_m": 0.0148,
+                        "open_width_m": 0.1384,
+                        "width_map": [],
+                        "delta_w_m": [],
+                        "delta_by_reading": [
+                            {"reading_m": 0.0148, "rise_m": 0.0},
+                            {"reading_m": 0.1384, "rise_m": 0.022},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gc_fb = GripperCalibration.load(grip_p)
+            self.assertAlmostEqual(gc_fb.delta_m(140.0), 0.022, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

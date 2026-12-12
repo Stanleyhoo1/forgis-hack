@@ -603,17 +603,28 @@ class LiveCellPolicyRunner:
         self._estop_latched.clear()
 
     def lift_straight_up(self, min_z_m: float = 0.25) -> str:
-        """Lift TCP straight up to z >= min_z_m (never moves sideways) after servo stops."""
+        """Lift TCP straight up to z >= max(min_z_m, table_z_m + 0.25) (never moves sideways) after servo stops."""
         if self._estop_latched.is_set() or self.cell is None:
             return "skipped lift: E-STOP latched"
+        target_z = float(min_z_m)
+        floor_path = Path(__file__).resolve().parents[1] / "config" / "floor.json"
+        if floor_path.is_file():
+            try:
+                fdata = json.loads(floor_path.read_text(encoding="utf-8"))
+                if fdata.get("table_z_m") is not None:
+                    target_z = max(target_z, float(fdata["table_z_m"]) + 0.25)
+                if isinstance(fdata.get("source_bin"), dict) and fdata["source_bin"].get("wall_top_z_m") is not None:
+                    target_z = max(target_z, float(fdata["source_bin"]["wall_top_z_m"]) + 0.12)
+            except Exception:
+                pass
         try:
             st = self.cell.state()
             if st.get("mode") != "ready":
                 return f"skipped lift: arm mode is {st.get('mode')}"
             tcp = list(st["tcp_pose"])
-            if tcp[2] >= min_z_m:
+            if tcp[2] >= target_z:
                 return f"already at safe z={tcp[2]:.3f} m"
-            return str(self.cell.move_l([tcp[0], tcp[1], float(min_z_m), *tcp[3:]], speed=0.05, acceleration=0.5))
+            return str(self.cell.move_l([tcp[0], tcp[1], target_z, *tcp[3:]], speed=0.05, acceleration=0.5))
         except Exception as exc:
             return f"lift error: {exc}"
 
