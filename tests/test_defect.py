@@ -134,6 +134,39 @@ class OneFaceLabelsTest(unittest.TestCase):
             self.assertTrue(any("only open" in r for r in report))
 
 
+class ReviewFixesTest(unittest.TestCase):
+    """Yubo's review: robust tau, no fake face split on unlabelled data, four turns for a square block, wall shadows."""
+
+    def test_robust_max_drops_one_outlier(self) -> None:
+        self.assertEqual(defect._robust_max([1.0, 1.1, 1.2, 9.0]), 1.2)
+        self.assertEqual(defect._robust_max([1.0, 9.0]), 9.0)  # too few to drop one
+
+    def test_unlabelled_single_face_is_not_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            recs = []
+            for i in range(6):
+                cv2.imwrite(str(d / f"g{i}.jpg"), render("blue", "open", seed=400 + i))
+                recs.append({"file": f"g{i}.jpg", "label": "good", "target_color": "blue"})
+            (d / "index.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            data, report = defect.fit(defect.iter_samples([d]))
+            self.assertEqual(data["counts"].get("blue_open"), 6)
+            self.assertEqual(data["counts"].get("blue_closed", 0), 0)
+
+    def test_square_block_gets_four_turns(self) -> None:
+        img = np.full((499, 666, 3), 120, np.uint8)
+        cv2.rectangle(img, (290, 210), (370, 290), (150, 190, 215), -1)  # an 80 x 80 beige square
+        block = defect.find_block(img)
+        self.assertIsNotNone(block)
+        self.assertEqual(len(defect.align(img, block)), 4)
+        self.assertEqual(len(defect.align(render("blue", "open", seed=2), defect.find_block(render("blue", "open", seed=2)))), 2)
+
+    def test_wall_shadow_along_the_edge_is_not_a_block(self) -> None:
+        img = np.full((499, 666, 3), 120, np.uint8)
+        cv2.rectangle(img, (0, 150), (60, 470), (30, 30, 30), -1)  # dark band touching the crop's edge
+        self.assertIsNone(defect.find_block(img))
+
+
 class ModelFileTest(unittest.TestCase):
     def test_reload_when_the_file_changes_and_env_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
