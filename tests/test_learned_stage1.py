@@ -129,7 +129,8 @@ def _orch(fallback, runner=None):
                                stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
 
 
-def test_homing_stops_servo_first_and_a_homing_error_estops():
+@pytest.mark.parametrize("refused,estop", [(True, False), (False, True)])
+def test_homing_stops_servo_first_and_only_a_non_refusal_error_estops(refused, estop):
     from forgis.cell import MoveRefused
 
     calls = []
@@ -141,7 +142,7 @@ def test_homing_stops_servo_first_and_a_homing_error_estops():
     class Refusing(DryRunPolicyRunner):
         def go_home(self, *a, **k):
             calls.append("go_home")
-            raise MoveRefused("the arm is 'servo', not 'ready'")
+            raise MoveRefused("the arm is 'servo', not 'ready'") if refused else RuntimeError("reply lost")
 
     orch = _orch(Refusing(step_delay_s=0.0), Runner(step_delay_s=0.0))
     assert orch.start()
@@ -149,7 +150,7 @@ def test_homing_stops_servo_first_and_a_homing_error_estops():
     snap = orch.snapshot()
     assert calls == ["servo_stop", "go_home"]
     assert snap["stage"] == "error" and "Homing before learned stage 1 failed" in snap["status_message"]
-    assert orch._estop_latched.is_set()
+    assert orch._estop_latched.is_set() == estop
 
 
 def test_soft_stop_during_homing_stops_without_estop():

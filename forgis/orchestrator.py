@@ -1642,8 +1642,13 @@ class KittingOrchestrator:
                     except Exception as exc:
                         if self._stop_event.is_set() or self._estop_latched.is_set():
                             self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
-                        else:  # a move may have been sent before the error: stop the arm, as the run's error handler
-                            self.emergency_stop()
+                        else:
+                            try:
+                                from forgis.cell import MoveRefused
+                            except ImportError:
+                                MoveRefused = ()  # type: ignore[assignment,misc]
+                            if not isinstance(exc, MoveRefused):  # a move may have been sent: stop the arm
+                                self.emergency_stop()
                             self._set_state(Stage.ERROR, f"Homing before learned stage 1 failed: {exc}", "", "")
                         return
                     if self._stop_event.is_set() or self._estop_latched.is_set():
