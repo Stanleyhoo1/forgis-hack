@@ -5,7 +5,11 @@
 #   scripts/pipeline.sh <work> ...            # step 4 runs: $TRANSFER_CMD <work>
 #   scripts/transfer_hook.sh <work> [--dry-run] [transfer_hook.py run options]     # or by hand, e.g. on GPU B
 #
-# Env (all optional except COSMOS_DIR): TRANSFER_MAX_CHUNKS (default 50 Cosmos clips, "all", or 0 = cache only),
+#   TRANSFER_MAX_CHUNKS=0 TRANSFER_DATASET=<work>/transfer TRANSFER_CMD=$PWD/scripts/transfer_hook.sh \
+#     scripts/pipeline.sh <work>              # training box: rebuild from <work>/transfer_cache, no Cosmos, no GPU
+#
+# Env (all optional except COSMOS_DIR, which TRANSFER_MAX_CHUNKS=0 does not need): TRANSFER_MAX_CHUNKS (default 50
+# Cosmos clips, "all", or 0 = only what is in the cache, <work>/transfer_cache),
 # TRANSFER_CAMERAS (cam2), TRANSFER_PRIORITY (beige|grey|gray), TRANSFER_GPUS (1), TRANSFER_TIMEOUT_S,
 # TRANSFER_MODEL (edge/distilled), TRANSFER_GUARDRAILS (1), TRANSFER_PROMPTS, TRANSFER_SPEC_EXTRA, TRANSFER_COSMOS_CMD.
 # Exits 0 even if Transfer fails (training must go on); the reason is in stderr and pipeline_status.json "transfer".

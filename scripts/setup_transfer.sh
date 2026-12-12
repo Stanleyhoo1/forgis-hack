@@ -20,6 +20,7 @@
 #     nvidia/Cosmos-Transfer2.5-2B, nvidia/Cosmos-Predict2.5-2B (its tokenizer.pth is the VAE), nvidia/Cosmos-Guardrail1
 #   6 download (unless --no-download), through upstream's own checkpoint registry, so the timed run doesn't:
 #     distilled edge 4.7 GB, Cosmos-Reason1-7B text encoder ~16.6 GB, Wan2.1 VAE 0.5 GB, guardrails ~7 GB + Qwen3Guard
+#     1.5 GB + SigLIP 3.5 GB (about 34 GB in all)
 #   7 --smoke: one real 93-frame inference on an ffmpeg test pattern (proves the install end to end, ~2-5 min)
 #   8 write $DATA_ROOT/transfer_env.sh (non-secret paths)
 #
@@ -36,7 +37,7 @@ for arg in "$@"; do
     --check) CHECK_ONLY=1 ;;
     --no-download) DOWNLOAD=0 ;;
     --smoke) SMOKE=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '/^set -euo/q; 2,$p' "$0"; exit 0 ;;
     *) echo "unknown option $arg (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -70,11 +71,13 @@ version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ];
 # ------------------------------------------------------------------------------------------------ 1 checks
 info "DATA_ROOT=$DATA_ROOT COSMOS_DIR=$COSMOS_DIR COSMOS_REF=${COSMOS_REF:0:12} COSMOS_CUDA=$COSMOS_CUDA HF_HOME=$HF_HOME"
 [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] && ok "Linux x86-64" || bad "upstream supports Linux x86-64 (this is $(uname -s)-$(uname -m))"
-glibc=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || echo 0)
-version_ge "$glibc" 2.35 && ok "glibc $glibc" || bad "glibc $glibc < 2.35 (upstream needs Ubuntu >= 22.04)"
+# (no `| head` under pipefail: the writer can die of SIGPIPE and fail the line; awk reads everything)
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)
+[ -n "$glibc" ] || glibc=$(ldd --version 2>/dev/null | awk 'NR == 1 {print $NF}' || true)
+version_ge "${glibc:-0}" 2.35 && ok "glibc $glibc" || bad "glibc ${glibc:-unknown} < 2.35 (upstream needs Ubuntu >= 22.04)"
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-  driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | tr -d ' ')
-  cuda=$(nvidia-smi | grep -oE 'CUDA (UMD )?Version: [0-9.]+' | head -n1 | awk '{print $NF}' || true)
+  driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | awk 'NR == 1 {gsub(/ /, ""); print}')
+  cuda=$(nvidia-smi | grep -oE 'CUDA (UMD )?Version: [0-9.]+' | awk 'NR == 1 {print $NF}' || true)
   while IFS=, read -r idx name total used; do
     free=$(( ${total// /} - ${used// /} ))
     if [ "$free" -ge 66970 ]; then ok "GPU $idx:$name, ${free// /} MiB free"
@@ -197,6 +200,9 @@ if os.environ.get("GUARD") != "0":
     from huggingface_hub import snapshot_download
     print(f"[OK]   guardrails -> {GUARDRAIL1_CHECKPOINT.download()}", flush=True)
     print(f"[OK]   Qwen/Qwen3Guard-Gen-0.6B -> {snapshot_download('Qwen/Qwen3Guard-Gen-0.6B')}", flush=True)
+    # the video guardrail's SigLIP encoder (guardrail/video_content_safety_filter/vision_encoder.py), 3.5 GB
+    siglip = snapshot_download("google/siglip-so400m-patch14-384", allow_patterns=["*.json", "*.safetensors", "*.model"])
+    print(f"[OK]   google/siglip-so400m-patch14-384 -> {siglip}", flush=True)
 PY
   ); then ok "weights in $HF_HOME"; else bad "weight download failed (licence not accepted? disk full?)"; fi
 fi

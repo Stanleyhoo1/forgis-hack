@@ -23,11 +23,11 @@ TASKS = ["approach and inspect the blue terminal block", "approach and inspect t
          "pick the terminal block and place it"]
 
 
-def jpeg(grey: int) -> bytes:
+def jpeg(grey: int, size=(64, 48)) -> bytes:
     import io
 
     buf = io.BytesIO()
-    Image.new("RGB", (64, 48), (grey, grey, grey)).save(buf, "JPEG", quality=95)
+    Image.new("RGB", size, (grey, grey, grey)).save(buf, "JPEG", quality=95)
     return buf.getvalue()
 
 
@@ -35,15 +35,18 @@ def grey(i: int, cam: str) -> int:
     return (2 * i) % 250 if cam == "cam1" else 40 + (i % 100)
 
 
-def make_dataset(root: Path, lengths=(200, 100, 40)) -> Path:
+def make_dataset(root: Path, lengths=(200, 100, 40), size=(64, 48)) -> Path:
     """A converter-written dataset: state[0] and each frame's grey level encode the frame number."""
-    w = m.Writer(root, None, set())
+    try:  # a converter that resizes every camera (policy_image_size): keep the frames' own size here
+        w = m.Writer(root, None, set(), size=size)
+    except TypeError:
+        w = m.Writer(root, None, set())
     for e, n in enumerate(lengths):
         state = np.zeros((n, 7))
         state[:, 0] = np.arange(n)
         state[:, 1] = e
         action = state + 0.5
-        frames = {cam: [jpeg(grey(i, cam)) for i in range(n)] for cam in ("cam1", "cam2")}
+        frames = {cam: [jpeg(grey(i, cam), size) for i in range(n)] for cam in ("cam1", "cam2")}
         w.add(state, action, frames, FPS, TASKS[e % len(TASKS)], f"ep_{e:03d}[15:{15 + n}]")
     w.finish()
     return root
@@ -133,7 +136,8 @@ def test_run_writes_same_layout_with_same_rows(env):
             assert t.frame_count(video) == n
             probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height,pix_fmt",
                                     "-of", "csv=p=0", str(video)], capture_output=True, text=True).stdout.strip()
-            assert probe == "64,48,yuv420p"
+            h, w = info["features"][f"observation.images.{cam}"]["shape"][:2]
+            assert probe == f"{w},{h},yuv420p"
         for k in (0, n - 1):  # frame k of the window is frame start + k: copied cam1 as is, cam2 transferred
             cam1 = out / f"videos/chunk-000/observation.images.cam1/episode_{i:06d}.mp4"
             cam2 = out / f"videos/chunk-000/observation.images.cam2/episode_{i:06d}.mp4"
@@ -149,6 +153,10 @@ def test_one_bad_clip_does_not_stop_the_batch(env, monkeypatch):
     eps = t.read_jsonl(env / "aug/meta/episodes.jsonl")
     assert [e["source_episode_index"] for e in eps] == [0, 0]
     assert len(calls(env)) == 1
+    report = json.loads(next((env / "transfer_run").rglob("report.json")).read_text())
+    errors = {f["window"].split("@")[0]: f["error"] for f in report["failures"]}
+    assert errors["ep_001[15:115]"].startswith("guardrail blocked it (see out_a1_g0/debug.log)")
+    assert errors["ep_002[15:55]"] == "output is not 40 decodable frames"
 
 
 def test_crash_retries_the_rest_once(env, monkeypatch):
@@ -169,6 +177,16 @@ def test_crash_retries_the_rest_once(env, monkeypatch):
     assert report["ok"] == 3 and report["failed"] == 1 and report["episodes"] == 3
 
 
+def test_crash_before_any_video_stops_after_two_rounds(env, monkeypatch):
+    src = make_dataset(env / "ds")
+    monkeypatch.setenv("STUB_CRASH", "ep00")  # every clip crashes Cosmos (e.g. a kernel this GPU lacks)
+    assert run("--dataset", str(src), "--out", str(env / "aug"), "--max-chunks", "all") == 0
+    assert len(calls(env)) == 2  # one retry, not 4 model loads
+    report = json.loads(next((env / "transfer_run").rglob("report.json")).read_text())
+    assert report.get("ok", 0) == 0 and report["failed"] == 4 and not (env / "aug").exists()
+    assert "2 rounds in a row without writing any video" in json.dumps(report["failures"])
+
+
 def test_cache_reused_and_budget(env):
     src = make_dataset(env / "ds")
     cache = env / "cache"
@@ -177,8 +195,46 @@ def test_cache_reused_and_budget(env):
     # cached windows are free: 0 new clips allowed still writes the 2 cached ones, without calling Cosmos
     assert run("--dataset", str(src), "--out", str(env / "aug"), "--cache", str(cache), "--max-chunks", "0") == 0
     assert len(t.read_jsonl(env / "aug/meta/episodes.jsonl")) == 2 and len(calls(env)) == 1
+    # a busy GPU (training, serving): nothing new is generated, the cached windows are still written
+    fake_nvidia_smi(env / "bin", 60000)
+    work = env / "work"
+    work.mkdir()
+    os.symlink(src, work / "dataset")
+    assert t.main(["run", "--work", str(work), "--cosmos-cmd", STUB, "--cache", str(cache), "--max-chunks", "all"]) == 0
+    status = json.loads((work / "pipeline_status.json").read_text())["transfer"]
+    assert status["state"] == "done" and status["episodes"] == 2 and len(calls(env)) == 1
+    fake_nvidia_smi(env / "bin", 1200)
     assert run("--dataset", str(src), "--out", str(env / "aug"), "--cache", str(cache), "--max-chunks", "all") == 0
     assert len(t.read_jsonl(env / "aug/meta/episodes.jsonl")) == 4 and len(calls(env)[-1]["names"]) == 2
+
+
+def test_rebuild_from_cache_without_cosmos(env):
+    """The training box rebuilds the Transfer dataset from a copied cache against its own, newer dataset."""
+    src = make_dataset(env / "ds")
+    views = {"cam1": {"crop": [0.2, 0.4, 0.8, 1.0], "flipped": True, "box_px": [12, 18, 50, 48]}}
+    (src / "meta/camera_views.json").write_text(json.dumps(views))
+    cache = env / "cache"
+    assert run("--dataset", str(src), "--out", str(env / "aug"), "--cache", str(cache), "--max-chunks", "all") == 0
+    assert len(calls(env)) == 1
+    # the same episodes, reconverted at another size (as the converter's 640x480 change would)
+    big = make_dataset(env / "big", size=(96, 72))
+    (big / "meta/camera_views.json").write_text(json.dumps(views))
+    out = env / "aug_big"
+    assert t.main(["run", "--dataset", str(big), "--out", str(out), "--cache", str(cache), "--max-chunks", "0",
+                   "--cosmos-dir", str(env / "nowhere")]) == 0
+    assert len(calls(env)) == 1  # Cosmos not run, and not needed
+    eps = t.read_jsonl(out / "meta/episodes.jsonl")
+    assert len(eps) == 4 and json.loads((out / "meta/camera_views.json").read_text()) == views
+    for e in eps:
+        for cam in ("cam1", "cam2"):
+            video = out / f"videos/chunk-000/observation.images.{cam}/episode_{e['episode_index']:06d}.mp4"
+            assert t.video_size(video) == (96, 72) and t.frame_count(video) == e["length"]
+    # a different crop of a camera shows other pixels: its cached clips don't count
+    prompts, w = t.load_prompts(t.PROMPTS), t.windows(t.load_dataset(src))[0]
+    a = t.make_job(w, "cam2", prompts, t.Settings(views={}))
+    b = t.make_job(w, "cam2", prompts, t.Settings(views={"cam2": {"crop": [0, 0, 0.5, 0.5], "flipped": False}}))
+    c = t.make_job(w, "cam2", prompts, t.Settings(views={"cam1": {"crop": [0, 0, 0.5, 0.5], "flipped": True}}))
+    assert a.key != b.key and a.key == c.key
 
 
 def test_failures_never_stop_the_pipeline(env, capsys):
@@ -276,6 +332,9 @@ def test_bench_json_and_decision(env, monkeypatch, capsys):
     assert len(list((out / "preview").glob("*_input_vs_transfer.mp4"))) == 2
     assert (out / "decision.txt").read_text().startswith("At ") and "GO: Transfer every window" in b["decision"]
     assert "At " in capsys.readouterr().out
+    one = t.main(["bench", "--dataset", str(src), "--out", str(env / "b1"), "--n", "1", "--cosmos-cmd", STUB])
+    b1 = json.loads((env / "b1/bench.json").read_text())
+    assert one == 0 and b1["s_per_chunk"] == pytest.approx(0.31) and "generation only" in b1["s_per_chunk_method"]
     # a GPU that is busy (training, serving) is refused
     fake_nvidia_smi(env / "bin", 60000)
     with pytest.raises(SystemExit, match="less than 65.4 GB free"):
@@ -331,6 +390,17 @@ def test_pipeline_contract(env, monkeypatch):
     src_tasks = {e["source"]: e["tasks"] for e in t.read_jsonl(work / "dataset/meta/episodes.jsonl")}
     assert len(set(map(tuple, src_tasks.values()))) == 2  # stage 1 and stage 2 prompts
     assert all(e["synthetic"] and e["tasks"] == src_tasks[e["source"].split("+transfer")[0]] for e in eps)
+    # run 2 on the training box: no Cosmos there, TRANSFER_MAX_CHUNKS=0 rebuilds from the (copied) cache against the
+    # freshly converted <work>/dataset
+    n_calls = len(calls(env))
+    rebuild = {k: v for k, v in base.items() if k != "TRANSFER_COSMOS_CMD"} | {"TRANSFER_MAX_CHUNKS": "0"}
+    done = subprocess.run(["bash", str(ROOT / "scripts/pipeline.sh"), str(work)], env=rebuild, capture_output=True,
+                          text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    status = json.loads((work / "pipeline_status.json").read_text())
+    assert status["transfer"]["state"] == "done", (status["transfer"], done.stderr[-2000:])
+    assert status["transfer"]["episodes"] == len(eps)
+    assert status["datasets"] == f"{work / 'dataset'}:{work / 'transfer'}" and len(calls(env)) == n_calls
     # Cosmos broken (and nothing cached): the pipeline still trains, on the real data only
     uv_log.unlink()
     import shutil

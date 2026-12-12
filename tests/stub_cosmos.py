@@ -2,8 +2,10 @@
 
 Takes the same arguments the hook passes (-i specs.jsonl -o out --model=... [--disable-guardrails]
 [--offload-guardrail-models]), checks each spec like upstream's pydantic model would (name, prompt, video_path,
-exactly one control), and per sample logs upstream's lines ("[i/n] Processing sample NAME", "Average time per
-chunk: X") and writes <out>/<name>.mp4 (the clip with colours inverted, same frames), .json and .txt.
+exactly one control), and per sample logs upstream's lines where upstream's console filter puts them: "[i/n]
+Processing sample NAME" on stdout and in <out>/debug.log; "Average time per chunk: X" and the video guardrail's
+"GUARDRAIL BLOCKED" only in <out>/debug.log (cosmos_oss/init.py hides cosmos_transfer2._src.* messages from the
+console). Writes <out>/<name>.mp4 (the clip with colours inverted, same frames), .json and .txt.
 
 Env: STUB_FAIL=a,b    samples whose name contains a or b get no video (as a guardrail block with keep_going)
      STUB_CRASH=a     the process exits 1 while on the sample whose name contains a
@@ -48,19 +50,26 @@ def main() -> int:
                                 "cuda": os.environ.get("CUDA_VISIBLE_DEVICES"), "pid": os.getpid()}) + "\n")
     out = Path(args.o)
     out.mkdir(parents=True, exist_ok=True)
+    debug = open(out / "debug.log", "w", buffering=1)
+
+    def log(message, console=True):  # upstream: console (stdout) and <out>/debug.log, or debug.log only
+        debug.write(f"[12-12 21:00:00|INFO|stub:1:main] {message}\n")
+        if console:
+            print(f"[12-12 21:00:00|INFO|inference.py:1:generate] {message}", flush=True)
+
     time.sleep(float(os.environ.get("STUB_LOAD_S", "0")))
-    print(f"Generating {len(samples)} samples: {[s['name'] for s in samples]}", flush=True)
+    log(f"Generating {len(samples)} samples: {[s['name'] for s in samples]}")
     for i, s in enumerate(samples):
         name = s["name"]
-        print(f"[INFO] [{i + 1}/{len(samples)}] Processing sample {name}", flush=True)
+        log(f"[{i + 1}/{len(samples)}] Processing sample {name}")
         if any(c in name for c in names("STUB_CRASH")):
             print("CUDA error: an illegal memory access was encountered", flush=True)
             return 1
         time.sleep(float(os.environ.get("STUB_SLEEP", "0")))
-        print("Generating chunk 1/1", flush=True)
-        print(f"Average time per chunk: {float(os.environ.get('STUB_SLEEP', '0')) + 0.01:.3f}", flush=True)
+        log("Generating chunk 1/1", console=False)
+        log(f"Average time per chunk: {float(os.environ.get('STUB_SLEEP', '0')) + 0.01:.3f}", console=False)
         if any(c in name for c in names("STUB_FAIL")):
-            print(f"GUARDRAIL BLOCKED: {name}", flush=True)
+            log("GUARDRAIL BLOCKED: Video blocked by VideoContentSafetyFilter", console=False)
             continue
         vf = "negate"
         if any(c in name for c in names("STUB_SHORT")):

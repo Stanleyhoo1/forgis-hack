@@ -19,7 +19,10 @@ On a dataset written by scripts/mcap_to_lerobot.py (cam1 there is already turned
   4. Every window that came back becomes a new episode of a LeRobot dataset with the source's layout: the window's
      rows of the source parquet (same observation.state, action, task_index), the transferred cameras replaced, the
      other cameras cut from the source, "synthetic": true in meta/episodes.jsonl, and meta/transfer.json. Generated
-     clips are cached by window, camera, prompt and settings, so a rerun only generates what is new.
+     clips are cached by window, camera (and its crop), prompt and settings, so a rerun only generates what is new;
+     a cached clip is rescaled if the dataset is now written at another size. --max-chunks 0 rebuilds the output
+     from the cache alone and needs no Cosmos install and no GPU (e.g. on the training box, against its own fresh
+     <work>/dataset, with the cache copied from the Transfer box).
 
 `run` exits 0 even when nothing could be generated (Transfer is optional; pipeline.sh must go on to training) unless
 --strict; the output dataset folder then does not exist, so pipeline.sh does not add it. `bench` exits 1 when no
@@ -73,6 +76,7 @@ class Dataset:
     info: dict
     episodes: list[dict]
     cameras: list[str]  # "cam1", "cam2" (the part after observation.images.)
+    views: dict = field(default_factory=dict)  # meta/camera_views.json (the converter's crops): cam -> crop, flipped
 
     @property
     def fps(self) -> float:
@@ -102,7 +106,10 @@ def load_dataset(root: Path) -> Dataset:
     info = json.loads((root / "meta" / "info.json").read_text())
     cams = sorted(k.removeprefix("observation.images.") for k, v in info.get("features", {}).items()
                   if k.startswith("observation.images.") and v.get("dtype") == "video")
-    return Dataset(root, info, read_jsonl(root / "meta" / "episodes.jsonl"), cams)
+    views_file = root / "meta" / "camera_views.json"
+    views = json.loads(views_file.read_text()) if views_file.is_file() else {}
+    views = {cam: {"crop": v.get("crop"), "flipped": v.get("flipped")} for cam, v in views.items() if isinstance(v, dict)}
+    return Dataset(root, info, read_jsonl(root / "meta" / "episodes.jsonl"), cams, views)
 
 
 def resolve_dataset(path: Path) -> Path:
@@ -173,6 +180,7 @@ class Settings:
     cosmos_dir: Path | None = None
     cosmos_cmd: list[str] | None = None  # replaces [".venv/bin/python", "examples/inference.py"]
     cosmos_args: list[str] = field(default_factory=list)  # appended, e.g. ["--compile-tokenizer", "MODERATE"]
+    views: dict = field(default_factory=dict)  # the dataset's camera views (Dataset.views): part of the cache key
 
     @property
     def distilled(self) -> bool:
@@ -181,13 +189,16 @@ class Settings:
     def steps(self) -> int | None:
         return self.num_steps if self.num_steps is not None else (4 if self.distilled else None)
 
-    def check(self) -> None:
+    def check(self, cosmos: bool = True) -> None:
+        """Refuse bad settings; with cosmos, also a missing Cosmos install (not needed to rebuild from the cache)."""
         if self.distilled and self.control != "edge":
             raise SystemExit(f"--model {self.model}: only the edge control has a distilled checkpoint")
         if self.control not in ("edge", "vis", "depth", "seg"):
             raise SystemExit(f"--control {self.control}: one of edge, vis, depth, seg")
         if self.distilled and self.chunk_frames > CHUNK_FRAMES:
             raise SystemExit(f"--chunk-frames {self.chunk_frames}: the distilled model makes exactly {CHUNK_FRAMES} frames")
+        if not cosmos:
+            return
         if self.cosmos_cmd is None and (self.cosmos_dir is None or not (self.cosmos_dir / "examples" / "inference.py").is_file()):
             raise SystemExit(f"COSMOS_DIR={self.cosmos_dir}: no examples/inference.py there (run scripts/setup_transfer.sh, "
                              "or set COSMOS_DIR to the cosmos-transfer2.5 checkout)")
@@ -235,7 +246,8 @@ class Job:
 def make_job(window: Window, cam: str, prompts: dict, s: Settings) -> Job:
     scene, prompt = prompt_for(prompts, cam, window)
     seed = s.seed + int(digest("seed", window.source, window.start)[:6], 16) % 100000
-    key = digest(window.source, window.start, window.length, cam, prompt, seed, s.key_fields())
+    # the camera's crop is in the key (a new crop shows other pixels); its size is not: assemble() rescales
+    key = digest(window.source, window.start, window.length, cam, prompt, seed, s.key_fields(), s.views.get(cam))
     return Job(window, cam, scene, prompt, seed, key)
 
 
@@ -289,6 +301,17 @@ def frame_count(path: Path) -> int | None:
                               "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
                              capture_output=True, text=True, timeout=120)
         return int(out.stdout.strip().split(",")[0]) if out.returncode == 0 and out.stdout.strip() else None
+    except (ValueError, subprocess.SubprocessError, OSError):
+        return None
+
+
+def video_size(path: Path) -> tuple[int, int] | None:
+    """(width, height) of a video, or None if ffprobe can't tell."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
+        w, h = out.stdout.strip().split(",")[:2]
+        return int(w), int(h)
     except (ValueError, subprocess.SubprocessError, OSError):
         return None
 
@@ -356,18 +379,33 @@ class GpuMonitor:
 
 SAMPLE_RE = re.compile(r"Processing sample (\S+)")
 AVG_RE = re.compile(r"Average time per chunk: ([0-9.eE+-]+)")
+BLOCKED_RE = re.compile(r"GUARDRAIL BLOCKED|Guardrail blocked", re.I)
 
 
-def parse_log(text: str) -> tuple[list[str], dict[str, float]]:
-    """Samples Cosmos started, in order, and its "Average time per chunk" (s) for each one that got that far."""
-    started, times, current = [], {}, None
+def parse_log(text: str) -> tuple[list[str], dict[str, float], set[str]]:
+    """Samples Cosmos started, in order, its "Average time per chunk" (s) for each one that got that far, and the
+    samples a guardrail blocked."""
+    started, times, blocked, current = [], {}, set(), None
     for line in text.splitlines():
         if m := SAMPLE_RE.search(line):
             current = m.group(1)
             started.append(current)
         elif (m := AVG_RE.search(line)) and current:
             times[current] = float(m.group(1))
-    return started, times
+        elif current and BLOCKED_RE.search(line):
+            blocked.add(current)
+    return started, times, blocked
+
+
+def read_logs(log: Path, out: Path) -> tuple[list[str], dict[str, float], set[str]]:
+    """parse_log over Cosmos's stdout and its own <out>/debug.log. Upstream's console filter (cosmos_oss/init.py,
+    _console_filter) drops every message logged from a cosmos_transfer2._src.* module unless COSMOS_VERBOSE=1, so
+    "Average time per chunk" (transfer2/inference/inference_pipeline.py) and the video guardrail's "GUARDRAIL BLOCKED"
+    are only in debug.log; "Processing sample" (cosmos_transfer2/inference.py) is in both."""
+    texts = [p.read_text(errors="replace") if p.is_file() else "" for p in (log, out / "debug.log")]
+    begun, times, blocked = parse_log(texts[0])
+    begun2, times2, blocked2 = parse_log(texts[1])
+    return begun or begun2, times2 | times, blocked | blocked2
 
 
 def cosmos_command(s: Settings, specs: Path, out: Path) -> tuple[list[str], Path]:
@@ -461,7 +499,7 @@ def run_cosmos(jobs: list[Job], ds: Dataset, work: Path, s: Settings, dry_run: b
     t0 = time.monotonic()
     monitor = GpuMonitor()
     with monitor:
-        attempt = 0
+        attempt = barren = 0
         while True:
             pending = [r for r in results.values() if r.state == "pending"]
             if not pending:
@@ -495,14 +533,20 @@ def run_cosmos(jobs: list[Job], ds: Dataset, work: Path, s: Settings, dry_run: b
             except BaseException:  # Ctrl-C / SIGTERM: never leave a 65 GB Cosmos process behind on the GPU
                 kill_all(procs)
                 raise
-            progress = harvest(procs, results, ds, ready, timed_out)
+            progress, videos = harvest(procs, results, ds, ready, timed_out)
             report["rounds"].append({"attempt": attempt, "clips": len(pending), "progress": progress,
-                                     "exit_codes": [p.returncode for p, *_ in procs], "timed_out": timed_out})
-            if timed_out or not progress:
+                                     "videos": videos, "exit_codes": [p.returncode for p, *_ in procs],
+                                     "timed_out": timed_out})
+            # a crash that recurs before any video (e.g. a kernel the GPU lacks) must not reload the model once per
+            # clip for hours: one retry after a round without any video, then stop
+            barren = barren + 1 if not videos else 0
+            if timed_out or not progress or barren >= 2:
+                why = ("Cosmos made no progress" if not progress
+                       else "Cosmos crashed in 2 rounds in a row without writing any video")
                 for r in results.values():
                     if r.state == "pending":
                         r.state, r.error = ("timeout", "time budget used up") if timed_out else (
-                            "failed", "Cosmos made no progress (see the cosmos_*.log); not retried")
+                            "failed", f"{why} (see the cosmos_*.log); not retried")
                 break
     report["wall_s"] = round(time.monotonic() - t0, 2)
     report["gpu"] = monitor.report()
@@ -545,15 +589,16 @@ def wait(procs: list, deadline: float | None, results: dict) -> bool:
     return False
 
 
-def harvest(procs: list, results: dict, ds: Dataset, ready: Path, timed_out: bool) -> int:
-    """Classify each job of a finished round; returns how many jobs left "pending" (done or failed)."""
-    progress = 0
+def harvest(procs: list, results: dict, ds: Dataset, ready: Path, timed_out: bool) -> tuple[int, int]:
+    """Classify each job of a finished round; returns (how many jobs left "pending" (done or failed), how many
+    videos Cosmos wrote)."""
+    progress = videos = 0
     for proc, handle, part, out, log, started in procs:
         handle.close()
-        text = log.read_text(errors="replace") if log.is_file() else ""
-        begun, gen = parse_log(text)
+        begun, gen, blocked = read_logs(log, out)
         outputs = sorted((r for r in part if (out / f"{r.job.name}.mp4").is_file()),
                          key=lambda r: (out / f"{r.job.name}.mp4").stat().st_mtime)
+        videos += len(outputs)
         previous = started
         for r in outputs:
             mtime = (out / f"{r.job.name}.mp4").stat().st_mtime
@@ -582,12 +627,13 @@ def harvest(procs: list, results: dict, ds: Dataset, ready: Path, timed_out: boo
                 # finished without a video (a guardrail block; Cosmos goes on with keep_going) or the one it died on
                 r.state = "failed"
                 r.error = (f"Cosmos exited {proc.returncode} on this clip (see {log.name})" if crashed
-                           else f"no output video (guardrail block or error, see {log.name})")
+                           else f"guardrail blocked it (see {out.name}/debug.log)" if r.job.name in blocked
+                           else f"no output video (see {log.name} and {out.name}/debug.log)")
                 progress += 1
             elif not crashed and not timed_out:
                 r.state, r.error = "failed", f"never started (see {log.name})"
                 progress += 1
-    return progress
+    return progress, videos
 
 
 # ---------------------------------------------------------------------------------------------------- output dataset
@@ -630,8 +676,10 @@ def assemble(ds: Dataset, chosen: list[Window], cameras: list[str], prompts: dic
             for cam, dst in zip(ds.cameras, written[1:]):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 job = next((j for j in jobs if j.cam == cam), None)
-                if job:
+                if job and video_size(cache / f"{job.key}.mp4") == ds.size(cam):
                     shutil.copyfile(cache / f"{job.key}.mp4", dst)
+                elif job:  # cached for a dataset written at another size (e.g. the converter's 1024x768 -> 640x480)
+                    cut(cache / f"{job.key}.mp4", 0, w.length, dst, ds.fps, ds.size(cam))
                 else:
                     cut(ds.video(w.episode, cam), w.start, w.length, dst, ds.fps, ds.size(cam))
         except (OSError, subprocess.CalledProcessError, ValueError) as e:
@@ -658,7 +706,7 @@ def assemble(ds: Dataset, chosen: list[Window], cameras: list[str], prompts: dic
                             "splits": {"train": f"0:{count}"}}
     (meta / "info.json").write_text(json.dumps(info, indent=2))
     (meta / "episodes.jsonl").write_text("".join(json.dumps(e) + "\n" for e in episodes))
-    for name in ("tasks.jsonl", "modality.json"):
+    for name in ("tasks.jsonl", "modality.json", "camera_views.json"):  # not stats (pipeline.sh makes them per dataset)
         if (ds.root / "meta" / name).is_file():
             shutil.copyfile(ds.root / "meta" / name, meta / name)
     (meta / "transfer.json").write_text(json.dumps({
@@ -796,10 +844,11 @@ def cmd_run(args) -> int:
 def run(args, s: Settings, ds_path: Path, out: Path, cache: Path, scratch: Path, status: Path | None) -> int:
     ds = load_dataset(ds_path)
     check_cameras(ds, s.cameras)
-    if not args.dry_run:
-        s.check()
+    s.views = ds.views
     prompts = load_prompts(s.prompts)
     chosen, jobs = select(windows(ds, s.chunk_frames, s.min_frames), s.cameras, prompts, s, cache)
+    if not args.dry_run:
+        s.check(cosmos=bool(jobs))  # TRANSFER_MAX_CHUNKS=0 rebuilds from the cache: no Cosmos needed on this box
     print(f"transfer: {len(ds.episodes)} episodes -> {len(chosen)} windows, {len(jobs)} new Cosmos clips "
           f"(cameras {','.join(s.cameras)}, max {s.max_chunks}, cache {cache})", flush=True)
     if jobs and not args.dry_run and not args.force and (why := gpu_busy(s)):
@@ -818,6 +867,7 @@ def run(args, s: Settings, ds_path: Path, out: Path, cache: Path, scratch: Path,
               **{k: v for k, v in summary(report["results"]).items() if k != "failures"},
               "first_error": failures[0]["error"] if failures else None,
               "wall_s": report["wall_s"], "log_dir": str(scratch)}
+    scratch.mkdir(parents=True, exist_ok=True)  # with no new clip (all cached, GPU busy) nothing else made it
     (scratch / "report.json").write_text(json.dumps({**result, **summary(report["results"]),
                                                      "commands": report["commands"], "gpu": report["gpu"],
                                                      "rounds": report["rounds"]}, indent=2))
@@ -887,6 +937,7 @@ def cmd_bench(args) -> int:
     s.max_chunks = None
     ds = load_dataset(resolve_dataset(Path(args.dataset).resolve()))
     check_cameras(ds, s.cameras)
+    s.views = ds.views
     if not args.dry_run:
         s.check()
     prompts = load_prompts(s.prompts)
@@ -975,6 +1026,7 @@ def cmd_plan(args) -> int:
     s = settings_from(args)
     ds = load_dataset(resolve_dataset(Path(args.dataset).resolve()))
     check_cameras(ds, s.cameras)
+    s.views = ds.views
     every = windows(ds, s.chunk_frames, s.min_frames)
     prompts = load_prompts(s.prompts)
     chosen, jobs = select(every, s.cameras, prompts, s, Path(args.cache) if args.cache else None)
