@@ -407,9 +407,10 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
     """Write the dataset; returns counts of what was written and skipped."""
     if out.exists():
         out_abs = out.resolve()
-        inside = [f for f in folders if f.resolve() == out_abs or out_abs in f.resolve().parents]
+        inside = [f for f in [*folders, *([skill_logs] if skill_logs else [])]
+                  if f.resolve() == out_abs or out_abs in f.resolve().parents]
         if inside:
-            raise ValueError(f"--out {out} holds the episodes being converted ({inside[0]}); pick another folder")
+            raise ValueError(f"--out {out} holds the episodes or skill logs being converted ({inside[0]}); pick another folder")
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip))
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
