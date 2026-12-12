@@ -1044,8 +1044,8 @@ class LiveCellPolicyRunner:
                         still_since = still_since or time.monotonic()
                         if time.monotonic() - still_since >= self.still_hold_s:
                             # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
-                            done, why = self._stage1_done(self._observe_for_policy()[0] if self.stop_and_go else obs,
-                                                          prompt)
+                            settled = self.stop_and_go and self.stage1_handover == "hover"
+                            done, why = self._stage1_done(self._observe_for_policy()[0] if settled else obs, prompt)
                             if not done:
                                 still_since = None  # a pause on the way: keep servoing
                                 time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
