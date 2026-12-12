@@ -72,7 +72,7 @@ def test_home_pose(robot):
     T = robot.fk(robot.home)
     assert robot.within_limits(robot.home)
     assert T[2, 2] < -0.99  # tool pointing down
-    assert np.allclose(T[:3, 3], [-0.17, 0.69, 0.435], atol=0.01)
+    assert np.allclose(T[:3, 3], [0.2175, 0.4631, 0.4448], atol=0.01)  # config/poses.json home's tcp_pose (2026-12-12)
 
 
 def _random_reachable(robot, rng, n):

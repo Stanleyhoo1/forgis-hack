@@ -106,8 +106,8 @@ bins:                      # pose = [x, y, yaw] of the box's centre on the table
     wall_m: 0.0025
     taper_m: 0.010                  # the floor is this much smaller on each side (sloped walls): a GUESS
     rgb: [0.78, 0.80, 0.83]
-    pose: [-0.1414, 0.7059, 1.5355]
-    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+    pose: [0.2404, 0.5901, 1.5514]
+    measured: "estimated from one image, 2026-12-12 18:29 (cam2_ep190007_t0.jpg, measure_bins.py); re-measure after the table is moved"
     # Its rim looked 0.367 x 0.266 at 120 mm (8-11 % under size_m): a white lip lost in the over-exposed image, or
     # the bin is smaller or ~80 mm high. CHECK it with a ruler. Its near end was hidden by the fingers.
   - name: kit
@@ -117,8 +117,8 @@ bins:                      # pose = [x, y, yaw] of the box's centre on the table
     wall_m: 0.002
     taper_m: 0.005                  # sloped walls: fitted to its silhouette in one cam2 image (4.7 mm)
     rgb: [0.10, 0.62, 0.22]
-    pose: [-0.4696, 0.6977, -1.5655]
-    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+    pose: [-0.0834, 0.5848, -1.5522]
+    measured: "estimated from one image, 2026-12-12 18:29 (cam2_ep190007_t0.jpg, measure_bins.py); re-measure after the table is moved"
   - name: reject
     role: reject
     label: blue Small Box 7
@@ -126,8 +126,8 @@ bins:                      # pose = [x, y, yaw] of the box's centre on the table
     wall_m: 0.002
     taper_m: 0.008                  # sloped walls: a GUESS (its silhouette fit is unsure: 4-15 mm)
     rgb: [0.10, 0.55, 0.88]
-    pose: [0.1673, 0.7088, 0.0201]
-    measured: "estimated from one image, 2026-12-12 10:58 (cam2 at home, twin_ref/cam2_now.jpg, sim/measure_bins.py); re-measure after the table is moved"
+    pose: [0.5503, 0.5864, -0.0219]
+    measured: "estimated from one image, 2026-12-12 18:29 (cam2_ep190007_t0.jpg, measure_bins.py); re-measure after the table is moved"
 
 blocks:
   count: 20                # the full set; scenes sample how many are still in the source bin (in_source_range)

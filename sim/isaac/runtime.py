@@ -125,15 +125,20 @@ class Renderer:
 
     def warm_up(self, tries: int = 30) -> None:
         """Render until frames come back (the first ones are empty while shaders compile)."""
-        for _ in range(tries):
+        last = "no frame"
+        for i in range(tries):
             try:
                 frames = self.render()
                 if all(f.size and f.max() > 0 for f in frames.values()):
                     return
-            except RuntimeError:
-                pass
+                last = "black: " + ", ".join(f"{k} {f.shape} max {f.max() if f.size else '-'}" for k, f in frames.items())
+            except RuntimeError as e:   # e.g. the annotator has no data yet: keep it for the message
+                last = f"{type(e).__name__}: {e}"
+            if i in (0, tries // 2):
+                print(f"warm_up try {i}: {last}", flush=True)
             update(5)
-        raise RuntimeError("no non-black frame after warm-up: check the lights and nvidia_icd.json (NOTES.md 1.1)")
+        raise RuntimeError(f"no non-black frame after warm-up ({last}): check the lights and nvidia_icd.json "
+                           "(NOTES.md 1.1)")
 
     def close(self) -> None:
         for name, annot in self.annotators.items():
