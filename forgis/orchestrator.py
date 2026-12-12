@@ -1211,7 +1211,7 @@ class KittingOrchestrator:
         instruction: str = "2 blue, 2 black, 1 beige",
         min_confidence: float = 0.85,
         require_open_face: bool = True,
-        require_both_faces: bool = True,
+        require_both_faces: bool = False,
         max_flip_attempts: int = 2,
         max_cycles: int = 30,
         max_grasp_retries: int = 2,

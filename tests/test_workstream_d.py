@@ -109,27 +109,60 @@ class TestKitStateGateAndGrasp(unittest.TestCase):
     def test_section_5_3_gate_rules(self) -> None:
         km = KitStateManager("2 blue, 2 black, 1 beige", min_confidence=0.85, require_open_face=True)
 
-        # PLAN.md §5.3 (PR #27): flip EVERY clean block until BOTH faces are seen clean!
+        # Stanley 19:31 UTC gate rules:
+        # 1. Open face up & clean -> KIT directly (NO flip!)
         v_open_blue = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=0.9, anomaly_threshold=2.4, outline_ok=True)
         v_closed_blue = InspectionVerdict("blue", True, 0.95, face="closed", anomaly_score=0.8, anomaly_threshold=2.4, outline_ok=True)
-        # Pass 1 clean open -> FLIP; Pass 2 clean closed -> KIT
-        self.assertEqual(km.decide(v_open_blue).decision, RouteDecision.FLIP)
-        self.assertEqual(km.decide(v_closed_blue, faces_seen={"open"}, flip_attempts=1).decision, RouteDecision.KIT)
+        self.assertEqual(km.decide(v_open_blue).decision, RouteDecision.KIT)
 
-        # Old 'closed side up and non-scarce -> SKIP' rule is REMOVED: clean closed blue -> FLIP, then open -> KIT!
+        # 2. Closed face up & no visible defect -> FLIP for ALL needed colours (non-scarce blue/black AND scarce beige!),
+        #    then post-flip open clean -> KIT; retries up to max_flip_attempts=2, then REJECT (never KIT without open!)
         self.assertEqual(km.decide(v_closed_blue).decision, RouteDecision.FLIP)
         self.assertEqual(km.decide(v_open_blue, faces_seen={"closed"}, flip_attempts=1).decision, RouteDecision.KIT)
 
-        # Failed flip (same known face stays up): retries up to max_flip_attempts=2, then REJECT (never KIT!)
+        v_closed_black = InspectionVerdict("black", True, 0.95, face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_black).decision, RouteDecision.FLIP)
+
+        # Defensive closed-side-only non-defect verdict (intact=False ONLY because "open side not seen" / "closed_side_only"
+        # with outline_ok=True and anomaly < tau) -> still routes FLIP rather than REJECT!
+        v_closed_only_msg = InspectionVerdict(
+            "blue", False, 0.93, "open side not seen", face="closed", anomaly_score=0.7, anomaly_threshold=2.4, outline_ok=True
+        )
+        self.assertEqual(km.decide(v_closed_only_msg).decision, RouteDecision.FLIP)
+        v_closed_only_tok = InspectionVerdict("black", False, 0.93, "closed_side_only", face="closed", outline_ok=True)
+        self.assertEqual(km.decide(v_closed_only_tok).decision, RouteDecision.FLIP)
+        # But a real visible defect on closed face (scratch, crack, broken outline, anomaly >= tau, or empty reason) -> REJECT!
+        self.assertEqual(
+            km.decide(InspectionVerdict("blue", False, 0.93, "closed-side scratch", face="closed", outline_ok=True)).decision,
+            RouteDecision.REJECT,
+        )
+        self.assertEqual(
+            km.decide(InspectionVerdict("blue", False, 0.93, "", face="closed", outline_ok=True)).decision,
+            RouteDecision.REJECT,
+        )
+        self.assertEqual(
+            km.decide(
+                InspectionVerdict("blue", False, 0.93, "open side not seen", face="closed", anomaly_score=2.5, anomaly_threshold=2.4, outline_ok=True)
+            ).decision,
+            RouteDecision.REJECT,
+        )
+
+        # Failed flip (still closed): retries up to max_flip_attempts=2, then REJECT (never KIT!)
         v_closed_beige = InspectionVerdict("beige", True, 0.95, face="closed", outline_ok=True)
         self.assertEqual(km.decide(v_closed_beige, flip_attempts=0).decision, RouteDecision.FLIP)
         self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=1).decision, RouteDecision.FLIP)
         self.assertEqual(km.decide(v_closed_beige, faces_seen={"closed"}, flip_attempts=2).decision, RouteDecision.REJECT)
 
-        # Unknown face detector: side_1 -> FLIP -> side_2 -> KIT
+        # 3. Unknown face: NEVER KIT without open face! SECOND_LOOK on attempt 1 -> FLIP on attempt 2 -> REJECT after max_flip_attempts
         v_unk = InspectionVerdict("blue", True, 0.95, face="unknown", outline_ok=True)
-        self.assertEqual(km.decide(v_unk, flip_attempts=0).decision, RouteDecision.FLIP)
-        self.assertEqual(km.decide(v_unk, faces_seen={"side_1"}, flip_attempts=1).decision, RouteDecision.KIT)
+        self.assertEqual(km.decide(v_unk, attempt=1, flip_attempts=0).decision, RouteDecision.SECOND_LOOK)
+        self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=0).decision, RouteDecision.FLIP)
+        self.assertEqual(km.decide(v_unk, attempt=2, flip_attempts=2).decision, RouteDecision.REJECT)
+        # Unknown face defective -> immediate REJECT
+        self.assertEqual(
+            km.decide(InspectionVerdict("blue", False, 0.95, "crack", face="unknown")).decision,
+            RouteDecision.REJECT,
+        )
 
         # Uncertain scarce beige -> SECOND_LOOK (REINSPECT) on attempt 1, then REJECT on attempt 2
         v_uncertain_beige = InspectionVerdict("beige", True, 0.72, face="open", outline_ok=True)
@@ -137,9 +170,11 @@ class TestKitStateGateAndGrasp(unittest.TestCase):
         self.assertEqual(km.decide(v_uncertain_beige, attempt=1).decision, RouteDecision.REINSPECT)
         self.assertEqual(km.decide(v_uncertain_beige, attempt=2).decision, RouteDecision.REJECT)
 
-        # Defect visible on face that is up -> immediate REJECT without flipping (anomaly >= tau, outline broken, not intact)
+        # Defect visible on face that is up -> immediate REJECT without flipping (anomaly >= tau, non-finite, outline broken)
         v_anom = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=2.8, anomaly_threshold=2.4, outline_ok=True)
         self.assertEqual(km.decide(v_anom).decision, RouteDecision.REJECT)
+        v_nan = InspectionVerdict("blue", True, 0.95, face="open", anomaly_score=float("nan"), anomaly_threshold=2.4, outline_ok=True)
+        self.assertEqual(km.decide(v_nan).decision, RouteDecision.REJECT)
         v_out = InspectionVerdict("blue", True, 0.95, face="closed", anomaly_score=0.5, anomaly_threshold=2.4, outline_ok=False)
         self.assertEqual(km.decide(v_out).decision, RouteDecision.REJECT)
 
@@ -153,9 +188,14 @@ class TestKitStateGateAndGrasp(unittest.TestCase):
         km.placed["beige"] = 1
         self.assertEqual(km.decide(InspectionVerdict("beige", True, 0.95, face="open")).decision, RouteDecision.SKIP)
         self.assertEqual(
-            km.decide(InspectionVerdict("beige", True, 0.95, face="closed"), faces_seen={"open"}, flip_attempts=1).decision,
+            km.decide(InspectionVerdict("beige", True, 0.95, face="open"), faces_seen={"closed"}, flip_attempts=1).decision,
             RouteDecision.REJECT,
         )
+
+        # Opt-in require_both_faces=True mode still works if explicitly enabled
+        km_both = KitStateManager("2 blue, 2 black, 1 beige", require_both_faces=True)
+        self.assertEqual(km_both.decide(v_open_blue).decision, RouteDecision.FLIP)
+        self.assertEqual(km_both.decide(v_closed_blue, faces_seen={"open"}, flip_attempts=1).decision, RouteDecision.KIT)
 
     def test_per_grasp_type_width_bands(self) -> None:
         self.assertFalse(check_grasp_width(0.0148, grasp_type="pinch")[0])   # empty
@@ -256,17 +296,15 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
         learned_runner = DryRunPolicyRunner(step_delay_s=0.01, fail_stage1_indices={0})
         scripted_runner = DryRunPolicyRunner(step_delay_s=0.01, miss_grasp_indices={0})
         script = [
-            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 1: FLIP -> miss grasp on pick 0 -> retry
-            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 2 pass 1 -> FLIP
-            InspectionVerdict("blue", True, 0.96, face="closed"),  # cycle 2 pass 2 -> KIT blue 1/2
+            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 1: direct KIT -> miss grasp on pick 0 -> retry
+            InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 2: direct KIT blue 1/2 (0 flips!)
             InspectionVerdict("beige", True, 0.95, face="closed"), # cycle 3 pass 1 -> FLIP
             InspectionVerdict("beige", True, 0.95, face="open"),   # cycle 3 pass 2 -> KIT beige 1/1
             InspectionVerdict("beige", True, 0.95, face="open"),   # cycle 4: beige quota full -> SKIP (no grasp)
-            InspectionVerdict("blue", True, 0.96, face="closed"),  # cycle 5 pass 1 -> FLIP
+            InspectionVerdict("blue", True, 0.96, face="closed"),  # cycle 5 pass 1 (non-scarce blue closed!) -> FLIP
             InspectionVerdict("blue", True, 0.96, face="open"),    # cycle 5 pass 2 -> KIT blue 2/2
             InspectionVerdict("black", False, 0.92, "crack", face="open"), # cycle 6: immediate REJECT (no flip!)
-            InspectionVerdict("black", True, 0.95, face="open"),   # cycle 7 pass 1 -> FLIP
-            InspectionVerdict("black", True, 0.95, face="closed"), # cycle 7 pass 2 -> KIT black 1/2
+            InspectionVerdict("black", True, 0.95, face="open"),   # cycle 7: direct KIT black 1/2 (0 flips!)
             InspectionVerdict("black", True, 0.95, face="closed"), # cycle 8 pass 1 -> FLIP
             InspectionVerdict("black", True, 0.95, face="open"),   # cycle 8 pass 2 -> KIT black 2/2 -> COMPLETE
         ]
@@ -287,7 +325,7 @@ class TestOrchestratorRecoveryRecordingAndUI(unittest.TestCase):
             self.assertEqual(snap["stage"], Stage.COMPLETE.value)
             self.assertEqual(snap["kit"]["placed"], {"blue": 2, "black": 2, "beige": 1})
             self.assertEqual(snap["kit"]["skipped"], 1)
-            self.assertEqual(snap["kit"]["flipped"], 5)
+            self.assertEqual(snap["kit"]["flipped"], 3)
             self.assertEqual(snap["kit"]["rejected"], 1)
             self.assertGreaterEqual(snap["recoveries"], 2)  # stage1_fallback + missed_grasp
 
@@ -1777,7 +1815,8 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 self._n = 0
 
             def inspect(self, _jpeg: bytes) -> InspectionVerdict:
-                face = "open" if (self._n % 2 == 0) else "closed"
+                # Start closed -> FLIP -> open -> KIT so calibrated 69.2 mm check runs on BOTH flip & staging place!
+                face = "closed" if (self._n % 2 == 0) else "open"
                 self._n += 1
                 return InspectionVerdict("blue", True, 0.96, face=face)
 
@@ -2348,15 +2387,12 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         )
 
     def test_orchestrator_two_face_flip_scenarios(self) -> None:
-        # Scenario 1: "open" clean -> FLIP -> "closed" clean -> KIT (from_staging=True)
+        # Scenario 1: "open" clean -> immediate KIT (0 flips, run_stage2 called ONCE with from_staging=False!)
         dry1 = DryRunPolicyRunner(step_delay_s=0.0)
         orch1 = KittingOrchestrator(
             runner=dry1,
             inspector=MockInspector(
-                script=[
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", True, 0.95, face="closed"),
-                ],
+                script=[InspectionVerdict("blue", True, 0.96, face="open")],
                 delay_s=0.0,
             ),
             instruction="1 blue, 2 black, 2 beige",
@@ -2366,48 +2402,81 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         orch1.wait(timeout=2.0)
         self.assertEqual(
             [(c["decision"], c["from_staging"]) for c in dry1.stage2_calls],
-            [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
+            [(RouteDecision.KIT, False)],
         )
         snap1 = orch1.snapshot()
         self.assertEqual(snap1["kit"]["placed"]["blue"], 1)
-        self.assertEqual(snap1["kit"]["flipped"], 1)
+        self.assertEqual(snap1["kit"]["flipped"], 0)
         ev1 = snap1["kit"]["history"][0]
         self.assertEqual(ev1["decision"], "kit")
-        self.assertEqual(ev1["faces_seen"], ["closed", "open"])
-        self.assertTrue(ev1["flipped"])
-        self.assertEqual(ev1["flip_attempts"], 1)
+        self.assertEqual(ev1["faces_seen"], ["open"])
+        self.assertFalse(ev1["flipped"])
+        self.assertEqual(ev1["flip_attempts"], 0)
 
-        # Scenario 2: "closed" clean (non-scarce blue!) -> FLIP -> "open" clean -> KIT
-        dry2 = DryRunPolicyRunner(step_delay_s=0.0)
-        orch2 = KittingOrchestrator(
-            runner=dry2,
+        # Scenario 2: "closed" clean (ALL needed colours, including non-scarce blue & black!) -> FLIP -> "open" clean -> KIT
+        for color in ("blue", "black", "beige"):
+            with self.subTest(closed_clean_flip_color=color):
+                dry2 = DryRunPolicyRunner(step_delay_s=0.0)
+                orch2 = KittingOrchestrator(
+                    runner=dry2,
+                    inspector=MockInspector(
+                        script=[
+                            InspectionVerdict(color, True, 0.95, face="closed"),
+                            InspectionVerdict(color, True, 0.96, face="open"),
+                        ],
+                        delay_s=0.0,
+                    ),
+                    instruction="2 blue, 2 black, 1 beige",
+                    max_cycles=1,
+                )
+                orch2.start()
+                orch2.wait(timeout=2.0)
+                self.assertEqual(
+                    [(c["decision"], c["from_staging"]) for c in dry2.stage2_calls],
+                    [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
+                )
+                snap2 = orch2.snapshot()
+                self.assertEqual(snap2["kit"]["placed"][color], 1)
+                self.assertEqual(snap2["kit"]["skipped"], 0)
+                self.assertEqual(snap2["kit"]["flipped"], 1)
+                self.assertEqual(snap2["kit"]["history"][0]["faces_seen"], ["closed", "open"])
+                self.assertTrue(snap2["kit"]["history"][0]["flipped"])
+                self.assertEqual(snap2["kit"]["history"][0]["flip_attempts"], 1)
+
+        # Scenario 2b: Defensive closed-side-only verdict (intact=False, reason="open side not seen", outline_ok=True,
+        # anomaly < tau) -> FLIP -> post-flip "open" clean -> KIT!
+        dry2b = DryRunPolicyRunner(step_delay_s=0.0)
+        orch2b = KittingOrchestrator(
+            runner=dry2b,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("blue", True, 0.95, face="closed"),
-                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict(
+                        "blue", False, 0.94, "open side not seen", face="closed",
+                        anomaly_score=0.6, anomaly_threshold=2.4, outline_ok=True,
+                    ),
+                    InspectionVerdict("blue", True, 0.96, face="open", anomaly_score=0.5, anomaly_threshold=2.4),
                 ],
                 delay_s=0.0,
             ),
             instruction="2 blue, 2 black, 1 beige",
             max_cycles=1,
         )
-        orch2.start()
-        orch2.wait(timeout=2.0)
+        orch2b.start()
+        orch2b.wait(timeout=2.0)
         self.assertEqual(
-            [(c["decision"], c["from_staging"]) for c in dry2.stage2_calls],
+            [(c["decision"], c["from_staging"]) for c in dry2b.stage2_calls],
             [(RouteDecision.FLIP, False), (RouteDecision.KIT, True)],
         )
-        self.assertEqual(orch2.snapshot()["kit"]["placed"]["blue"], 1)
-        self.assertEqual(orch2.snapshot()["kit"]["skipped"], 0)
+        self.assertEqual(orch2b.snapshot()["kit"]["placed"]["blue"], 1)
 
-        # Scenario 3: "open" clean -> FLIP -> "closed" DEFECTIVE -> REJECT (from_staging=True, never returns to source)
+        # Scenario 3: "closed" clean -> FLIP -> post-flip "open" DEFECTIVE -> REJECT (from_staging=True, never returns to source)
         dry3 = DryRunPolicyRunner(step_delay_s=0.0)
         orch3 = KittingOrchestrator(
             runner=dry3,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", False, 0.94, "closed-side scratch", face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", False, 0.94, "missing metal terminal", face="open"),
                 ],
                 delay_s=0.0,
             ),
@@ -2424,10 +2493,10 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertEqual(snap3["kit"]["placed"]["blue"], 0)
         self.assertEqual(snap3["kit"]["rejected"], 1)
         self.assertEqual(snap3["kit"]["flipped"], 1)
-        self.assertEqual(snap3["kit"]["history"][0]["faces_seen"], ["open"])
+        self.assertEqual(snap3["kit"]["history"][0]["faces_seen"], ["closed"])
         self.assertTrue(snap3["kit"]["history"][0]["flipped"])
 
-        # Scenario 4: "open" DEFECTIVE on Pass 1 -> immediate REJECT (NO flip!)
+        # Scenario 4a: "open" DEFECTIVE on Pass 1 -> immediate REJECT (0 flips!)
         dry4 = DryRunPolicyRunner(step_delay_s=0.0)
         orch4 = KittingOrchestrator(
             runner=dry4,
@@ -2450,15 +2519,39 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertFalse(snap4["kit"]["history"][0]["flipped"])
         self.assertEqual(snap4["kit"]["history"][0]["flip_attempts"], 0)
 
-        # Scenario 5: Failed flip ("open" -> "open" -> "open") retries up to max_flip_attempts=2, then REJECT (never KIT!)
+        # Scenario 4b: "closed" VISIBLY DEFECTIVE (broken outline / crack / anomaly >= tau) -> immediate REJECT (0 flips!)
+        for bad_closed in (
+            InspectionVerdict("blue", True, 0.95, face="closed", outline_ok=False),
+            InspectionVerdict("blue", False, 0.95, "crack", face="closed", outline_ok=True),
+            InspectionVerdict("blue", True, 0.95, face="closed", anomaly_score=2.9, anomaly_threshold=2.4),
+        ):
+            with self.subTest(bad_closed=bad_closed.defect_reason or bad_closed.outline_ok):
+                dry4b = DryRunPolicyRunner(step_delay_s=0.0)
+                orch4b = KittingOrchestrator(
+                    runner=dry4b,
+                    inspector=MockInspector(script=[bad_closed], delay_s=0.0),
+                    instruction="2 blue, 2 black, 1 beige",
+                    max_cycles=1,
+                )
+                orch4b.start()
+                orch4b.wait(timeout=2.0)
+                self.assertEqual(
+                    [(c["decision"], c["from_staging"]) for c in dry4b.stage2_calls],
+                    [(RouteDecision.REJECT, False)],
+                )
+                self.assertEqual(orch4b.snapshot()["kit"]["flipped"], 0)
+                self.assertEqual(orch4b.snapshot()["kit"]["rejected"], 1)
+
+        # Scenario 5: Failed flip ("closed" -> stays "closed" -> stays "closed") retries up to max_flip_attempts=2,
+        # then REJECT (from_staging=True, NEVER KIT without seeing "open"!)
         dry5 = DryRunPolicyRunner(step_delay_s=0.0)
         orch5 = KittingOrchestrator(
             runner=dry5,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", True, 0.96, face="open"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
                 ],
                 delay_s=0.0,
             ),
@@ -2478,15 +2571,15 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertEqual(snap5["kit"]["flipped"], 2)
         self.assertEqual(snap5["kit"]["history"][0]["flip_attempts"], 2)
 
-        # Scenario 6: Failed first flip succeeds on retry 2 ("open" -> "open" -> "closed" -> KIT)
+        # Scenario 6: Failed first flip succeeds on retry 2 ("closed" -> "closed" -> "open" -> KIT)
         dry6 = DryRunPolicyRunner(step_delay_s=0.0)
         orch6 = KittingOrchestrator(
             runner=dry6,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("beige", True, 0.96, face="open"),
-                    InspectionVerdict("beige", True, 0.96, face="open"),
                     InspectionVerdict("beige", True, 0.96, face="closed"),
+                    InspectionVerdict("beige", True, 0.96, face="closed"),
+                    InspectionVerdict("beige", True, 0.96, face="open"),
                 ],
                 delay_s=0.0,
             ),
@@ -2503,33 +2596,43 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
         self.assertEqual(orch6.snapshot()["kit"]["placed"]["beige"], 1)
         self.assertEqual(orch6.snapshot()["kit"]["history"][0]["faces_seen"], ["closed", "open"])
 
-        # Scenario 7: Face detector returns "unknown" -> side_1 -> FLIP -> side_2 -> KIT
+        # Scenario 7: Face detector returns "unknown" -> NEVER KIT without open! Takes SECOND_LOOK, flips, and if
+        # still unknown after max_flip_attempts -> REJECT (fail-closed)
         dry7 = DryRunPolicyRunner(step_delay_s=0.0)
         orch7 = KittingOrchestrator(
             runner=dry7,
             inspector=MockInspector(
                 script=[
                     InspectionVerdict("black", True, 0.96, face="unknown"),
+                    InspectionVerdict("black", True, 0.96, face="unknown"),
+                    InspectionVerdict("black", True, 0.95, face="unknown"),
+                    InspectionVerdict("black", True, 0.95, face="unknown"),
+                    InspectionVerdict("black", True, 0.95, face="unknown"),
                     InspectionVerdict("black", True, 0.95, face="unknown"),
                 ],
                 delay_s=0.0,
             ),
             instruction="2 blue, 2 black, 1 beige",
+            max_flip_attempts=2,
             max_cycles=1,
         )
         orch7.start()
         orch7.wait(timeout=2.0)
-        self.assertEqual(orch7.snapshot()["kit"]["placed"]["black"], 1)
-        self.assertEqual(orch7.snapshot()["kit"]["history"][0]["faces_seen"], ["side_1", "side_2"])
+        self.assertEqual(
+            [(c["decision"], c["from_staging"]) for c in dry7.stage2_calls],
+            [(RouteDecision.FLIP, False), (RouteDecision.FLIP, True), (RouteDecision.REJECT, True)],
+        )
+        self.assertEqual(orch7.snapshot()["kit"]["placed"]["black"], 0)
+        self.assertEqual(orch7.snapshot()["kit"]["rejected"], 1)
 
-        # Scenario 8: Colour disagreement across flip -> REJECT (never KIT!)
+        # Scenario 8: Colour disagreement across flip ("closed" blue -> "open" black) -> REJECT (never KIT!)
         dry8 = DryRunPolicyRunner(step_delay_s=0.0)
         orch8 = KittingOrchestrator(
             runner=dry8,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("black", True, 0.95, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("black", True, 0.95, face="open"),
                 ],
                 delay_s=0.0,
             ),
@@ -2934,8 +3037,8 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                 fallback_runner=live_runner,
                 inspector=MockInspector(
                     script=[
-                        InspectionVerdict("blue", True, 0.96, face="open"),
-                        InspectionVerdict("blue", True, 0.95, face="closed"),
+                        InspectionVerdict("blue", True, 0.96, face="closed"),
+                        InspectionVerdict("blue", True, 0.95, face="open"),
                     ],
                     delay_s=0.0,
                 ),
@@ -2955,7 +3058,7 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
             self.assertEqual(len(index_lines), 2)
             recs = [json.loads(line) for line in index_lines]
             self.assertEqual([r["pass"] for r in recs], ["initial", "flip1"])
-            self.assertEqual([r["verdict"]["face"] for r in recs], ["open", "closed"])
+            self.assertEqual([r["verdict"]["face"] for r in recs], ["closed", "open"])
             self.assertEqual([r["label"] for r in recs], ["good", "good"])
             self.assertEqual([r["target_color"] for r in recs], ["blue", "blue"])
             # Both distinct JPEG files exist on disk with their respective close-up payloads
@@ -3169,17 +3272,17 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                 self._i += 1
                 return StageResult(ok=True, reason="ok", min_gripper_width_m=w, last_gripper_width_m=0.0906)
 
-        # Pick 0 (FLIP) gets double-grasp 80 mm -> refused as missed grasp (flipped stays 0!);
-        # Pick 1 (FLIP) gets calibrated 69.2 mm -> passes; Pick 2 (KIT from staging) gets 69.2 mm -> passes!
+        # Pick 0 (FLIP on closed blue) gets double-grasp 80 mm -> refused as missed grasp (flipped stays 0!);
+        # Pick 1 (FLIP on closed blue) gets calibrated 69.2 mm -> passes; Pick 2 (KIT from staging on open) gets 69.2 mm -> passes!
         runner_fw = _FlipWidthRunner([0.0800, 0.0692, 0.0692])
         orch_fw = KittingOrchestrator(
             runner=runner_fw,
             fallback_runner=runner_fw,
             inspector=MockInspector(
                 script=[
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", True, 0.96, face="open"),
-                    InspectionVerdict("blue", True, 0.95, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", True, 0.96, face="closed"),
+                    InspectionVerdict("blue", True, 0.95, face="open"),
                 ],
                 delay_s=0.0,
             ),

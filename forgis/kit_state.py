@@ -10,6 +10,7 @@ Canonical GR00T task strings match scripts/mcap_to_lerobot.py (PR #1) and PLAN.m
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -309,18 +310,75 @@ class BlockEvent:
         return asdict(self)
 
 
-class KitStateManager:
-    """Deterministic kit counter and PLAN.md §5.3 recall-biased flip-every-block router.
+# Defensive tokens: if a closed-side-up detector emits intact=False ONLY because the open face hasn't been seen yet
+# (with outline_ok=True and anomaly < tau, and NO visible defect keywords), route to FLIP rather than REJECT.
+_CLOSED_SIDE_ONLY_TOKENS: tuple[str, ...] = (
+    "open side not seen",
+    "open face not seen",
+    "closed_side_only",
+    "closed side only",
+    "closed face only",
+    "closed-side-only",
+    "closed side up",
+    "closed face up",
+)
+_VISIBLE_DEFECT_TOKENS: tuple[str, ...] = (
+    "crack",
+    "chip",
+    "scratch",
+    "missing",
+    "broken",
+    "bent",
+    "deform",
+    "defect",
+    "damage",
+    "screw",
+    "metal",
+    "tab",
+    "foot",
+    "outline",
+    "anomaly",
+    "hole",
+    "dent",
+    "gouge",
+    "snap",
+    "tear",
+    "error",
+    "fail",
+)
 
-    Rule asymmetry (kitting_description.docx & PLAN.md §5.3, PR #27):
-      - REJECT without flipping: defect already visible on the face that is up (anomaly >= tau, outline broken, or
-        intact=False), or unknown colour, or low confidence (after scarce second look).
-      - SKIP (no grasp, unpicked blocks only): colour quota full, or visibly defective on short clock (unless judge
-        dropped). An already-picked block NEVER skips and NEVER returns to source during judged runs.
-      - FLIP (whichever face is up!): clean face on first look when both faces have not yet been seen clean. Retries
-        up to max_flip_attempts (default 2) if the same known face stays up after a flip, then REJECT.
-      - KIT only if BOTH faces were seen clean, anomaly < tau on each face, outline OK, colour confident & needed.
-      - SECOND_LOOK (REINSPECT): uncertain verdict on a scarce colour on attempt 1, then REJECT.
+
+def _is_closed_side_only_non_defect(verdict: InspectionVerdict, face: str, anomaly_fail: bool) -> bool:
+    """True iff intact=False was emitted solely because face=='closed' (open face not yet seen), with no visible defect."""
+    if face != "closed" or verdict.intact or (not verdict.outline_ok) or anomaly_fail:
+        return False
+    reason_low = (verdict.defect_reason or "").strip().lower()
+    if not reason_low:
+        return False
+    if any(tok in reason_low for tok in _VISIBLE_DEFECT_TOKENS):
+        return False
+    return any(tok in reason_low for tok in _CLOSED_SIDE_ONLY_TOKENS)
+
+
+class KitStateManager:
+    """Deterministic kit counter and PLAN.md §5.3 recall-biased open-side-verified router.
+
+    Gate rules (Stanley 19:31 UTC / PLAN.md §5.3):
+      - Open side up (`face == "open"`):
+          * Clean (`intact=True`, `outline_ok=True`, `anomaly < tau`), confident & needed -> KIT directly (0 flips).
+          * Defective -> REJECT without flipping (or SKIP if `short_on_time=True` and not already picked/judge-dropped).
+      - Closed side up (`face == "closed"`):
+          * Defect already visible (`anomaly >= tau`, `outline_ok=False`, or `not intact` for a real defect) -> REJECT
+            without flipping.
+          * Clean / no visible defect (including defensive closed-side-only `open side not seen` verdicts), confident
+            & needed -> FLIP for ALL needed colours (never SKIP regardless of scarcity!), up to `max_flip_attempts=2`,
+            then REJECT (never KIT unless `face == "open"` was seen clean!).
+      - Unknown face (`face == "unknown"`):
+          * Defective -> REJECT.
+          * Clean/uncertain -> NEVER KIT without `face == "open"`: SECOND_LOOK (REINSPECT) on attempt 1, then FLIP
+            (while `< max_flip_attempts`) / REJECT (fail-closed).
+      - Already-picked invariant: once `picked=True` (after a flip), NEVER return SKIP and NEVER return to source bin.
+      - Optional `require_both_faces=True` remains available for opt-in two-face mode.
     """
 
     def __init__(
@@ -329,7 +387,7 @@ class KitStateManager:
         min_confidence: float = 0.85,
         skip_unneeded_intact: bool = True,
         require_open_face: bool = True,
-        require_both_faces: bool = True,
+        require_both_faces: bool = False,
         max_flips: int | None = None,
         max_flip_attempts: int = 2,
         expected_total: int | None = DEFAULT_KIT_SIZE,
@@ -468,22 +526,40 @@ class KitStateManager:
             flips_done = int(flip_attempts) if flip_attempts is not None else int(flip_count or 0)
             already_picked = bool(picked or flips_done > 0)
 
-        # 1. Explicit hard defects (outline broken, anomaly >= tau, or intact=False) -> REJECT without flipping
-        anomaly_fail = (
+        # 1. Explicit hard defects (outline broken, anomaly >= tau or non-finite, or intact=False for a real defect)
+        #    -> REJECT without flipping. Defensively allow closed-side-only "open side not seen" non-defect flags to FLIP.
+        anomaly_fail = False
+        if verdict.anomaly_score is not None and not math.isfinite(verdict.anomaly_score):
+            anomaly_fail = True
+        elif verdict.anomaly_threshold is not None and (
+            not math.isfinite(verdict.anomaly_threshold) or verdict.anomaly_threshold <= 0.0
+        ):
+            anomaly_fail = True
+        elif (
             verdict.anomaly_score is not None
             and verdict.anomaly_threshold is not None
             and verdict.anomaly_score >= verdict.anomaly_threshold
-        )
-        hard_defect = (not verdict.outline_ok) or anomaly_fail or (not verdict.intact)
+        ):
+            anomaly_fail = True
+        closed_side_only_flag = _is_closed_side_only_non_defect(verdict, face, anomaly_fail)
+        hard_defect = (not verdict.outline_ok) or anomaly_fail or ((not verdict.intact) and (not closed_side_only_flag))
 
         if hard_defect:
             reason = verdict.defect_reason
             if not verdict.outline_ok:
                 reason = reason or "outline check failed (snapped foot / broken contour)"
             elif anomaly_fail:
-                reason = reason or (
-                    f"anomaly score {verdict.anomaly_score:.2f} >= τ {verdict.anomaly_threshold:.2f}"
-                )
+                if (
+                    verdict.anomaly_score is not None
+                    and verdict.anomaly_threshold is not None
+                    and math.isfinite(verdict.anomaly_score)
+                    and math.isfinite(verdict.anomaly_threshold)
+                ):
+                    reason = reason or (
+                        f"anomaly score {verdict.anomaly_score:.2f} >= τ {verdict.anomaly_threshold:.2f}"
+                    )
+                else:
+                    reason = reason or "non-finite or invalid anomaly score/threshold"
             else:
                 reason = reason or "defect detected"
 
@@ -517,9 +593,9 @@ class KitStateManager:
                 color=color,
             )
 
-        # 2. Low confidence (uncertain): scarce colour gets 1 second look, else recall-biased REJECT
-        if verdict.confidence < self.min_confidence:
-            if scarce and need > 0 and attempt == 1 and not judge_dropped:
+        # 2. Low confidence (uncertain) or non-finite confidence: scarce colour gets 1 second look, else recall-biased REJECT
+        if (not math.isfinite(verdict.confidence)) or verdict.confidence < self.min_confidence:
+            if scarce and need > 0 and attempt == 1 and not judge_dropped and math.isfinite(verdict.confidence):
                 return RouteAction(
                     decision=RouteDecision.SECOND_LOOK,
                     prompt=None,
@@ -614,19 +690,41 @@ class KitStateManager:
                 color=color,
             )
 
-        # Legacy single-face mode (only when require_both_faces=False explicitly)
+        # 5b. Default open-side-verified gate (Stanley 19:31 UTC):
+        #     - face == "open" clean -> KIT directly (0 flips!)
+        #     - face == "closed" clean -> FLIP for ALL needed colours (up to max_flip_attempts=2), then REJECT
+        #     - face == "unknown" clean -> NEVER KIT without open face: SECOND_LOOK on attempt 1, then FLIP/REJECT
         if self.require_open_face and face != "open":
+            if face == "unknown" and attempt == 1 and not judge_dropped:
+                return RouteAction(
+                    decision=RouteDecision.SECOND_LOOK,
+                    prompt=None,
+                    reason=f"unknown face on {color}; taking one second look before flipping/rejecting",
+                    color=color,
+                )
             if flips_done < self.max_flip_attempts:
+                if face == "closed":
+                    why = (
+                        f"closed face up on {color} (no visible defect); flipping on staging pad to inspect open face "
+                        f"(1/{self.max_flip_attempts})"
+                        if flips_done == 0
+                        else f"still closed face up on {color} after flip; retrying flip ({flips_done + 1}/{self.max_flip_attempts})"
+                    )
+                else:
+                    why = (
+                        f"face still unknown on {color}; flipping on staging pad to confirm open face "
+                        f"({flips_done + 1}/{self.max_flip_attempts})"
+                    )
                 return RouteAction(
                     decision=RouteDecision.FLIP,
                     prompt=stage2_prompt(color, RouteDecision.FLIP),
-                    reason=f"{face} face up on {color}; flipping on staging pad ({flips_done + 1}/{self.max_flip_attempts})",
+                    reason=why,
                     color=color,
                 )
             return RouteAction(
                 decision=RouteDecision.REJECT,
                 prompt=stage2_prompt(color, RouteDecision.REJECT),
-                reason=f"open face not confirmed ({face}) after {flips_done} flip(s); rejecting",
+                reason=f"open face not confirmed ({face}) on {color} after {flips_done} flip(s); rejecting",
                 color=color,
             )
 
