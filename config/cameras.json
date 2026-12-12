@@ -1,0 +1,8 @@
+{
+  "_about": "What the policy sees of each camera, used by both scripts/mcap_to_lerobot.py (training data) and LiveCellPolicyRunner (live inference) through forgis/camera_view.py, so they always crop the same pixels. crop = [x0, y0, x1, y1] as fractions of the UPRIGHT frame (cam1 after its 180-degree turn); the region is scaled back to the frame's own size, so datasets and the live policy keep 640x480 for every camera. Recordings keep the full frame. Change a crop only together with retraining, and re-measure it after any camera move.",
+  "cam1": {
+    "crop": [0.205, 0.463, 0.742, 1.0],
+    "needs_flip": true,
+    "set": "2026-12-12 14:15 local (Stanley), after cam1's re-aim: all three bins, ends just below the next table's laptops so no people are in view; 4:3, so nothing is stretched. Preview: data/cam1_crop_box.jpg on Stanley's laptop."
+  }
+}
