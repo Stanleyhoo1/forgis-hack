@@ -1,15 +1,21 @@
 """Solve a camera's intrinsics and, for a wrist camera, its pose on the tool (hand-eye), from calib_capture.py samples.
 
-    python scripts/calib_solve.py data/calibration/cam2_run1                  # wrist camera: intrinsics + tcp_T_camera
-    python scripts/calib_solve.py data/calibration/cam2_run1 --no-handeye     # intrinsics only
+    python scripts/calib_solve.py data/calibration/cam2_run1                 # wrist camera: intrinsics + tcp_T_camera
+    python scripts/calib_solve.py data/calibration/cam2_run1 --loo           # + a leave-one-out check of the result
+    python scripts/calib_solve.py data/calibration/cam2_run1 --no-handeye    # intrinsics only
 
-Fits a pinhole model with OpenCV's rational distortion (k1..k6, p1, p2: copes with wide-angle lenses) and the fisheye
-model, keeps the one with the lower reprojection error, then runs cv2.calibrateHandEye with every method and keeps the
-one whose board pose in the robot base frame is most consistent across samples (the board didn't move, so a good
-hand-eye result puts it in the same place every time). Writes <dir>/result.json and prints a summary.
+Intrinsics: OpenCV's fisheye model (k1..k4) by default. --model rational fits a pinhole model with rational distortion
+(8 coefficients) instead: it fits as well where the board was seen, but it is over-parameterised and can fold outside
+that area (2026-12-12 review). Board sizes come from calib_capture.BOARDS (our printed boards are smaller than labelled).
+
+Hand-eye: cv2.calibrateHandEye (every method; keeps the one whose board pose in the base frame is most consistent) as a
+start, then one least-squares fit of tcp_T_camera, the board's pose in the base frame and (unless --fixed-scale) a
+board-scale factor, reprojecting every sample's corners with the intrinsics fixed. If the board was nudged during
+capture, a run of consecutive samples that don't fit gets its own board pose (a "segment"); a single sample that doesn't
+fit is dropped. --segments 0-4,5-24 sets the segments by hand (sample numbers as in the file names).
 
 tcp_T_camera is relative to the cell's TCP (tool.yaml: 0.240 m from the flange along z), because the samples' poses are
-state()["tcp_pose"].
+state()["tcp_pose"]. Writes <dir>/result.json and prints a summary.
 """
 
 from __future__ import annotations
@@ -23,7 +29,11 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from calib_capture import detect, make_board  # noqa: E402
+from calib_capture import BOARDS, detect, make_board  # noqa: E402
+
+TCP_Z_M = 0.240  # the cell's TCP: 0.240 m from the flange along tool z (cells/UR12e_2 tool.yaml)
+METHODS = (("TSAI",cv2.CALIB_HAND_EYE_TSAI), ("PARK", cv2.CALIB_HAND_EYE_PARK), ("HORAUD", cv2.CALIB_HAND_EYE_HORAUD),
+           ("ANDREFF", cv2.CALIB_HAND_EYE_ANDREFF), ("DANIILIDIS", cv2.CALIB_HAND_EYE_DANIILIDIS))
 
 
 def quat_to_R(q: list[float]) -> np.ndarray:
@@ -37,14 +47,13 @@ def quat_to_R(q: list[float]) -> np.ndarray:
     ])
 
 
-def to_T(R: np.ndarray, t: np.ndarray) -> np.ndarray:
+def to_T(R: np.ndarray, t) -> np.ndarray:
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = R, np.ravel(t)
     return T
 
 
 def R_to_quat(R: np.ndarray) -> list[float]:
-    q = np.empty(4)
     tr = np.trace(R)
     if tr > 0:
         s = 0.5 / np.sqrt(tr + 1.0)
@@ -69,50 +78,125 @@ def project(model: str, pts_cam: np.ndarray, K: np.ndarray, D: np.ndarray) -> np
     return cv2.projectPoints(pts_cam.reshape(-1, 1, 3), z, z, K, D)[0].reshape(-1, 2)
 
 
-def refine(T0, used, obj_pts, img_pts, K, D, model, R_g2b, t_g2b):
-    """Jointly fit tcp_T_camera and base_T_board (12 numbers) so every sample's corners reproject well, with the
-    intrinsics fixed: the board didn't move, so one board pose must explain every image."""
+def rays(model: str, px: np.ndarray, K: np.ndarray, D: np.ndarray) -> np.ndarray:
+    """Pixels to camera-frame ray directions (x, y, 1)."""
+    p = px.reshape(-1, 1, 2).astype(np.float64)
+    n = (cv2.fisheye.undistortPoints(p, K, D) if model == "fisheye" else cv2.undistortPoints(p, K, D)).reshape(-1, 2)
+    return np.hstack([n, np.ones((len(n), 1))])
+
+
+def pnp(model: str, obj: np.ndarray, img: np.ndarray, K: np.ndarray, D: np.ndarray) -> np.ndarray:
+    """camera_T_board for one view."""
+    if model == "fisheye":
+        und = cv2.fisheye.undistortPoints(img.reshape(-1, 1, 2).astype(np.float64), K, D, P=K)
+        _, rv, tv = cv2.solvePnP(obj, und, K, None)
+    else:
+        _, rv, tv = cv2.solvePnP(obj, img, K, D)
+    return to_T(cv2.Rodrigues(rv)[0], tv)
+
+
+def linear_handeye(base_T_tcp: list, cam_T_board: list):
+    """(method, median board spread in mm, tcp_T_camera) of the most self-consistent calibrateHandEye method."""
+    best = None
+    for name, method in METHODS:
+        try:
+            R, t = cv2.calibrateHandEye([T[:3, :3] for T in base_T_tcp], [T[:3, 3] for T in base_T_tcp],
+                                        [T[:3, :3] for T in cam_T_board], [T[:3, 3] for T in cam_T_board], method=method)
+        except cv2.error:
+            continue
+        T = to_T(R, t)
+        boards = np.array([b @ T @ c for b, c in zip(base_T_tcp, cam_T_board)])[:, :3, 3]
+        spread = float(np.median(np.linalg.norm(boards - np.median(boards, axis=0), axis=1)) * 1000)
+        if best is None or spread < best[1]:
+            best = (name, spread, T)
+    return best
+
+
+def refine(T0, base_T_tcp, obj_pts, img_pts, segments, K, D, model, fit_scale=True, start=None):
+    """Least-squares fit of tcp_T_camera, one base_T_board per segment and (optionally) a board-scale factor, so every
+    sample's corners reproject; intrinsics fixed. Returns (tcp_T_camera, {segment: base_T_board}, scale, per-sample RMS
+    px, overall RMS px); the RMS values are 2-D distances per corner."""
     from scipy.optimize import least_squares
 
-    base_T_tcp = [to_T(R, t) for R, t in zip(R_g2b, t_g2b)]
-    # starting board pose: average of the linear solution's per-sample estimates (first sample's is fine)
-    ok, rv, tv = cv2.solvePnP(obj_pts[0], img_pts[0], K, None if model == "fisheye" else D)
-    if model == "fisheye":
-        und = cv2.fisheye.undistortPoints(img_pts[0].reshape(-1, 1, 2).astype(np.float64), K, D, P=K)
-        ok, rv, tv = cv2.solvePnP(obj_pts[0], und, K, None)
-    B0 = base_T_tcp[0] @ T0 @ to_T(cv2.Rodrigues(rv)[0], tv)
+    segs = sorted(set(segments))
+    if start is None:
+        B0 = {s: base_T_tcp[segments.index(s)] @ T0 @ pnp(model, obj_pts[segments.index(s)],
+                                                          img_pts[segments.index(s)], K, D) for s in segs}
+        scale0 = 1.0
+    else:
+        B0, scale0 = start
+
+    def pose(x):
+        return to_T(cv2.Rodrigues(np.asarray(x[:3], float))[0], x[3:6])
+
+    def vec(T):
+        return np.concatenate([cv2.Rodrigues(T[:3, :3])[0].ravel(), T[:3, 3]])
 
     def unpack(x):
-        return to_T(cv2.Rodrigues(x[:3])[0], x[3:6]), to_T(cv2.Rodrigues(x[6:9])[0], x[9:12])
+        Tc = pose(x[:6])
+        B = {s: pose(x[6 + 6 * k:12 + 6 * k]) for k, s in enumerate(segs)}
+        return Tc, B, (float(np.exp(x[-1])) if fit_scale else 1.0)
 
     def residuals(x):
-        Tc, B = unpack(x)
+        Tc, B, scale = unpack(x)
         out = []
-        for btt, o, i in zip(base_T_tcp, obj_pts, img_pts):
-            cam_T_board = np.linalg.inv(btt @ Tc) @ B
-            pc = (cam_T_board[:3, :3] @ o.reshape(-1, 3).T).T + cam_T_board[:3, 3]
+        for btt, o, i, s in zip(base_T_tcp, obj_pts, img_pts, segments):
+            cTb = np.linalg.inv(btt @ Tc) @ B[s]
+            pc = (cTb[:3, :3] @ (scale * o.reshape(-1, 3)).T).T + cTb[:3, 3]
             out.append((project(model, pc, K, D) - i.reshape(-1, 2)).ravel())
         return np.concatenate(out)
 
-    x0 = np.concatenate([cv2.Rodrigues(T0[:3, :3])[0].ravel(), T0[:3, 3], cv2.Rodrigues(B0[:3, :3])[0].ravel(), B0[:3, 3]])
+    x0 = np.concatenate([vec(T0)] + [vec(B0[s]) for s in segs] + ([np.array([np.log(scale0)])] if fit_scale else []))
     sol = least_squares(residuals, x0, loss="huber", f_scale=2.0, x_scale="jac")
-    Tc, B = unpack(sol.x)
-    r = residuals(sol.x)
+    Tc, B, scale = unpack(sol.x)
+    r = residuals(sol.x).reshape(-1, 2)
+    d = np.sqrt(np.sum(r ** 2, axis=1))
     per, k = [], 0
     for i in img_pts:
-        n = 2 * len(i.reshape(-1, 2))
-        per.append(float(np.sqrt(np.mean(r[k:k + n] ** 2))))
+        n = len(i.reshape(-1, 2))
+        per.append(float(np.sqrt(np.mean(d[k:k + n] ** 2))))
         k += n
-    return Tc, B, per, float(np.sqrt(np.mean(r ** 2)))
+    return Tc, B, scale, per, float(np.sqrt(np.mean(d ** 2)))
+
+
+def plane_errors_mm(model, K, D, base_T_cam, B, scale, obj, img) -> np.ndarray:
+    """Where each observed corner's ray meets the board plane vs where the corner is (mm): the error a table-plane
+    localisation from this camera pose would make."""
+    d = (base_T_cam[:3, :3] @ rays(model, img, K, D).T).T
+    o = base_T_cam[:3, 3]
+    n, p0 = B[:3, 2], B[:3, 3]
+    t = ((p0 - o) @ n) / (d @ n)
+    hit = o + d * t[:, None]
+    true = (B[:3, :3] @ (scale * obj.reshape(-1, 3)).T).T + p0
+    return np.linalg.norm(hit - true, axis=1) * 1000
+
+
+def parse_segments(spec: str, numbers: list[int]) -> list[int]:
+    seg_of = {}
+    for k, part in enumerate(spec.split(",")):
+        a, _, b = part.partition("-")
+        for n in range(int(a), int(b or a) + 1):
+            seg_of[n] = k
+    missing = [n for n in numbers if n not in seg_of]
+    if missing:
+        sys.exit(f"--segments doesn't cover samples {missing}")
+    return [seg_of[n] for n in numbers]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("run", type=Path)
+    ap.add_argument("--model", choices=("fisheye", "rational", "auto"), default="fisheye",
+                    help="lens model (auto: the lower RMS)")
     ap.add_argument("--no-handeye", action="store_true")
+    ap.add_argument("--fixed-scale", action="store_true", help="trust calib_capture.BOARDS; don't fit a board scale")
+    ap.add_argument("--segments", help="board positions by sample number, e.g. 0-4,5-24 (default: found automatically)")
+    ap.add_argument("--min-segment", type=int, default=3,
+                    help="consecutive misfitting samples needed to treat them as a moved board rather than outliers")
     ap.add_argument("--min-corners", type=int, default=10)
-    ap.add_argument("--outlier-px", type=float, default=8.0,
-                    help="drop a sample from the hand-eye fit when its reprojection RMS is above this and 3x the median")
+    ap.add_argument("--outlier-px", type=float, default=3.0,
+                    help="a sample misfits when its reprojection RMS is above this and 3x the median")
+    ap.add_argument("--loo", action="store_true", help="leave-one-out: predict each sample from the others")
     args = ap.parse_args()
 
     records = [json.loads(p.read_text()) for p in sorted(args.run.glob("sample_*.json"))]
@@ -134,99 +218,137 @@ def main() -> int:
         obj_pts.append(o.astype(np.float32))
         img_pts.append(i.astype(np.float32))
         used.append(r)
-    print(f"{len(used)} of {len(records)} samples usable ({board_name} board, image {size[0]}x{size[1]})")
+    numbers = [int(Path(r["image"]).stem.split("_")[-1]) for r in used]
+    square, marker = BOARDS[board_name]
+    print(f"{len(used)} of {len(records)} samples usable ({board_name} board, {square * 1000:.2f} mm squares, "
+          f"image {size[0]}x{size[1]})")
     if len(used) < 6:
         sys.exit("need at least 6 usable samples")
 
-    # --- intrinsics: rational pinhole vs fisheye
-    flags = cv2.CALIB_RATIONAL_MODEL
-    rms_p, K_p, D_p, rv_p, tv_p = cv2.calibrateCamera(obj_pts, img_pts, size, None, None, flags=flags)
+    # --- intrinsics
+    rms_p, K_p, D_p, rv_p, tv_p = cv2.calibrateCamera(obj_pts, img_pts, size, None, None, flags=cv2.CALIB_RATIONAL_MODEL)
+    print(f"rational: RMS {rms_p:.3f} px; fx {K_p[0, 0]:.1f} fy {K_p[1, 1]:.1f} cx {K_p[0, 2]:.1f} cy {K_p[1, 2]:.1f}")
     fisheye = None
     try:
         K0 = np.array([[size[0] / 2, 0, size[0] / 2], [0, size[0] / 2, size[1] / 2], [0, 0, 1]], float)
         crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-7)
-        rms_f, K_f, D_f, rv_f, tv_f = cv2.fisheye.calibrate(
+        fisheye = cv2.fisheye.calibrate(
             [o.reshape(-1, 1, 3).astype(np.float64) for o in obj_pts],
             [i.reshape(-1, 1, 2).astype(np.float64) for i in img_pts], size, K0, np.zeros((4, 1)),
             flags=cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW | cv2.fisheye.CALIB_USE_INTRINSIC_GUESS,
             criteria=crit)
-        fisheye = (rms_f, K_f, D_f, rv_f, tv_f)
+        print(f"fisheye:  RMS {fisheye[0]:.3f} px; fx {fisheye[1][0, 0]:.1f} fy {fisheye[1][1, 1]:.1f} "
+              f"cx {fisheye[1][0, 2]:.1f} cy {fisheye[1][1, 2]:.1f}")
     except cv2.error as e:
         print(f"fisheye model failed: {str(e).splitlines()[-1][:120]}")
-    print(f"pinhole+rational: RMS {rms_p:.3f} px; fx {K_p[0,0]:.1f} fy {K_p[1,1]:.1f} cx {K_p[0,2]:.1f} cy {K_p[1,2]:.1f}")
-    if fisheye:
-        print(f"fisheye:          RMS {fisheye[0]:.3f} px; fx {fisheye[1][0,0]:.1f} fy {fisheye[1][1,1]:.1f} "
-              f"cx {fisheye[1][0,2]:.1f} cy {fisheye[1][1,2]:.1f}")
-    if fisheye and fisheye[0] < rms_p:
-        model, rms, K, D, rvecs, tvecs = "fisheye", *fisheye
+    use_fisheye = fisheye is not None and (args.model == "fisheye" or (args.model == "auto" and fisheye[0] < rms_p))
+    if args.model == "fisheye" and fisheye is None:
+        print("falling back to the rational model")
+    if use_fisheye:
+        model, (rms, K, D, rvecs, tvecs) = "fisheye", fisheye
     else:
         model, rms, K, D, rvecs, tvecs = "pinhole_rational", rms_p, K_p, D_p, rv_p, tv_p
     print(f"-> using {model} (RMS {rms:.3f} px)")
-    result = {"camera": used[0]["camera"], "board": board_name, "samples": len(used), "image_size": list(size),
-              "model": model, "rms_px": float(rms), "K": K.tolist(), "D": np.ravel(D).tolist()}
+    result = {"camera": used[0]["camera"], "board": board_name, "board_square_m": square, "board_marker_m": marker,
+              "samples": len(used), "image_size": list(size), "model": model, "rms_px": float(rms),
+              "K": K.tolist(), "D": np.ravel(D).tolist()}
 
     # --- hand-eye (camera on the tool): tcp_T_camera
     if not args.no_handeye:
-        R_g2b_all = [quat_to_R(r["tcp_pose"][3:]) for r in used]
-        t_g2b_all = [np.array(r["tcp_pose"][:3]) for r in used]
-        R_t2c_all = [cv2.Rodrigues(np.asarray(v, float))[0] for v in rvecs]
-        t_t2c_all = [np.asarray(v, float).ravel() for v in tvecs]
+        base_T_tcp = [to_T(quat_to_R(r["tcp_pose"][3:]), r["tcp_pose"][:3]) for r in used]
+        cam_T_board = [to_T(cv2.Rodrigues(np.asarray(rv, float))[0], np.asarray(tv, float)) for rv, tv in zip(rvecs, tvecs)]
+        lin = linear_handeye(base_T_tcp, cam_T_board)
+        if lin is None:
+            sys.exit("hand-eye: every calibrateHandEye method failed")
+        print(f"linear hand-eye: {lin[0]} (median board spread {lin[1]:.1f} mm)")
+        segment = parse_segments(args.segments, numbers) if args.segments else [0] * len(used)
         keep = list(range(len(used)))
         dropped: list[tuple[int, float]] = []
         while True:
-            R_g2b = [R_g2b_all[i] for i in keep]
-            t_g2b = [t_g2b_all[i] for i in keep]
-            R_t2c = [R_t2c_all[i] for i in keep]
-            t_t2c = [t_t2c_all[i] for i in keep]
-            best = None
-            for name, method in (("TSAI", cv2.CALIB_HAND_EYE_TSAI), ("PARK", cv2.CALIB_HAND_EYE_PARK),
-                                 ("HORAUD", cv2.CALIB_HAND_EYE_HORAUD), ("ANDREFF", cv2.CALIB_HAND_EYE_ANDREFF),
-                                 ("DANIILIDIS", cv2.CALIB_HAND_EYE_DANIILIDIS)):
-                try:
-                    R_c2g, t_c2g = cv2.calibrateHandEye(R_g2b, t_g2b, R_t2c, t_t2c, method=method)
-                except cv2.error:
-                    continue
-                T_c2g = to_T(R_c2g, t_c2g)
-                boards = np.array([to_T(Rg, tg) @ T_c2g @ to_T(Rt, tt) for Rg, tg, Rt, tt in zip(R_g2b, t_g2b, R_t2c, t_t2c)])
-                spread_mm = float(np.linalg.norm(boards[:, :3, 3] - boards[:, :3, 3].mean(0), axis=1).mean() * 1000)
-                if best is None or spread_mm < best[1]:
-                    best = (name, spread_mm, T_c2g)
-            if best is None:
-                print("hand-eye: every method failed")
+            pick = lambda xs: [xs[i] for i in keep]  # noqa: E731
+            Tc, B, scale, per, rms_he = refine(lin[2], pick(base_T_tcp), pick(obj_pts), pick(img_pts), pick(segment),
+                                               K, D, model, fit_scale=not args.fixed_scale)
+            limit = max(args.outlier_px, 3.0 * float(np.median(per)))
+            bad = [k for k, e in enumerate(per) if e > limit]
+            if not bad or len(keep) <= 8:
                 break
-            name, spread_mm, T = best
-            T_ref, b2base, per_sample, rms_ref = refine(
-                T, [used[i] for i in keep], [obj_pts[i] for i in keep], [img_pts[i] for i in keep], K, D, model,
-                R_g2b, t_g2b)
-            median = float(np.median(per_sample))
-            limit = max(args.outlier_px, 3.0 * median)
-            worst = int(np.argmax(per_sample))
-            if per_sample[worst] > limit and len(keep) > 8:
-                dropped.append((keep[worst], per_sample[worst]))
-                print(f"   dropping sample {keep[worst]}: {per_sample[worst]:.1f} px > {limit:.1f} px "
-                      f"(the board or the arm moved for it?)")
-                del keep[worst]
+            runs: list[list[int]] = []
+            for k in bad:
+                if runs and k == runs[-1][-1] + 1 and segment[keep[k]] == segment[keep[runs[-1][-1]]]:
+                    runs[-1].append(k)
+                else:
+                    runs.append([k])
+            run = max(runs, key=len)
+            if not args.segments and len(run) >= args.min_segment and len(run) < len(keep) - 5:
+                new = max(segment) + 1
+                for k in run:
+                    segment[keep[k]] = new
+                print(f"   samples {numbers[keep[run[0]]]}-{numbers[keep[run[-1]]]} fit a different board position "
+                      f"({min(per[k] for k in run):.1f}-{max(per[k] for k in run):.1f} px): the board was moved, so "
+                      f"they get their own board pose")
                 continue
-            break
-        if best is not None:
-            boards = np.array([to_T(Rg, tg) @ T_ref @ to_T(Rt, tt) for Rg, tg, Rt, tt in zip(R_g2b, t_g2b, R_t2c, t_t2c)])
-            dev = np.linalg.norm(boards[:, :3, 3] - b2base[:3, 3], axis=1) * 1000
-            print(f"-> hand-eye from {len(keep)} samples (linear {name}, then all corners reprojected through one "
-                  f"tcp_T_camera and one fixed board): RMS {rms_ref:.2f} px")
-            print(f"   tcp_T_camera t = {np.round(T_ref[:3, 3] * 1000, 1).tolist()} mm, "
-                  f"q = {np.round(R_to_quat(T_ref[:3, :3]), 4).tolist()}")
-            print(f"   per-sample PnP board vs the fitted board: mean {dev.mean():.1f} mm, max {dev.max():.1f} mm; "
-                  f"board origin in base {np.round(b2base[:3, 3], 3).tolist()} m")
-            print("   per-sample RMS (px): " + ", ".join(f"{i}:{e:.1f}" for i, e in zip(keep, per_sample)))
-            result["hand_eye"] = {"method": f"{name} + joint reprojection refinement",
-                                  "frame": "tcp (tool.yaml: 0.240 m from the flange)",
-                                  "tcp_T_camera": T_ref.tolist(), "translation_m": T_ref[:3, 3].tolist(),
-                                  "quaternion_xyzw": R_to_quat(T_ref[:3, :3]),
-                                  "reprojection_rms_px": rms_ref, "samples_used": keep,
-                                  "per_sample_rms_px": dict(zip(map(str, keep), per_sample)),
-                                  "dropped": [{"sample": i, "rms_px": e} for i, e in dropped],
-                                  "board_in_base": b2base.tolist(),
-                                  "board_deviation_mm": {"mean": float(dev.mean()), "max": float(dev.max())}}
+            worst = max(bad, key=lambda k: per[k])
+            dropped.append((numbers[keep[worst]], per[worst]))
+            print(f"   dropping sample {numbers[keep[worst]]}: {per[worst]:.1f} px > {limit:.1f} px")
+            del keep[worst]
+
+        segs = [segment[i] for i in keep]
+        # per-sample PnP (scaled board) vs the fitted board, and the optical axis direction
+        dev = []
+        for i, s in zip(keep, segs):
+            cTb = pnp(model, scale * obj_pts[i], img_pts[i], K, D)
+            dev.append(np.linalg.norm((base_T_tcp[i] @ Tc @ cTb)[:3, 3] - B[s][:3, 3]) * 1000)
+        dev = np.array(dev)
+        tilt = float(np.degrees(np.arccos(np.clip(Tc[2, 2], -1, 1))))
+        print(f"-> hand-eye from {len(keep)} samples, {len(set(segs))} board position(s): RMS {rms_he:.2f} px per corner; "
+              f"board scale {scale:.4f} ({square * scale * 1000:.2f} mm squares)")
+        print(f"   tcp_T_camera t = {np.round(Tc[:3, 3] * 1000, 2).tolist()} mm, "
+              f"q xyzw = {np.round(R_to_quat(Tc[:3, :3]), 5).tolist()}; optical axis {tilt:.1f} deg from tool z")
+        print(f"   per-sample PnP board vs the fitted board: mean {dev.mean():.2f} mm, max {dev.max():.2f} mm")
+        segments_out = []
+        for s in sorted(set(segs)):
+            members = [numbers[i] for i, si in zip(keep, segs) if si == s]
+            yaw = float(np.degrees(np.arctan2(B[s][1, 0], B[s][0, 0])))
+            print(f"   board position {s}: samples {members[0]}..{members[-1]} ({len(members)}), origin "
+                  f"{np.round(B[s][:3, 3], 4).tolist()} m, yaw {yaw:.2f} deg")
+            segments_out.append({"samples": members, "base_T_board": B[s].tolist()})
+        print("   per-sample RMS (px): " + ", ".join(f"{numbers[i]}:{e:.2f}" for i, e in zip(keep, per)))
+        flange_T_camera = to_T(np.eye(3), [0.0, 0.0, TCP_Z_M]) @ Tc
+        he = {"method": f"{lin[0]} + joint reprojection fit (tcp_T_camera, board pose per segment, board scale)",
+              "frame": f"tcp ({TCP_Z_M} m from the flange along tool z, no rotation: tool.yaml, checked against the joints)",
+              "tcp_T_camera": Tc.tolist(), "translation_m": Tc[:3, 3].tolist(), "quaternion_xyzw": R_to_quat(Tc[:3, :3]),
+              "flange_T_camera": flange_T_camera.tolist(),
+              "optical_axis_from_tool_z_deg": tilt, "reprojection_rms_px": rms_he,
+              "board_scale": scale, "board_square_m_fitted": square * scale, "segments": segments_out,
+              "samples_used": [numbers[i] for i in keep],
+              "per_sample_rms_px": {str(numbers[i]): e for i, e in zip(keep, per)},
+              "dropped": [{"sample": n, "rms_px": e} for n, e in dropped],
+              "pnp_board_deviation_mm": {"mean": float(dev.mean()), "max": float(dev.max())}}
+
+        if args.loo:
+            errs, pix = [], []
+            for j in range(len(keep)):
+                s = segs[j]
+                if segs.count(s) < 3:
+                    continue
+                rest = keep[:j] + keep[j + 1:]
+                pk = lambda xs: [xs[i] for i in rest]  # noqa: E731
+                Tl, Bl, sl, _, _ = refine(Tc, pk(base_T_tcp), pk(obj_pts), pk(img_pts), [segment[i] for i in rest],
+                                          K, D, model, fit_scale=not args.fixed_scale, start=(B, scale))
+                i = keep[j]
+                base_T_cam = base_T_tcp[i] @ Tl
+                errs.append(plane_errors_mm(model, K, D, base_T_cam, Bl[s], sl, obj_pts[i], img_pts[i]))
+                cTb = np.linalg.inv(base_T_cam) @ Bl[s]
+                pc = (cTb[:3, :3] @ (sl * obj_pts[i].reshape(-1, 3)).T).T + cTb[:3, 3]
+                pix.append(np.linalg.norm(project(model, pc, K, D) - img_pts[i].reshape(-1, 2), axis=1))
+            e, p = np.concatenate(errs), np.concatenate(pix)
+            print(f"   leave-one-out over {len(errs)} samples: in the board plane {np.sqrt(np.mean(e ** 2)):.2f} mm RMS, "
+                  f"median {np.median(e):.2f}, max {e.max():.2f} mm ({np.mean(e < 1.0) * 100:.0f}% of corners < 1 mm); "
+                  f"image {np.sqrt(np.mean(p ** 2)):.2f} px RMS")
+            he["leave_one_out"] = {"samples": len(errs), "plane_rms_mm": float(np.sqrt(np.mean(e ** 2))),
+                                   "plane_median_mm": float(np.median(e)), "plane_max_mm": float(e.max()),
+                                   "pixel_rms": float(np.sqrt(np.mean(p ** 2)))}
+        result["hand_eye"] = he
     (args.run / "result.json").write_text(json.dumps(result, indent=1))
     print(f"wrote {args.run / 'result.json'}")
     return 0

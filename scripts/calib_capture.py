@@ -7,8 +7,9 @@ at least --min-corners corners are found. Every attempt is logged to <out>/log.t
     python scripts/calib_capture.py --camera cam2 --board big --out data/calibration/cam2_run1
     python scripts/calib_capture.py --camera cam1 --board small --out data/calibration/cam1_run1 --minutes 20
 
-Boards (cells/UR12e_2/calibration.yaml, the printed labels): big = 5x7, 30 mm squares, 22 mm markers; small = 5x7,
-13.2 mm squares, 9.9 mm markers; both DICT_4X4_50. Needs CELL_* in .env, cell-api[images] and python-dotenv.
+Boards: 5x7 ChArUco, DICT_4X4_50. Their labels (and cells/UR12e_2/calibration.yaml) say big = 30 mm squares / 22 mm
+markers and small = 13.2 / 9.9 mm, but ours are printed at about 94.3 %: BOARDS below holds the real sizes. Needs CELL_*
+in .env, cell-api[images] and python-dotenv.
 """
 
 from __future__ import annotations
@@ -26,7 +27,12 @@ from cell_api import Cell, CellError
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
-BOARDS = {"big": (0.030, 0.022), "small": (0.0132, 0.0099)}
+# (square, marker) in metres. Both printed boards are smaller than their labels (30/22 and 13.2/9.9 mm), by the same
+# ~94.3 % (most likely "fit to page"), measured 2026-12-12: the cam2 hand-eye fit puts the big board at scale
+# 0.9428 +- 0.0006 (28.28 mm squares; a ruler gave about 140 mm across 5 squares), and a ruler gave about 62 mm across 5
+# squares of the small one (12.44 mm at the same scale). calib_solve.py also fits a scale factor, which should come out
+# near 1.000 with these sizes.
+BOARDS = {"big": (0.02828, 0.02074), "small": (0.01244, 0.00933)}
 
 
 def make_board(name: str) -> cv2.aruco.CharucoBoard:

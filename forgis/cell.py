@@ -24,7 +24,7 @@ POSES = ROOT / "config" / "poses.json"
 
 MAX_JOINT_SPEED = 0.3  # rad/s: the cell's default; the cell itself refuses above 1.0
 LIFT_SPEED = 0.05  # m/s for the straight lift (the cell's default tool speed)
-SAFE_Z_M = 0.25  # base-frame z of the tool tip; the table top is at about z = 0 (calibration board at -0.002 m)
+SAFE_Z_M = 0.25  # base-frame z of the tool tip; the table top is at about z = +0.0035 m (cam2 calibration, 2026-12-12)
 
 
 class MoveRefused(RuntimeError):
