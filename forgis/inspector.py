@@ -121,18 +121,19 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def normalize_chat_url(base_url: str) -> str:
-    """Normalize an OpenAI-compatible base URL into a /chat/completions endpoint URL."""
-    url = (base_url or "").strip().rstrip("/")
+    """Normalize an OpenAI-compatible base URL into a /chat/completions endpoint URL (preserving query/fragment)."""
+    url = (base_url or "").strip()
     if not url:
         return ""
-    if url.endswith("/chat/completions"):
-        return url
-    if url.endswith("/v1"):
-        return f"{url}/chat/completions"
     parsed = urllib.parse.urlsplit(url)
-    if re.search(r"/v\d+[a-z0-9_-]*$", parsed.path.rstrip("/")):
-        return f"{url}/chat/completions"
-    return f"{url}/v1/chat/completions"
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        new_path = path
+    elif path.endswith("/v1") or re.search(r"/v\d+[a-z0-9_-]*$", path):
+        new_path = f"{path}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
 class Inspector(Protocol):

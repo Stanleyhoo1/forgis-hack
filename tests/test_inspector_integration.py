@@ -422,17 +422,31 @@ class TestAnomalyInspectorAndCompositeIntegration(unittest.TestCase):
 
 class TestCosmosReason2RefCompareAndSecurity(unittest.TestCase):
     def test_normalize_chat_url_and_parse_vlm_json(self) -> None:
-        self.assertEqual(normalize_chat_url("http://localhost:8000"), "http://localhost:8000/v1/chat/completions")
-        self.assertEqual(normalize_chat_url("http://localhost:8000/v1"), "http://localhost:8000/v1/chat/completions")
-        self.assertEqual(normalize_chat_url("http://localhost:8000/v1/"), "http://localhost:8000/v1/chat/completions")
-        self.assertEqual(
-            normalize_chat_url("https://integrate.api.nvidia.com/v1"),
-            "https://integrate.api.nvidia.com/v1/chat/completions",
-        )
-        self.assertEqual(
-            normalize_chat_url("http://brev:8000/v1/chat/completions"),
-            "http://brev:8000/v1/chat/completions",
-        )
+        for fn in (normalize_chat_url, eval_cosmos_gate.normalize_chat_url):
+            self.assertEqual(fn("http://localhost:8000"), "http://localhost:8000/v1/chat/completions")
+            self.assertEqual(fn("http://localhost:8000/v1"), "http://localhost:8000/v1/chat/completions")
+            self.assertEqual(fn("http://localhost:8000/v1/"), "http://localhost:8000/v1/chat/completions")
+            self.assertEqual(
+                fn("https://integrate.api.nvidia.com/v1"),
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+            )
+            self.assertEqual(
+                fn("http://brev:8000/v1/chat/completions"),
+                "http://brev:8000/v1/chat/completions",
+            )
+            # Query parameters & fragments must be preserved on the rewritten path
+            self.assertEqual(
+                fn("http://host:8000/v1?api_key=abc"),
+                "http://host:8000/v1/chat/completions?api_key=abc",
+            )
+            self.assertEqual(
+                fn("http://host:8000?api_key=abc"),
+                "http://host:8000/v1/chat/completions?api_key=abc",
+            )
+            self.assertEqual(
+                fn("http://host:8000/v1/chat/completions?api_key=abc"),
+                "http://host:8000/v1/chat/completions?api_key=abc",
+            )
         # Unclosed <think> truncation must fail closed (never parse JSON trapped inside <think>)
         with self.assertRaises(ValueError):
             parse_vlm_json('<think>maybe {"intact": true, "confidence": 0.99} still thinking...')
@@ -548,7 +562,8 @@ class TestCosmosReason2RefCompareAndSecurity(unittest.TestCase):
         def echoing_reject_responder(
             body: dict[str, Any], hdrs: dict[str, str], path: str, idx: int
         ) -> tuple[int, dict[str, Any]]:
-            # Verify Bearer header transmitted, and deliberately echo secret in VLM response
+            # Verify Bearer header transmitted AND query-string URL path was rewritten properly
+            self.assertEqual(path, "/v1/chat/completions?api_key=urlSecretABC")
             self.assertEqual(hdrs.get("authorization"), f"Bearer {secret_tok}")
             content = json.dumps(
                 {
