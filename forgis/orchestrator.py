@@ -478,6 +478,27 @@ def check_servo_speed_fence(
     return True, "ok"
 
 
+HOVER_TCP_Z_M = (0.08, 0.16)  # run 2's 13 stage-1 demos hold their final hover at TCP z 0.089-0.146 m (FK)
+STAGE1_HANDOVERS = ("pause", "hover")
+
+
+def hover_target_centred(bgr: np.ndarray, prompt: str, max_center_frac: float = 0.15) -> tuple[bool, str]:
+    """(done, why): cam2 shows a block of the prompt's colour (any colour for a colour-agnostic prompt) centred."""
+    import re
+
+    from forgis.defect import find_block
+    from forgis.kit_state import VALID_COLORS
+
+    block = find_block(bgr, max_center_dist_frac=max_center_frac)
+    if block is None:
+        return False, "no block centred in cam2"
+    m = re.search(r"the (\w+) terminal block", prompt)
+    want = m.group(1) if m and m.group(1) in VALID_COLORS else None
+    if want and block.color != want:
+        return False, f"{block.color} block centred in cam2, want {want}"
+    return True, f"{block.color} block centred in cam2"
+
+
 class LiveCellPolicyRunner:
     """Connects the orchestrator to UR12e_2 via forgis.cell and a pluggable GR00T policy callable.
 
@@ -512,7 +533,17 @@ class LiveCellPolicyRunner:
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
         camera_views: dict[str, Any] | None = None,
+        stage1_handover: str = "pause",
+        hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
+        hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
     ) -> None:
+        if stage1_handover not in STAGE1_HANDOVERS:
+            raise ValueError(f"stage1_handover must be one of {STAGE1_HANDOVERS}")
+        # "pause": stage 1 ends at the first still_hold_s pause. "hover": a pause ends it only at hover height with
+        # the named block centred in cam2; run 2's demos pause mid-approach (9/13 would stop 16-59 % of the way).
+        self.stage1_handover = stage1_handover
+        self.hover_tcp_z_m = (float(hover_tcp_z_m[0]), float(hover_tcp_z_m[1]))
+        self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
         self.policy_fn = policy_fn
@@ -900,10 +931,15 @@ class LiveCellPolicyRunner:
                     if disp >= 0.05 and cmd_speed < self.still_rad_s:
                         still_since = still_since or time.monotonic()
                         if time.monotonic() - still_since >= self.still_hold_s:
+                            done, why = self._stage1_done(obs, prompt)
+                            if not done:
+                                still_since = None  # a pause on the way: keep servoing
+                                time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
+                                continue
                             keep_servo_alive = True
                             return StageResult(
                                 ok=True,
-                                reason="inspection pause reached",
+                                reason=f"inspection pause reached ({why})",
                                 min_gripper_width_m=min_width,
                                 last_gripper_width_m=last_width,
                                 steps=steps,
@@ -956,6 +992,21 @@ class LiveCellPolicyRunner:
             steps=steps,
             elapsed_s=time.monotonic() - t0,
         )
+
+    def _stage1_done(self, obs: dict[str, Any], prompt: str) -> tuple[bool, str]:
+        if self.stage1_handover == "pause":
+            return True, "pause"
+        tcp = self._last_telemetry.tcp_pose
+        lo, hi = self.hover_tcp_z_m
+        if len(tcp) < 3 or not lo <= tcp[2] <= hi:
+            return False, f"TCP z {tcp[2]:.3f} m outside hover {lo}-{hi} m" if len(tcp) >= 3 else "no TCP pose"
+        frame = obs.get("images", {}).get("cam2")
+        if frame is None:
+            return False, "no cam2 frame"
+        try:
+            return self.hover_check(frame, prompt)
+        except Exception as exc:
+            return False, f"hover check error: {exc}"
 
     def run_stage1(self, prompt: str, stop_event: threading.Event, **_: Any) -> StageResult:
         return self._run_servo_loop(prompt, stop_event, stop_on_pause=True, timeout_s=self.stage1_timeout_s)
@@ -1572,6 +1623,13 @@ class KittingOrchestrator:
                     return
                 if self.kit.is_complete():
                     break
+                if self.stage1_mode == "learned" and (cycle > 1 or not self.auto_home_on_start):
+                    # run 2's demos all start near home; a learned stage 1 from anywhere else is off its data
+                    self._set_state(Stage.HOMING, f"Cycle {cycle}: homing before learned stage 1...", "", "")
+                    self._call_go_home(self.fallback_runner)
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
+                        return
                 # Always clear previous cycle's fallback target so learned Stage 1 + scripted Stage 2 can NEVER reuse it!
                 clear_t = getattr(self.fallback_runner, "clear_target", None)
                 if callable(clear_t):

@@ -1,0 +1,114 @@
+"""Learned stage 1 handover (LiveCellPolicyRunner stage1_handover) and homing before each learned stage 1."""
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from forgis.inspector import InspectionVerdict, MockInspector  # noqa: E402
+from forgis.orchestrator import (  # noqa: E402
+    DryRunPolicyRunner,
+    KittingOrchestrator,
+    LiveCellPolicyRunner,
+    hover_target_centred,
+)
+
+PROMPT = "approach and inspect the blue terminal block"
+
+
+def frame(cx=320, cy=240, bgr=(200, 90, 20)):
+    img = np.full((480, 640, 3), 170, np.uint8)
+    cv2.rectangle(img, (cx - 40, cy - 25), (cx + 40, cy + 25), bgr, -1)
+    return img
+
+
+def test_hover_target_centred():
+    assert hover_target_centred(frame(), PROMPT)[0]
+    assert not hover_target_centred(frame(), "approach and inspect the black terminal block")[0]
+    assert not hover_target_centred(frame(cx=560), PROMPT)[0]
+    assert hover_target_centred(frame(), "approach and inspect the terminal block")[0]
+
+
+class _Cell:
+    """Moves 0.1 rad on joint 0 over its first states, then holds still at TCP z `z`."""
+
+    def __init__(self, z):
+        self.z, self.n = z, 0
+
+    def capabilities(self):
+        return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+
+    def state(self):
+        self.n += 1
+        q = [min(0.1, 0.02 * self.n), 0, 0, 0, 0, 0]
+        return {"position": q, "tcp_pose": [0.3, 0.5, self.z, 1, 0, 0, 0], "mode": "ready", "stamp": 1.0}
+
+    def gripper_state(self):
+        return {"width": 0.138}
+
+    def image(self, _cam):
+        return cv2.imencode(".jpg", frame())[1].tobytes()
+
+    def servo_start(self):
+        return "ok"
+
+    def servo(self, _t, _p):
+        return "ok"
+
+    def servo_stop(self):
+        return "ok"
+
+    def stop(self):
+        return "ok"
+
+
+def run(z, handover, check=None):
+    runner = LiveCellPolicyRunner(
+        cell=_Cell(z), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check)
+    return runner.run_stage1(PROMPT, threading.Event())
+
+
+@pytest.mark.parametrize("z,handover,check,ok", [
+    (0.30, "pause", None, True),                         # pause: the first still pause ends stage 1
+    (0.30, "hover", lambda f, p: (True, "c"), False),    # still, but above the hover band: runs to the timeout
+    (0.12, "hover", lambda f, p: (False, "no"), False),  # at hover height, block not centred: timeout
+    (0.12, "hover", lambda f, p: (True, "c"), True),
+    (0.12, "hover", None, True),                         # the default check on cam2's centred blue block
+])
+def test_stage1_handover(z, handover, check, ok):
+    res = run(z, handover, check)
+    assert res.ok == ok, res.reason
+    assert ok or res.error_kind == "timeout"
+
+
+def test_rejects_unknown_handover():
+    with pytest.raises(ValueError):
+        LiveCellPolicyRunner(cell=_Cell(0.1), stage1_handover="hold", camera_views={})
+
+
+def test_homes_before_every_learned_stage1():
+    class Homing(DryRunPolicyRunner):
+        homes = 0
+
+        def go_home(self, *a, **k):
+            Homing.homes += 1
+            return super().go_home()
+
+    script = [InspectionVerdict(c, True, 0.96, face="open") for c in ("blue", "blue", "black", "black", "beige")]
+    for mode, homes in (("learned", 5), ("scripted", 0)):
+        Homing.homes = 0
+        orch = KittingOrchestrator(runner=DryRunPolicyRunner(step_delay_s=0.0), fallback_runner=Homing(step_delay_s=0.0),
+                                   inspector=MockInspector(script=list(script), delay_s=0.0), stage1_mode=mode,
+                                   stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
+        assert orch.start()
+        orch.wait(timeout=5.0)
+        assert orch.snapshot()["kit"]["placed"] == {"blue": 2, "black": 2, "beige": 1}
+        assert Homing.homes == homes
