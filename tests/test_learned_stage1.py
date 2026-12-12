@@ -183,3 +183,27 @@ def test_no_homing_without_a_policy():
     assert orch.start()
     orch.wait(timeout=5.0)
     assert Homing.homes == 0
+
+
+def test_stop_and_go_pause_needs_the_whole_chunk_still():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"k": 0}
+
+    def approach_then_drift(obs, _p):
+        n["k"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["k"] <= 8:
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        else:  # first target on the arm, the rest moving away: not a pause
+            out[1:, 0] += np.arange(1, 16) * 0.002
+        return out, 0.0
+
+    r = runner(cell, approach_then_drift, stage1_timeout_s=12.0, stop_and_go=True, stop_and_go_settle_s=0.0,
+               still_hold_s=0.05)
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and "pause" not in res.reason
