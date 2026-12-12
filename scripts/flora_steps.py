@@ -6,18 +6,26 @@
     python scripts/flora_steps.py status <status.json> key=value ...      # merge into pipeline_status.json
 
 Outputs are cached in <flora dir>: rewards.jsonl and captions/<id>.json. Jobs are written only for episodes not yet
-scored or captioned. Captions are stored as an extra annotation file, never as the training prompt.
+captioned, or not yet scored against their current rubric (a changed rubric rescores; the newest score counts). Captions are stored as an extra annotation file, never as the training prompt.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
 
 FLORA_MAX_S = 120.0  # Flora's limit per video
+# The Rewarder grades against a description of success, not necessarily the training prompt: it reads stage 1's
+# "approach" as reaching the block, so hover demos scored 2/5. The GR00T prompt (tasks.jsonl) stays unchanged.
+REWARDER_RUBRICS = [
+    (re.compile(r"approach and inspect the (?P<colour>\w+) terminal block"),
+     "move the gripper straight to hover about 10 cm above the {colour} terminal block, centre the wrist camera on it, "
+     "and hold still; the gripper does not touch it"),
+]
 
 
 def episode_name(source: str) -> str:
@@ -35,10 +43,18 @@ def videos(dataset: Path, index: int) -> dict[str, Path]:
             for cam in sorted((dataset / "videos" / chunk).glob("observation.images.*"))}
 
 
+def rubric(task: str) -> str:
+    """What the Rewarder grades an episode against: its REWARDER_RUBRICS description, else the training prompt."""
+    for pattern, text in REWARDER_RUBRICS:
+        if match := pattern.fullmatch(task):
+            return text.format(**match.groupdict())
+    return task
+
+
 def jobs(dataset: Path, flora: Path) -> tuple[int, int]:
     """Write the jobs for episodes Flora hasn't seen; returns (rewarder jobs, captioner jobs)."""
     info = json.loads((dataset / "meta" / "info.json").read_text())
-    scored = {r["id"] for r in read_jsonl(flora / "rewards.jsonl")}
+    scored = {r["id"]: r.get("task") for r in read_jsonl(flora / "rewards.jsonl")}
     (flora / "captions").mkdir(parents=True, exist_ok=True)
     rewarder, captioner = [], []
     for ep in read_jsonl(dataset / "meta" / "episodes.jsonl"):
@@ -48,8 +64,9 @@ def jobs(dataset: Path, flora: Path) -> tuple[int, int]:
             continue
         cams = videos(dataset, ep["episode_index"])
         views = [str(cams[c].resolve()) for c in ("cam1", "cam2") if c in cams]
-        if name not in scored:
-            rewarder.append({"id": name, "task": ep["tasks"][0], "videos": views})
+        task = rubric(ep["tasks"][0])
+        if name not in scored or scored[name] not in (None, task):
+            rewarder.append({"id": name, "task": task, "videos": views})
         if not (flora / "captions" / f"{name}.json").is_file() and views:
             captioner.append({"id": name, "video": views[0], "profile": "yam"})
     for file, rows in (("rewarder_jobs.jsonl", rewarder), ("captioner_jobs.jsonl", captioner)):

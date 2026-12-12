@@ -47,6 +47,32 @@ def test_jobs_filter_captions(tmp_path):
     assert json.loads((final / "meta/flora_captions.jsonl").read_text())["source"] == "b[40:90]"
 
 
+def test_stage1_rubric_and_rescore(tmp_path):
+    hover = f.rubric("approach and inspect the black terminal block")
+    assert "hover about 10 cm above the black terminal block" in hover and "does not touch" in hover
+    stage2 = "pick the blue terminal block and place it in the kit tray"
+    assert f.rubric(stage2) == stage2
+
+    whole, flora = tmp_path / "whole", tmp_path / "flora"
+    dataset(whole, ["a[0:30]", "b[0:30]", "c[0:30]"])
+    episodes = f.read_jsonl(whole / "meta/episodes.jsonl")
+    for ep in episodes:
+        ep["tasks"] = ["approach and inspect the black terminal block"]
+    (whole / "meta/episodes.jsonl").write_text("".join(json.dumps(ep) + "\n" for ep in episodes))
+    flora.mkdir()
+    (flora / "rewards.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (
+        {"id": "a", "task": "approach and inspect the black terminal block", "expected_score": 2.1},
+        {"id": "b", "task": hover, "expected_score": 4.2},
+        {"id": "c", "expected_score": 4.0})))
+    assert f.jobs(whole, flora)[0] == 1
+    assert f.read_jsonl(flora / "rewarder_jobs.jsonl") == [
+        {"id": "a", "task": hover, "videos": f.read_jsonl(flora / "rewarder_jobs.jsonl")[0]["videos"]}]
+
+    with open(flora / "rewards.jsonl", "a") as out:
+        out.write(json.dumps({"id": "a", "task": hover, "expected_score": 4.4}) + "\n")
+    assert f.filter_rewards(flora, tmp_path / "eps", 3.0)["flora_dropped"] == 0
+
+
 def test_status(tmp_path):
     f.status(tmp_path / "s.json", ["step=3", "state=running", 'flora={"flora_dropped": 1}'])
     data = json.loads((tmp_path / "s.json").read_text())
