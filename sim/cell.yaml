@@ -189,11 +189,11 @@ episode:
   fps: 15                  # PR #1 / the cell's dataset rate
   image_size: {cam2: [640, 480], cam1: [640, 480]}   # episodes' video size (cam2.json _about); check a real info.json
   video_keys: {cam2: wrist, cam1: front}              # PR #1's VIDEO_NAMES
-  hover_height_m: [0.07, 0.15]   # the TCP (0.240, NOT our pink fingertips: those are 32 mm lower, 0.038-0.118 above
+  hover_height_m: [0.112, 0.152] # the TCP (0.240, NOT our pink fingertips: those are 32 mm lower, 0.080-0.120 above
                                  # it) above the target block's top, NOT the camera: cam2 is 0.164 m behind the TCP,
-                                 # so it is then 0.23-0.31 m above the block (its calibrated range); a camera 7 cm
-                                 # above would put the fingertips into the block
-  hover_hold_s: 1.0
+                                 # so it is then 0.28-0.32 m above the block (its calibrated range). Matches the real
+                                 # stage-1 demos' end (tips ~8-12 cm over the block; Devin's QA, 2026-12-12)
+  hover_hold_s: 2.2              # the real demos end still for >= 2 s
   hover_xy_jitter_m: 0.01        # where over the block the TCP stops
   hover_yaw_jitter_deg: 20       # tool yaw at the hover, about the block's long axis or the bin's axis
   hover_yaw_modes: {block: 0.5, bin: 0.5}   # fingers across the block's long axis / tool x across the source bin
