@@ -11,6 +11,7 @@ Press Ctrl-C to stop cleanly (triggers E-STOP on live cell before exiting).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -55,10 +56,11 @@ def main(argv: list[str] | None = None) -> int:
                 from forgis.groot_client import GrootPolicy
 
                 # LiveCellPolicyRunner maps 0..1 gripper -> metres via open/closed_m, so keep open_m=None here.
+                token = args.groot_token or os.environ.get("GROOT_API_TOKEN") or None
                 kwargs = {
                     "host": args.groot_host,
                     "port": args.groot_port,
-                    "api_token": args.groot_token or None,
+                    "api_token": token,
                 }
                 if args.groot_jpeg > 0:
                     kwargs["jpeg_quality"] = args.groot_jpeg
