@@ -122,11 +122,14 @@ fi
 
 CURRENT=8; if ! skip 8 && [ "${RESTART_SERVER:-0}" = "1" ] && [ -n "$CKPT" ]; then
   step 8 serve
+  [ -f "$REPO/scripts/groot_server.py" ] || { echo "scripts/groot_server.py (PR #3) missing; server left as is"; false; }
   [ -f "$WORK/server.pid" ] && kill "$(cat "$WORK/server.pid")" 2>/dev/null && sleep 5
   [ -n "${GROOT_API_TOKEN:-}" ] || echo "warning: GROOT_API_TOKEN unset, the server accepts anyone who reaches the port"
   nohup uv run python "$REPO/scripts/groot_server.py" --model-path "$CKPT" --embodiment-tag NEW_EMBODIMENT \
     --modality-config-path "$CONFIG" --port "${SERVER_PORT:-5555}" > "$WORK/server.log" 2>&1 &
   echo $! > "$WORK/server.pid"
+  sleep "${SERVER_WAIT_S:-20}"
+  kill -0 "$(cat "$WORK/server.pid")" 2>/dev/null || { echo "server exited, see $WORK/server.log"; false; }
   note served="$CKPT" server_port="${SERVER_PORT:-5555}"
 fi
 
