@@ -696,15 +696,19 @@ class LiveCellPolicyRunner:
             path=self.floor_path,
             corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
         )
+        # Lift cleanly above the bin rim via move_l_with_ik_fallback + FK fence BEFORE safe_go_home so UR's
+        # deprecated move_l safety-limit refusal can never strand the tips under the rim or abort go_home!
+        self.lift_straight_up(target_z, stop_event=stop_event, raise_on_error=True)
+        self._check_not_stopped(stop_event)
         # Never hold _cell_lock across blocking move_j; both _StopGuardedCell AND go_home(..., should_stop=...)
-        # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or between lift and move_j!
+        # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or before move_j!
         stop_pred = lambda: (
             self._estop_latched.is_set()
             or self._soft_stopped.is_set()
             or (stop_event is not None and stop_event.is_set())
         )
         try:
-            res = safe_go_home(guarded, safe_z_m=target_z, verbose=False, should_stop=stop_pred)
+            res = safe_go_home(guarded, safe_z_m=target_z, lift=False, verbose=False, should_stop=stop_pred)
         except TypeError:
             res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
         return f"moved to home ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
@@ -772,27 +776,67 @@ class LiveCellPolicyRunner:
     def clear_estop_latch(self) -> None:
         self._estop_latched.clear()
 
-    def lift_straight_up(self, min_z_m: float = 0.25) -> str:
+    def lift_straight_up(
+        self,
+        min_z_m: float = 0.25,
+        *,
+        stop_event: threading.Event | None = None,
+        raise_on_error: bool = False,
+    ) -> str:
         """Lift TCP straight up to z >= max(min_z_m, the fingertips 0.25 over the table / 0.12 over the source bin's
-        rim) (never moves sideways) after servo stops."""
-        if self._estop_latched.is_set() or self._soft_stopped.is_set() or self.cell is None:
+        rim) (never moves sideways) using `move_l_with_ik_fallback` + `fk.check_batch`."""
+        from forgis.cell import MoveRefused
+        from forgis.ik_move import move_l_with_ik_fallback
+
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
+            return "skipped lift: stopped / E-STOP latched"
+        if self.cell is None:
             return "skipped lift: stopped / E-STOP latched"
         target_z = transit_tcp_z_from_floor_json(
             min_z_m,
             path=self.floor_path,
             corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
         )
+        stop_pred = lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        )
         try:
             st = self.cell.state()
-            if self._estop_latched.is_set() or self._soft_stopped.is_set():
+            if stop_pred():
+                if raise_on_error:
+                    self._check_not_stopped(stop_event)
                 return "skipped lift: stopped / E-STOP latched"
             if st.get("mode") != "ready":
+                if raise_on_error:
+                    raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
                 return f"skipped lift: arm mode is {st.get('mode')}"
             tcp = list(st["tcp_pose"])
-            if tcp[2] >= target_z:
+            if tcp[2] >= target_z - 0.002:
                 return f"already at safe z={tcp[2]:.3f} m"
-            return str(self.cell.move_l([tcp[0], tcp[1], target_z, *tcp[3:]], speed=0.05, acceleration=0.5))
+            res = move_l_with_ik_fallback(
+                self.cell,
+                [tcp[0], tcp[1], target_z, *tcp[3:]],
+                speed=0.05,
+                acceleration=0.5,
+                floor=self.floor_path,
+                should_stop=stop_pred,
+                monotonic_z_dir="up",
+                ik_speed=0.15,
+                dry_run=False,
+            )
+            msgs = res.get("messages") or []
+            return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
         except Exception as exc:
+            if raise_on_error:
+                raise
             return f"lift error: {exc}"
 
     def _safe_servo_stop(self) -> None:
@@ -1339,7 +1383,7 @@ class KittingOrchestrator:
         self._estop_latched.clear()
         self._recovery_confirmed.clear()
         for r in (self.runner, self.fallback_runner):
-            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target"):
+            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target", "reset_drop_counts"):
                 fn = getattr(r, fn_name, None)
                 if callable(fn):
                     fn()
@@ -1410,6 +1454,10 @@ class KittingOrchestrator:
             if self.kit.is_complete():
                 self.kit.reset_run()
                 self._block_crops.clear()
+                for r in (self.runner, self.fallback_runner):
+                    fn = getattr(r, "reset_drop_counts", None)
+                    if callable(fn):
+                        fn()
             self._stop_event.clear()
             for r in (self.runner, self.fallback_runner):
                 for fn_name in ("clear_soft_stop", "clear_target"):
@@ -1743,6 +1791,19 @@ class KittingOrchestrator:
                         f"Cycle {cycle}/{self.max_cycles}: hover_only saved close-up (stage 2 skipped)",
                         "",
                     )
+                    if not self._stop_event.is_set() and not self._estop_latched.is_set():
+                        lift_fn = getattr(active_runner, "lift_straight_up", None)
+                        if callable(lift_fn):
+                            try:
+                                lift_fn(0.25)
+                            except Exception as exc:
+                                if self._stop_event.is_set() or self._estop_latched.is_set():
+                                    self._set_state(Stage.STOPPED, f"Stopped during post-hover lift ({exc})", "", "")
+                                else:
+                                    self._set_state(Stage.ERROR, f"Cycle {cycle}: post-hover lift failed: {exc}", "", "")
+                                return
+                        else:
+                            self._lift_straight_up(0.25)
                     continue
 
                 if action.decision == RouteDecision.SKIP:
@@ -1756,6 +1817,19 @@ class KittingOrchestrator:
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=True)
                     self._set_state(Stage.VERIFYING, f"Cycle {cycle}: skipped ({action.reason})", "")
+                    if not self._stop_event.is_set() and not self._estop_latched.is_set():
+                        lift_fn = getattr(active_runner, "lift_straight_up", None)
+                        if callable(lift_fn):
+                            try:
+                                lift_fn(0.25)
+                            except Exception as exc:
+                                if self._stop_event.is_set() or self._estop_latched.is_set():
+                                    self._set_state(Stage.STOPPED, f"Stopped during post-skip lift ({exc})", "", "")
+                                else:
+                                    self._set_state(Stage.ERROR, f"Cycle {cycle}: post-skip lift failed: {exc}", "", "")
+                                return
+                        else:
+                            self._lift_straight_up(0.25)
                     continue
 
                 # Stage 2: KIT / REJECT / FLIP
@@ -1790,16 +1864,24 @@ class KittingOrchestrator:
                 self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking grasp & gripper release...")
                 grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
                 if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
-                    from forgis.fallback_pick import check_grasp_width as _cal_check_grasp_width
+                    from forgis.fallback_pick import (
+                        check_grasp_width as _cal_check_grasp_width,
+                        flat_grasp_width_mm as _flat_w_mm,
+                    )
 
                     grasp_ok, grasp_note = _cal_check_grasp_width(
                         s2.min_gripper_width_m,
                         gripper_calib=grip_cal,
                         color=verdict.normalized_color(),
                     )
+                    reopen_cut_m = min(
+                        0.08,
+                        grip_cal.reading_m_for_actual_mm(_flat_w_mm(verdict.normalized_color()) + 4.0),
+                    )
                 else:
                     grasp_ok, grasp_note = check_grasp_width(s2.min_gripper_width_m)
-                reopened_ok = s2.last_gripper_width_m is None or s2.last_gripper_width_m >= 0.08
+                    reopen_cut_m = 0.08
+                reopened_ok = s2.last_gripper_width_m is None or s2.last_gripper_width_m >= reopen_cut_m
                 placed_ok = bool(grasp_ok and reopened_ok)
                 if grasp_ok and not reopened_ok:
                     grasp_note = f"{grasp_note}; gripper did not reopen ({s2.last_gripper_width_m * 1000:.1f} mm)"

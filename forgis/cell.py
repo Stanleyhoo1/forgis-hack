@@ -117,7 +117,8 @@ def go_home(cell: Cell | None = None, pose: str = "home", speed: float = 0.1, li
         from forgis.tool import transit_tcp_z_from_floor_json
         safe_z_m = transit_tcp_z_from_floor_json(SAFE_Z_M)
     tcp = list(state["tcp_pose"])
-    needs_lift = lift and tcp[2] < safe_z_m
+    # 2 mm tolerance so IK lifts stopping a few microns short of safe_z_m never trigger a redundant refused move_l.
+    needs_lift = lift and tcp[2] < safe_z_m - 0.002
     say(f"  largest joint travel {jump:.1f} deg at {speed} rad/s; TCP z {tcp[2]:.3f} m"
         + (f" -> lift straight up to {safe_z_m:.2f} m first" if needs_lift else ""))
     result = {"from_deg": now, "to_deg": target, "final_deg": None, "lifted": False, "messages": []}

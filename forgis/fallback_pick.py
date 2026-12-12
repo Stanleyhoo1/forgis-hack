@@ -859,14 +859,32 @@ class BlockDetection:
     bbox: tuple[int, int, int, int]  # (x, y, w, h)
     newly_appeared: bool = False
     face_hint: str = "unknown"  # "open" | "closed" | "unknown"
+    box_corners_px: tuple[tuple[float, float], ...] = ()  # 4 ordered minAreaRect corners in full-image (u, v)
 
 
 DEFAULT_MAX_BLOCK_AREA_PX_1024X768: float = 12000.0
+MAX_BLOB_ASPECT: float = 2.2           # reject elongated bin-wall shadows (real blocks are <= 1.3:1)
+MIN_BLOB_SOLIDITY_SOLID: float = 0.78  # blue/black RS PRO (real 0.80..0.89); rejects L-shaped merged pairs
+MIN_BLOB_SOLIDITY_BEIGE: float = 0.45  # beige WTN 4 open/glared face (real 0.53..0.81)
+BLACK_SHADOW_MAX_P20_V: float = 52.0   # real black blocks have dark core p20(V) <= 39; soft floor shadows > 52
+MAX_SINGLE_BLOCK_LONG_M: float = 0.075  # 60 mm RS PRO (real max 66.2 mm); rejects merged multi-block clusters
+MAX_SINGLE_BLOCK_SHORT_M: float = 0.058  # 46.5 mm RS PRO (real max 54.7 mm)
+KIT_RELEASE_XY_OFFSETS_M: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (0.015, 0.0),
+    (-0.015, 0.0),
+    (0.0, 0.015),
+    (0.0, -0.015),
+    (0.012, 0.012),
+    (-0.012, -0.012),
+    (0.012, -0.012),
+    (-0.012, 0.012),
+)
 
 
 def detect_blocks(
     bgr: np.ndarray,
-    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.55),
+    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.60),
     min_area_frac: float = 0.0012,
     max_area_frac: float = 0.09,
     calib: FisheyeCalibration | None = None,
@@ -876,11 +894,12 @@ def detect_blocks(
 ) -> list[BlockDetection]:
     """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1).
 
-    Default ROI excludes the bottom 45% of cam2 (y <= 0.55) where the dark Robotiq 2F-140 fingers sit.
-    When `empty_bin_bgr` is provided, static background/finger pixels differing by < bg_diff_thresh are masked out.
-    By default, blobs larger than `12000 px` at `1024x768` (scaled by `(w * h) / (1024 * 768)`) are rejected so
-    bin-wall shadows (17k-32k px) and the blue reject bin (15k-22k px) cannot masquerade as terminal blocks; pass
-    an explicit `max_area_px` to override that cap in image pixels.
+    Default ROI excludes the bottom 40% of cam2 (y <= 0.60) where the dark Robotiq 2F-140 fingers sit while
+    avoiding clipping centred hover blocks. Rejects bin-wall shadows (aspect > 2.2, left/right/top ROI-edge
+    blobs, soft low-contrast bluish-grey floor shadows with p20(V) > 52), uses a tight 3x3 CLOSE after 5x5 OPEN
+    for blue/black so adjacent blocks < 6 mm apart never bridge (retaining 5x5 CLOSE-before-OPEN for thin-walled
+    beige WTN 4), and enforces contour solidity so merged multi-block clusters are rejected. Stores exact
+    full-image `cv2.boxPoints` corners on each `BlockDetection` for 3D base-frame axis deprojection.
     """
     if bgr is None or bgr.size == 0:
         return []
@@ -891,11 +910,12 @@ def detect_blocks(
         return []
 
     crop = bgr[y0:y1, x0:x1]
+    crop_h, crop_w = crop.shape[:2]
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     glare = (cv_ > 250) & (cs < 25)
 
-    fg_mask = np.ones((y1 - y0, x1 - x0), dtype=bool)
+    fg_mask = np.ones((crop_h, crop_w), dtype=bool)
     if empty_bin_bgr is not None and empty_bin_bgr.shape[:2] == bgr.shape[:2]:
         bg_crop = empty_bin_bgr[y0:y1, x0:x1]
         diff = np.mean(np.abs(crop.astype(np.float32) - bg_crop.astype(np.float32)), axis=2)
@@ -914,25 +934,51 @@ def detect_blocks(
     else:
         cap_px = float(max_area_px)
     max_area = min(max_area_frac * total_px, cap_px)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     detections: list[BlockDetection] = []
 
     for color, m in masks.items():
         bin_mask = m.astype(np.uint8) * 255
-        # CLOSE before OPEN so thin open-face terminal-block walls bridge before speckle removal.
-        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel)
-        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel)
+        if color == "beige":
+            # CLOSE before OPEN so thin open-face WTN 4 walls bridge before speckle removal.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel5)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
+        else:
+            # OPEN then tight 3x3 CLOSE so adjacent solid blue/black blocks < 6 mm apart never bridge.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel3)
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_sol = MIN_BLOB_SOLIDITY_BEIGE if color == "beige" else MIN_BLOB_SOLIDITY_SOLID
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
             if not (min_area <= area <= max_area):
                 continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            # Reject wall shadows / external structures touching the left, right, or top ROI border.
+            if bx <= 1 or by <= 1 or bx + bw >= crop_w - 1:
+                continue
             rect = cv2.minAreaRect(cnt)
             (cx, cy), (rw, rh), angle = rect
+            short_px, long_px = sorted((float(rw), float(rh)))
+            if short_px < 1e-3 or (long_px / max(1.0, short_px)) > MAX_BLOB_ASPECT:
+                continue
+            hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+            solidity = area / hull_area if hull_area > 0.0 else 0.0
+            if solidity < min_sol:
+                continue
+            if color == "black":
+                # Soft bluish-grey / grey floor shadows lack a genuinely dark plastic core (p20(V) > 52).
+                cnt_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+                cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
+                v_vals = cv_[cnt_mask > 0]
+                if v_vals.size > 0 and float(np.percentile(v_vals, 20)) > BLACK_SHADOW_MAX_P20_V:
+                    continue
             u, v = float(cx + x0), float(cy + y0)
             if calib is not None and not calib.within_valid_radius(u, v, w, h):
                 continue
-            bx, by, bw, bh = cv2.boundingRect(cnt)
+            raw_corners = cv2.boxPoints(rect)
+            corners_full = tuple((float(pt[0] + x0), float(pt[1] + y0)) for pt in raw_corners)
             detections.append(
                 BlockDetection(
                     color=color,
@@ -941,6 +987,7 @@ def detect_blocks(
                     area_px=area,
                     angle_deg=float(angle if rw >= rh else angle + 90.0),
                     bbox=(bx + x0, by + y0, bw, bh),
+                    box_corners_px=corners_full,
                 )
             )
 
@@ -985,6 +1032,7 @@ def rank_candidates(
             bbox=d.bbox,
             newly_appeared=is_new,
             face_hint=d.face_hint,
+            box_corners_px=d.box_corners_px,
         )
         # Nearest-neighbour spacing inside this frame (larger = more isolated)
         others = [math.hypot(d.u - o.u, d.v - o.v) for j, o in enumerate(detections) if j != i]
@@ -1067,8 +1115,8 @@ class FallbackPolicyRunner:
         max_hover_redetect_jump_m: float = 0.030,
         dry_run_motions: bool = False,
         allow_uncalibrated_floor: bool = False,
-        release_tips_above_table_m: float = 0.050,
-        reject_release_tips_above_table_m: float = 0.080,
+        release_tips_above_table_m: float = 0.085,
+        reject_release_tips_above_table_m: float = 0.145,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -1119,6 +1167,9 @@ class FallbackPolicyRunner:
         self.reject_release_tips_above_table_m = float(reject_release_tips_above_table_m)
         self._target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
+        self._target_short_yaw_rad: float | None = None
+        self._kit_drop_count: int = 0
+        self._reject_drop_count: int = 0
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
         self._estop_latched = threading.Event()
@@ -1166,6 +1217,11 @@ class FallbackPolicyRunner:
     def clear_target(self) -> None:
         self._target_xyz = None
         self._target_candidate = None
+        self._target_short_yaw_rad = None
+
+    def reset_drop_counts(self) -> None:
+        self._kit_drop_count = 0
+        self._reject_drop_count = 0
 
     def _check_not_stopped(self, stop_event: threading.Event | None = None) -> None:
         if self._estop_latched.is_set():
@@ -1402,6 +1458,47 @@ class FallbackPolicyRunner:
             )
         return None
 
+    def _block_axes_base_xy(
+        self,
+        det: BlockDetection,
+        img_w: int,
+        img_h: int,
+        tcp_pose: Sequence[float],
+    ) -> tuple[float, float, float, bool] | None:
+        """Deproject all 4 `det.box_corners_px` onto the block-top plane in UR12e base XY.
+
+        Returns `(short_axis_yaw_rad, long_m, short_m, footprint_ok)` where `short_axis_yaw_rad` is the exact
+        base-XY azimuth perpendicular to the block's longer 3D side (closing axis across the 46.5 mm RS PRO
+        width, zero camera-roll / OpenCV angle ambiguity), and `footprint_ok` rejects merged multi-block blobs
+        (`long_m > 75 mm` or `short_m > 58 mm`). Returns `None` if `det.box_corners_px` has != 4 projectable corners.
+        """
+        if len(det.box_corners_px) != 4:
+            return None
+        z_off = 0.0061 if det.color in ("beige", "grey", "gray") else 0.0051
+        pts: list[np.ndarray] = []
+        for cu, cv_ in det.box_corners_px:
+            pt = self.calib.pixel_to_plane_base(
+                float(cu), float(cv_), img_w, img_h, tcp_pose, floor=self.floor, z_offset_m=z_off
+            )
+            if pt is None:
+                return None
+            pts.append(pt)
+        # cv2.boxPoints corners walk the perimeter (p0->p1->p2->p3): average opposite parallel edges.
+        e0 = 0.5 * ((pts[1][:2] - pts[0][:2]) + (pts[2][:2] - pts[3][:2]))
+        e1 = 0.5 * ((pts[2][:2] - pts[1][:2]) + (pts[3][:2] - pts[0][:2]))
+        len0 = float(np.linalg.norm(e0))
+        len1 = float(np.linalg.norm(e1))
+        if len0 < 1e-4 or len1 < 1e-4:
+            return None
+        if len0 >= len1:
+            long_vec, long_m, short_m = e0, len0, len1
+        else:
+            long_vec, long_m, short_m = e1, len1, len0
+        # Short-axis closing vector (-long_y, +long_x) is strictly perpendicular to the long side in base XY.
+        short_yaw_rad = math.atan2(float(long_vec[0]), float(-long_vec[1]))
+        footprint_ok = (long_m <= MAX_SINGLE_BLOCK_LONG_M) and (short_m <= MAX_SINGLE_BLOCK_SHORT_M)
+        return short_yaw_rad, long_m, short_m, footprint_ok
+
     def select_grasp_quat(
         self,
         x: float,
@@ -1412,17 +1509,24 @@ class FallbackPolicyRunner:
         opening_mm: float | None = None,
         color: str | None = None,
         block_angle_deg: float | None = None,
+        block_short_yaw_rad: float | None = None,
         current_wrist3_rad: float | None = None,
         home_wrist3_deg: float | None = None,
     ) -> tuple[list[float], bool, str]:
-        """Choose a `wrist_3` yaw around tool Z maximizing `check_bin_wall_clearance` margin at full pre-open width.
+        """Choose a pure level straight-down (`tilt = 0 deg`) grasp quaternion with safe wall clearance & wrist_3.
 
-        Preserves `base_quat`'s tool-Z axis (and thus tilt angle <= `MAX_WALL_TILT_DEG = 10 deg`). Evaluates
-        `[0 deg, +90 deg, -90 deg]`, exact alignment of `tool_x` (jaw-closing axis) with `source_bin`'s longer
-        horizontal axis (Y on the real 230.9 x 334.4 mm bin), and optional block-short-axis yaw. When
-        `current_wrist3_rad` is supplied, enforces `|wrist_3 - home_wrist3| <= 180 deg` (avoiding one-directional
-        cable wind-up) and breaks symmetric yaw ties in favour of the branch closest to `home`'s `wrist_3`.
-        Returns `(best_quat, ok, reason)`. Fails closed if no yaw clears the walls or tilt > `MAX_WALL_TILT_DEG`.
+        Fail-closed tilt guard: refuses immediately if input `base_quat` is tilted > `MAX_WALL_TILT_DEG` (10 deg).
+        When `base_quat` is within <= 10 deg, ALL candidate grasp quaternions are constructed from pure level
+        straight-down orientation `R_level(yaw)` (`tool_z = (0, 0, -1)`, `tilt = 0 deg`), never inheriting residual
+        tilt from `source_above` or a learned Stage-1 hover pose.
+
+        When `block_short_yaw_rad` (from 3D 4-corner base-XY deprojection) is supplied:
+          - For RS PRO (`blue`, `black`, or unknown; 60 x 46.5 mm): restricts closing axis (`tool_x`) STRICTLY to
+            `{short_yaw, short_yaw + pi}` (falling back only to `+-8 deg` wall-relief snap if needed, STILL across
+            the 46.5 mm short axis). NEVER falls back to a block-agnostic yaw — fails closed if no block-aligned
+            yaw clears the bin walls and `|wrist_3 - home_wrist3| <= 180 deg` cable limit.
+          - For square WTN 4 (`beige`, `grey`, `gray`; 44 x 40.9 mm): evaluates all 4 block-aligned cardinal axes
+            `{short_yaw, short_yaw + pi, short_yaw + pi/2, short_yaw - pi/2}` (still strictly block-aligned).
         """
         q_base_arr = np.asarray([float(v) for v in base_quat], dtype=float)
         q_norm = float(np.linalg.norm(q_base_arr))
@@ -1430,86 +1534,147 @@ class FallbackPolicyRunner:
             q_base_arr = q_base_arr / q_norm
         R_base = quat_xyzw_to_rotmat(*[float(v) for v in q_base_arr])
 
+        base_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_base[2, 2])))))
+        if base_tilt_deg > self.MAX_WALL_TILT_DEG:
+            return (
+                [float(v) for v in q_base_arr],
+                False,
+                f"tool tilted {base_tilt_deg:.1f} deg from straight down (max {self.MAX_WALL_TILT_DEG:g} deg)",
+            )
+
         def _wrap_pi(rad: float) -> float:
             return (rad + math.pi) % (2.0 * math.pi) - math.pi
 
-        deltas: list[float] = [0.0, math.pi / 2.0, -math.pi / 2.0]
-        sb = self.floor.source_bin
-        if sb is not None:
-            # Align tool_x with the bin's longer axis so the wider open jaw span faces the roomy axis.
-            if (sb.y_max - sb.y_min) >= (sb.x_max - sb.x_min):
-                d_long = math.atan2(-float(R_base[0, 0]), float(R_base[0, 1]))
-            else:
-                d_long = math.atan2(-float(R_base[1, 0]), float(R_base[1, 1]))
-            deltas.extend([_wrap_pi(d_long), _wrap_pi(d_long + math.pi)])
+        def _level_rot_from_yaw(yaw_rad: float) -> np.ndarray:
+            cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+            return np.array([[cy, sy, 0.0], [sy, -cy, 0.0], [0.0, 0.0, -1.0]], dtype=float)
 
-        if block_angle_deg is not None and math.isfinite(float(block_angle_deg)):
-            # Perpendicular to detected block long axis (closing across block short axis).
-            ang = math.radians(float(block_angle_deg))
-            deltas.extend([_wrap_pi(ang + math.pi / 2.0), _wrap_pi(ang - math.pi / 2.0)])
-
+        base_yaw = math.atan2(float(R_base[1, 0]), float(R_base[0, 0]))
         use_home = current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad))
         home_deg = (_load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)) if use_home else 0.0
         cur_w3_deg = math.degrees(float(current_wrist3_rad)) if use_home else 0.0
         cur_dist_home = abs(cur_w3_deg - home_deg) if use_home else 0.0
 
-        best_quat: list[float] | None = None
-        best_margin = -float("inf")
-        best_tie = float("inf")
-        best_abs_delta = float("inf")
-        best_reason = ""
-        base_reason = ""
+        def _pick_best_from_yaws(
+            yaws: Sequence[float],
+            *,
+            prefer_primary_count: int | None = None,
+        ) -> tuple[list[float] | None, str]:
+            best_q: list[float] | None = None
+            best_margin = -float("inf")
+            best_tie = float("inf")
+            best_abs_d = float("inf")
+            best_primary = 1
+            best_rsn = ""
+            first_rsn = ""
 
-        for idx, delta in enumerate(deltas):
-            if use_home:
-                # On UR12e_2, R_base @ Rz(+delta) corresponds to q[5] += delta.
-                pred_w3_deg = cur_w3_deg + math.degrees(delta)
-                dist_home = abs(pred_w3_deg - home_deg)
-                # Keep predicted wrist_3 within ±180 deg of home (or strictly unwinding if already outside).
-                if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
-                    if idx == 0:
-                        base_reason = (
-                            f"wrist_3 {pred_w3_deg:+.1f} deg exceeds ±{MAX_WRIST3_GRASP_FROM_HOME_DEG:g} deg "
-                            f"from home ({home_deg:+.1f} deg)"
-                        )
-                    continue
-                tie_metric = dist_home
-            else:
-                tie_metric = abs(delta)
+            for idx, target_yaw in enumerate(yaws):
+                # Since tool_z = -base_z, R_level(target_yaw) rotates tool_x by delta_w3 = base_yaw - target_yaw.
+                delta_w3 = _wrap_pi(base_yaw - float(target_yaw))
+                if use_home:
+                    pred_w3_deg = cur_w3_deg + math.degrees(delta_w3)
+                    dist_home = abs(pred_w3_deg - home_deg)
+                    if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
+                        if not first_rsn:
+                            first_rsn = (
+                                f"wrist_3 {pred_w3_deg:+.1f} deg exceeds ±{MAX_WRIST3_GRASP_FROM_HOME_DEG:g} deg "
+                                f"from home ({home_deg:+.1f} deg)"
+                            )
+                        continue
+                    tie_metric = dist_home
+                else:
+                    tie_metric = abs(delta_w3)
 
-            c, s = math.cos(delta), math.sin(delta)
-            Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
-            R_c = R_base @ Rz
-            q_c = _R_to_quat_xyzw(R_c)
-            if float(np.dot(q_c, q_base_arr)) < 0.0:
-                q_c = -q_c
-            q_list = [float(v) for v in q_c]
-            ok, margin, reason = self._wall_clearance_margin_m(
-                x, y, z, opening_mm=opening_mm, quat=q_list, color=color
-            )
-            if idx == 0:
-                base_reason = reason
-            if not ok:
-                continue
-            abs_d = abs(delta)
-            # Maximize wall margin; break near-ties (<= 1 mm) by closest wrist_3 to home (or smallest spin).
-            if (
-                best_quat is None
-                or margin > best_margin + 1e-3
-                or (
-                    abs(margin - best_margin) <= 1e-3
-                    and (tie_metric < best_tie - 1e-3 or (abs(tie_metric - best_tie) <= 1e-3 and abs_d < best_abs_delta))
+                R_c = _level_rot_from_yaw(float(target_yaw))
+                q_c = _R_to_quat_xyzw(R_c)
+                if float(np.dot(q_c, q_base_arr)) < 0.0:
+                    q_c = -q_c
+                q_list = [float(v) for v in q_c]
+                ok, margin, reason = self._wall_clearance_margin_m(
+                    x, y, z, opening_mm=opening_mm, quat=q_list, color=color
                 )
-            ):
-                best_quat = q_list
-                best_margin = margin
-                best_tie = tie_metric
-                best_abs_delta = abs_d
-                best_reason = reason
+                if not first_rsn:
+                    first_rsn = reason
+                if not ok:
+                    continue
+                abs_d = abs(delta_w3)
+                is_prim = 0 if (prefer_primary_count is not None and idx < prefer_primary_count) else 1
+                if (
+                    best_q is None
+                    or margin > best_margin + 1e-3
+                    or (
+                        abs(margin - best_margin) <= 1e-3
+                        and (
+                            (is_prim, tie_metric, abs_d) < (best_primary, best_tie - 1e-3, best_abs_d)
+                            or (
+                                is_prim == best_primary
+                                and abs(tie_metric - best_tie) <= 1e-3
+                                and abs_d < best_abs_d
+                            )
+                        )
+                    )
+                ):
+                    best_q = q_list
+                    best_margin = margin
+                    best_tie = tie_metric
+                    best_abs_d = abs_d
+                    best_primary = is_prim
+                    best_rsn = reason
+            return best_q, (best_rsn if best_q is not None else first_rsn)
 
-        if best_quat is not None:
-            return best_quat, True, best_reason
-        return [float(v) for v in q_base_arr], False, base_reason
+        if block_short_yaw_rad is not None and math.isfinite(float(block_short_yaw_rad)):
+            syaw = _wrap_pi(float(block_short_yaw_rad))
+            is_square = (color or "").strip().lower() in ("beige", "grey", "gray")
+            if is_square:
+                square_yaws = [
+                    syaw,
+                    _wrap_pi(syaw + math.pi),
+                    _wrap_pi(syaw + math.pi / 2.0),
+                    _wrap_pi(syaw - math.pi / 2.0),
+                ]
+                q_sq, rsn_sq = _pick_best_from_yaws(square_yaws, prefer_primary_count=2)
+                if q_sq is not None:
+                    return q_sq, True, rsn_sq
+                return [float(v) for v in q_base_arr], False, f"block-aligned grasp refused: {rsn_sq}"
+            # RS PRO (60 x 46.5 mm): exact short-axis closing ONLY (with progressive <= 9 deg wall-relief snap fallback).
+            primary_yaws = [syaw, _wrap_pi(syaw + math.pi)]
+            q_prim, rsn_prim = _pick_best_from_yaws(primary_yaws)
+            if q_prim is not None:
+                return q_prim, True, rsn_prim
+            rsn_rel = ""
+            for snap_deg in (3.0, 6.0, 9.0):
+                snap_rad = math.radians(snap_deg)
+                relief_yaws = [
+                    _wrap_pi(syaw + snap_rad),
+                    _wrap_pi(syaw - snap_rad),
+                    _wrap_pi(syaw + math.pi + snap_rad),
+                    _wrap_pi(syaw + math.pi - snap_rad),
+                ]
+                q_rel, rsn_rel = _pick_best_from_yaws(relief_yaws)
+                if q_rel is not None:
+                    return q_rel, True, rsn_rel
+            return [float(v) for v in q_base_arr], False, f"block-aligned short-axis grasp refused: {rsn_prim or rsn_rel}"
+
+        # Legacy callers without 3D block_short_yaw_rad: level straight-down bin-long-axis + cardinal yaws.
+        legacy_yaws: list[float] = [
+            base_yaw,
+            _wrap_pi(base_yaw - math.pi / 2.0),
+            _wrap_pi(base_yaw + math.pi / 2.0),
+        ]
+        sb = self.floor.source_bin
+        if sb is not None:
+            if (sb.y_max - sb.y_min) >= (sb.x_max - sb.x_min):
+                legacy_yaws.extend([math.pi / 2.0, -math.pi / 2.0])
+            else:
+                legacy_yaws.extend([0.0, math.pi])
+        if block_angle_deg is not None and math.isfinite(float(block_angle_deg)):
+            ang = math.radians(float(block_angle_deg))
+            legacy_yaws.extend([_wrap_pi(base_yaw - (ang + math.pi / 2.0)), _wrap_pi(base_yaw - (ang - math.pi / 2.0))])
+
+        q_leg, rsn_leg = _pick_best_from_yaws(legacy_yaws)
+        if q_leg is not None:
+            return q_leg, True, rsn_leg
+        return [float(v) for v in q_base_arr], False, rsn_leg
 
     def safe_grasp_z_m(
         self,
@@ -1563,23 +1728,34 @@ class FallbackPolicyRunner:
         y: float = 0.0,
         decision: RouteDecision = RouteDecision.KIT,
         release_tips_above_table_m: float | None = None,
+        *,
+        drop_index: int | None = None,
     ) -> float:
-        """Safe straight-down release TCP z over the kit tray or reject bin.
+        """Safe straight-down release TCP z strictly above the kit tray (63 mm rim) or reject bin (120 mm rim).
 
-        Places the closed pink fingertips (FINGERTIP_BELOW_TCP_M = 32 mm under the TCP) at
-        `release_tips_above_table_m` above `floor.table_z_m` (default 0.050 m for KIT — ~4.7 cm above the
-        tray floor so a held block drops ~3 cm and clears already-placed flat blocks — and 0.080 m for REJECT),
+        Places the closed pink fingertips (FINGERTIP_BELOW_TCP_M = 32 mm under the TCP) at:
+          - KIT: `release_tips_above_table_m` (default 85 mm = +22 mm above Small Box 8 rim & any <= 60 mm standing
+            block) + 6 mm per previously dropped kit block (`_kit_drop_count`),
+          - REJECT: `reject_release_tips_above_table_m` (default 145 mm = +25 mm above the 120 mm blue reject box
+            rim) + 4 mm per previously dropped reject block (`_reject_drop_count`),
         while keeping closed fingertips >= floor_under_m(x, y) + min_floor_clearance_m and TCP >= workspace.z_min.
         """
         if release_tips_above_table_m is not None:
             tips_above = float(release_tips_above_table_m)
         elif decision == RouteDecision.KIT:
-            tips_above = self.release_tips_above_table_m
+            idx = self._kit_drop_count if drop_index is None else max(0, int(drop_index))
+            tips_above = self.release_tips_above_table_m + 0.006 * idx
         else:
-            tips_above = self.reject_release_tips_above_table_m
+            idx = self._reject_drop_count if drop_index is None else max(0, int(drop_index))
+            tips_above = self.reject_release_tips_above_table_m + 0.004 * idx
         tcp_from_table = _tool.tcp_z_for_tips(float(self.floor.table_z_m) + tips_above)
         min_safe_closed = _tool.tcp_z_for_tips(self.floor_under_m(x, y) + self.min_floor_clearance_m)
         return max(self.workspace.z_min, tcp_from_table, min_safe_closed)
+
+    def _kit_release_xy_offset_m(self, drop_index: int | None = None) -> tuple[float, float]:
+        """Safe gentle XY spread (<= 15 mm from kit_above centre) so successive kit drops avoid piling on one spot."""
+        idx = self._kit_drop_count if drop_index is None else max(0, int(drop_index))
+        return KIT_RELEASE_XY_OFFSETS_M[idx % len(KIT_RELEASE_XY_OFFSETS_M)]
 
     def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
         self._check_not_stopped(stop_event)
@@ -1685,8 +1861,14 @@ class FallbackPolicyRunner:
             msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
             self._planned_motions.append(msg)
             return msg
+        transit_z = self._effective_transit_z_m()
+        # Always lift cleanly above bin rims via move_l_with_ik_fallback + FK fence BEFORE safe_go_home so UR's
+        # deprecated move_l safety-limit check can never strand tips under the rim or E-STOP mid-transition!
+        if self.cell is not None:
+            self.lift_straight_up(transit_z, stop_event=stop_event, raise_on_error=True)
+            self._check_not_stopped(stop_event)
         # Wrap cell in _StopGuardedCell AND pass should_stop= to forgis.cell.go_home so E-STOP / Soft Stop is checked
-        # before capabilities(), state(), lift move_l(), AND move_j() — never lost between RPCs!
+        # before capabilities(), state(), AND move_j() — never lost between RPCs!
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
         stop_pred = lambda: (
             self._estop_latched.is_set()
@@ -1698,34 +1880,57 @@ class FallbackPolicyRunner:
                 guarded,
                 pose=pose_name,
                 speed=self.move_j_speed,
-                safe_z_m=self._effective_transit_z_m(),
+                safe_z_m=transit_z,
+                lift=False,
                 verbose=False,
                 should_stop=stop_pred,
             )
         except TypeError:
             res = safe_go_home(
-                guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+                guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=transit_z, verbose=False
             )
         return f"moved to {pose_name} ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def go_home(self, stop_event: threading.Event | None = None) -> str:
         return self._move_pose("home", stop_event=stop_event)
 
-    def lift_straight_up(self, min_z_m: float = 0.25) -> str:
-        """Emergency/recovery vertical lift only (never moves sideways)."""
-        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+    def lift_straight_up(
+        self,
+        min_z_m: float = 0.25,
+        *,
+        stop_event: threading.Event | None = None,
+        raise_on_error: bool = False,
+    ) -> str:
+        """Emergency/recovery/transit vertical lift only (never moves sideways), using IK fallback + FK fence."""
+        from forgis.cell import MoveRefused
+
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
             return "skipped lift: stopped / E-STOP latched"
         if self.dry_run_motions or self.cell is None:
             self._planned_motions.append(f"dry-run: lift straight up to z >= {min_z_m:.3f} m")
             return f"dry-run: lifted to {min_z_m:.3f} m"
         st = self.cell.state()
-        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
             return "skipped lift: stopped / E-STOP latched"
         if st.get("mode") != "ready":
+            if raise_on_error:
+                raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
             return f"skipped lift: arm mode is {st.get('mode')}"
         tcp = list(st["tcp_pose"])
         target_z = max(float(min_z_m), self._effective_transit_z_m())
-        if tcp[2] >= target_z:
+        if tcp[2] >= target_z - 0.002:
             return f"already at safe z={tcp[2]:.3f} m"
         pose = [tcp[0], tcp[1], target_z, tcp[3], tcp[4], tcp[5], tcp[6]]
         lift_tip_rise = 0.0
@@ -1748,7 +1953,7 @@ class FallbackPolicyRunner:
             speed=0.05,
             acceleration=0.5,
             floor=self._fk_floor_arg(),
-            should_stop=self._stop_predicate(),
+            should_stop=self._stop_predicate(stop_event),
             monotonic_z_dir="up",
             ik_speed=self.move_j_speed,
             dry_run=False,
@@ -1874,8 +2079,12 @@ class FallbackPolicyRunner:
         *,
         opening_mm: float | None = None,
         color: str | None = None,
-    ) -> None:
-        """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available."""
+    ) -> tuple[bool, str]:
+        """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available.
+
+        Returns `(True, "ok")` on clean completion. On wrench contact (`|Δfz| > guarded_fz_n`), immediately backs
+        off straight up by +12 mm and returns `(False, reason)` so the caller lifts without closing the gripper.
+        """
         pre_z = grasp_xyz[2] + self.guarded_step_m
         self._safe_move_l(
             [grasp_xyz[0], grasp_xyz[1], pre_z],
@@ -1898,7 +2107,7 @@ class FallbackPolicyRunner:
                 monotonic_z_dir="down",
                 label="guarded descent",
             )
-            return
+            return True, "ok"
         # Sample fz baseline if tcp_wrench is reported by cell.state()
         with self._cell_lock:
             st0 = self.cell.state()
@@ -1914,7 +2123,7 @@ class FallbackPolicyRunner:
                 monotonic_z_dir="down",
                 label="guarded descent",
             )
-            return
+            return True, "ok"
         fz0 = float(wrench0[2])
         # Descend in small increments checking |Δfz| > guarded_fz_n
         steps = 5
@@ -1933,19 +2142,26 @@ class FallbackPolicyRunner:
             with self._cell_lock:
                 stk = self.cell.state()
             wk = stk.get("tcp_wrench") or stk.get("wrench")
-            if wk is not None and len(wk) >= 3 and abs(float(wk[2]) - fz0) > self.guarded_fz_n:
-                # Contact detected: back off 1 mm before closing
-                self._safe_move_l(
-                    [grasp_xyz[0], grasp_xyz[1], z_k + 0.001],
-                    quat,
-                    stop_event,
-                    speed=self.guarded_speed_m_s,
-                    opening_mm=opening_mm,
-                    color=color,
-                    monotonic_z_dir="up",
-                    label="guarded backoff",
-                )
-                break
+            if wk is not None and len(wk) >= 3:
+                dfz = abs(float(wk[2]) - fz0)
+                if dfz > self.guarded_fz_n:
+                    # Unexpected force contact: back off +12 mm straight up and abort descent (do NOT close!).
+                    self._safe_move_l(
+                        [grasp_xyz[0], grasp_xyz[1], z_k + 0.012],
+                        quat,
+                        stop_event,
+                        speed=self.guarded_speed_m_s,
+                        opening_mm=opening_mm,
+                        color=color,
+                        monotonic_z_dir="up",
+                        label="guarded contact backoff",
+                    )
+                    return (
+                        False,
+                        f"descent contact detected (|dfz|={dfz:.1f} N > {self.guarded_fz_n:g} N) at z={z_k:.4f} m; "
+                        "backed off +12 mm without closing gripper",
+                    )
+        return True, "ok"
 
     def run_stage1(
         self,
@@ -1957,6 +2173,7 @@ class FallbackPolicyRunner:
         t0 = time.monotonic()
         self._target_xyz = None
         self._target_candidate = None
+        self._target_short_yaw_rad = None
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
         calib_err = self._require_live_calibration()
@@ -1993,13 +2210,17 @@ class FallbackPolicyRunner:
                 if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
                 else None
             )
-            in_bin: list[tuple[BlockDetection, np.ndarray]] = []
+            in_bin: list[tuple[BlockDetection, np.ndarray, float | None]] = []
             for cand in raw_dets:
                 proj = self.calib.pixel_to_plane_base(
                     cand.u, cand.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
                 )
                 if proj is None or not self.workspace.contains(proj):
                     continue
+                axes = self._block_axes_base_xy(cand, w, h, st["tcp_pose"])
+                if axes is not None and not axes[3]:
+                    continue  # reject merged multi-block cluster (> 75 mm long or > 58 mm short)
+                cand_short_yaw = axes[0] if axes is not None else None
                 cand_w_mm = self.grasp_width_mm_for_color(cand.color)
                 cand_open_mm = self.preopen_actual_mm(cand.color)
                 grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=cand_w_mm)
@@ -2007,14 +2228,16 @@ class FallbackPolicyRunner:
                     float(proj[0]), float(proj[1]), grasp_z_cand,
                     st["tcp_pose"][3:7],
                     opening_mm=cand_open_mm,
+                    color=cand.color,
                     block_angle_deg=cand.angle_deg,
+                    block_short_yaw_rad=cand_short_yaw,
                     current_wrist3_rad=cur_w3,
                 )
                 if not wall_ok:
                     continue
-                in_bin.append((cand, proj))
+                in_bin.append((cand, proj, cand_short_yaw))
 
-            in_bin_dets = [pair[0] for pair in in_bin]
+            in_bin_dets = [item[0] for item in in_bin]
             ranked = rank_candidates(
                 in_bin_dets,
                 needed_colors=needed_colors,
@@ -2031,11 +2254,14 @@ class FallbackPolicyRunner:
                 )
 
             chosen = ranked[0]
-            # Recover exact projected XYZ for chosen candidate
-            hit = next(
-                proj for cand, proj in in_bin if cand.u == chosen.u and cand.v == chosen.v and cand.color == chosen.color
+            # Recover exact projected XYZ and 3D short-axis yaw for chosen candidate
+            hit, chosen_short_yaw = next(
+                (proj, syaw)
+                for cand, proj, syaw in in_bin
+                if cand.u == chosen.u and cand.v == chosen.v and cand.color == chosen.color
             )
             self._target_candidate = chosen
+            self._target_short_yaw_rad = chosen_short_yaw
 
             # Move to hover with cam2 centered over the candidate (higher near a wall: hover_xyz)
             chosen_w_mm = self.grasp_width_mm_for_color(chosen.color)
@@ -2050,6 +2276,8 @@ class FallbackPolicyRunner:
                 dets_h = detect_blocks(bgr_h, calib=self.calib)
                 same_color = [d for d in dets_h if d.color == chosen.color]
                 best_refined: np.ndarray | None = None
+                best_det_h: BlockDetection | None = None
+                best_yaw_h: float | None = None
                 best_dist = float("inf")
                 for det in same_color:
                     refined = self.calib.pixel_to_plane_base(
@@ -2058,6 +2286,10 @@ class FallbackPolicyRunner:
                     )
                     if refined is None or not self.workspace.contains(refined):
                         continue
+                    axes_h = self._block_axes_base_xy(det, bgr_h.shape[1], bgr_h.shape[0], st_h["tcp_pose"])
+                    if axes_h is not None and not axes_h[3]:
+                        continue
+                    det_short_yaw = axes_h[0] if axes_h is not None else None
                     cur_w3_h = (
                         float(st_h["position"][5])
                         if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
@@ -2068,7 +2300,9 @@ class FallbackPolicyRunner:
                         float(refined[0]), float(refined[1]), ref_z,
                         st_h["tcp_pose"][3:7],
                         opening_mm=chosen_open_mm,
+                        color=det.color,
                         block_angle_deg=det.angle_deg,
+                        block_short_yaw_rad=det_short_yaw,
                         current_wrist3_rad=cur_w3_h,
                     )
                     if not ref_wall_ok:
@@ -2077,8 +2311,14 @@ class FallbackPolicyRunner:
                     if dist_xy <= self.max_hover_redetect_jump_m and dist_xy < best_dist:
                         best_dist = dist_xy
                         best_refined = refined
+                        best_det_h = det
+                        best_yaw_h = det_short_yaw
                 if best_refined is not None:
                     hit = best_refined
+                    if best_det_h is not None:
+                        self._target_candidate = best_det_h
+                    if best_yaw_h is not None:
+                        self._target_short_yaw_rad = best_yaw_h
             self._target_xyz = hit
             return StageResult(
                 ok=True,
@@ -2126,6 +2366,8 @@ class FallbackPolicyRunner:
             else (float(st_h["tcp_pose"][0]), float(st_h["tcp_pose"][1]))
         )
         best: np.ndarray | None = None
+        best_det: BlockDetection | None = None
+        best_yaw: float | None = None
         best_dist = float("inf")
         for det in dets_h:
             proj = self.calib.pixel_to_plane_base(
@@ -2134,6 +2376,10 @@ class FallbackPolicyRunner:
             )
             if proj is None or not self.workspace.contains(proj):
                 continue
+            axes_acq = self._block_axes_base_xy(det, bgr_h.shape[1], bgr_h.shape[0], st_h["tcp_pose"])
+            if axes_acq is not None and not axes_acq[3]:
+                continue
+            det_short_yaw = axes_acq[0] if axes_acq is not None else None
             cur_w3_acq = (
                 float(st_h["position"][5])
                 if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
@@ -2146,7 +2392,9 @@ class FallbackPolicyRunner:
                 float(proj[0]), float(proj[1]), gz,
                 st_h["tcp_pose"][3:7],
                 opening_mm=det_open_mm,
+                color=det.color,
                 block_angle_deg=det.angle_deg,
+                block_short_yaw_rad=det_short_yaw,
                 current_wrist3_rad=cur_w3_acq,
             )
             if not wall_ok:
@@ -2155,6 +2403,11 @@ class FallbackPolicyRunner:
             if dist <= max_offset_m and dist < best_dist:
                 best_dist = dist
                 best = proj
+                best_det = det
+                best_yaw = det_short_yaw
+        if best is not None:
+            self._target_candidate = best_det
+            self._target_short_yaw_rad = best_yaw
         return best
 
     def run_stage2(
@@ -2164,7 +2417,7 @@ class FallbackPolicyRunner:
         stop_event: threading.Event,
         expected_color: str | None = None,
     ) -> StageResult:
-        """Pre-open via width map, guarded descent, grasp, lift above rim before transit, place/flip."""
+        """Pre-open via width map, guarded descent, step-by-step grasp verification, lift above rim, place/flip."""
         t0 = time.monotonic()
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
@@ -2179,36 +2432,65 @@ class FallbackPolicyRunner:
             dest_pose = self.staging_pose
         else:
             dest_pose = self.reject_pose
+        transit_z = self._effective_transit_z_m()
         try:
-            hit = self._target_xyz
-            if hit is None:
-                # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
-                hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
-                if hit is None:
-                    self.lift_straight_up(0.25)
-                    return StageResult(
-                        ok=False,
-                        reason="no fresh target under hover inside source_bin for scripted stage 2",
-                        error_kind="no_target",
-                        elapsed_s=time.monotonic() - t0,
-                    )
-
             from forgis.cell import load_pose
 
             if not self.dry_run_motions:
                 load_pose(dest_pose)
             self._check_not_stopped(stop_event)
-            st = self.cell.state()
+
+            # Defense-in-depth (HIGH #7): verify arm ready, wrist_3 guard, and hover tilt <= 10 deg BEFORE acquiring
+            # or descending so a tilted learned Stage-1 end pose fails closed cleanly with straight-up lift!
+            st: dict[str, Any] = self.cell.state() if self.cell is not None else {}
             if not self.dry_run_motions and st.get("mode") != "ready":
                 err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
-                return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
-                                   elapsed_s=time.monotonic() - t0)
+                return StageResult(
+                    ok=False,
+                    reason=f"arm not ready ({st.get('mode')})",
+                    error_kind=err_kind,
+                    elapsed_s=time.monotonic() - t0,
+                )
             if not self.dry_run_motions:
                 w3_err = self.check_wrist3_cable_guard(st)
                 if w3_err:
                     return StageResult(
                         ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
                     )
+            tcp_now = st.get("tcp_pose")
+            if isinstance(tcp_now, (list, tuple, np.ndarray)) and len(tcp_now) >= 7:
+                R_now = quat_xyzw_to_rotmat(*[float(v) for v in tcp_now[3:7]])
+                cur_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_now[2, 2])))))
+                if cur_tilt_deg > self.MAX_WALL_TILT_DEG:
+                    if not self.dry_run_motions:
+                        self.lift_straight_up(transit_z, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason=(
+                            f"refused stage 2: hover pose tilted {cur_tilt_deg:.1f} deg from straight down "
+                            f"(max {self.MAX_WALL_TILT_DEG:g} deg)"
+                        ),
+                        error_kind="tilted_hover",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
+            hit = self._target_xyz
+            acquired_fresh = False
+            if hit is None:
+                # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
+                hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+                acquired_fresh = True
+                if hit is None:
+                    self.lift_straight_up(0.25, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason="no fresh target under hover inside source_bin for scripted stage 2",
+                        error_kind="no_target",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                st = self.cell.state() if self.cell is not None else st
+
+            self._check_not_stopped(stop_event)
             quat = list(st["tcp_pose"][3:])
             cur_w3_s2 = (
                 float(st["position"][5])
@@ -2219,30 +2501,131 @@ class FallbackPolicyRunner:
             target_color = expected_color or (self._target_candidate.color if self._target_candidate is not None else None)
             grasp_w_mm = self.grasp_width_mm_for_color(target_color)
             preopen_mm = self.preopen_actual_mm(target_color)
+            target_short_yaw = self._target_short_yaw_rad
+
+            # Fresh pre-descent close-up re-detection when hovering with cam2 over the target (refines XY + 3D yaw).
+            cam2_cell = self.cam_cells.get("cam2", self.cell)
+            if (
+                not acquired_fresh
+                and not self.dry_run_motions
+                and cam2_cell is not None
+                and callable(getattr(cam2_cell, "image", None))
+            ):
+                try:
+                    bgr_pre, _, st_pre = self.capture_settled_cam2(stop_event, retries=1)
+                except Exception:
+                    bgr_pre, st_pre = None, {}
+                if bgr_pre is not None and isinstance(st_pre.get("tcp_pose"), (list, tuple, np.ndarray)):
+                    dets_pre = detect_blocks(bgr_pre, calib=self.calib)
+                    if target_color:
+                        dets_pre = [d for d in dets_pre if d.color == target_color]
+                    best_pre_hit: np.ndarray | None = None
+                    best_pre_yaw: float | None = None
+                    best_pre_det: BlockDetection | None = None
+                    best_pre_dist = float("inf")
+                    pre_w3 = (
+                        float(st_pre["position"][5])
+                        if isinstance(st_pre.get("position"), (list, tuple, np.ndarray)) and len(st_pre["position"]) >= 6
+                        else cur_w3_s2
+                    )
+                    for det_p in dets_pre:
+                        proj_p = self.calib.pixel_to_plane_base(
+                            det_p.u, det_p.v, bgr_pre.shape[1], bgr_pre.shape[0],
+                            st_pre["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
+                        )
+                        if proj_p is None or not self.workspace.contains(proj_p):
+                            continue
+                        axes_p = self._block_axes_base_xy(det_p, bgr_pre.shape[1], bgr_pre.shape[0], st_pre["tcp_pose"])
+                        if axes_p is not None and not axes_p[3]:
+                            continue
+                        syaw_p = axes_p[0] if axes_p is not None else None
+                        gz_p = self.safe_grasp_z_m(float(proj_p[0]), float(proj_p[1]), width_mm=grasp_w_mm)
+                        _, ok_p, _ = self.select_grasp_quat(
+                            float(proj_p[0]), float(proj_p[1]), gz_p,
+                            st_pre["tcp_pose"][3:7],
+                            opening_mm=preopen_mm,
+                            color=det_p.color,
+                            block_angle_deg=det_p.angle_deg,
+                            block_short_yaw_rad=syaw_p,
+                            current_wrist3_rad=pre_w3,
+                        )
+                        if not ok_p:
+                            continue
+                        d_xy = math.hypot(float(proj_p[0]) - float(hit[0]), float(proj_p[1]) - float(hit[1]))
+                        if d_xy <= self.max_hover_redetect_jump_m and d_xy < best_pre_dist:
+                            best_pre_dist = d_xy
+                            best_pre_hit = proj_p
+                            best_pre_yaw = syaw_p
+                            best_pre_det = det_p
+                    if best_pre_hit is not None:
+                        hit = best_pre_hit
+                        if best_pre_det is not None:
+                            self._target_candidate = best_pre_det
+                        if best_pre_yaw is not None:
+                            target_short_yaw = best_pre_yaw
+                            self._target_short_yaw_rad = best_pre_yaw
 
             grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
-            transit_z = self._effective_transit_z_m()
             above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
             grasp = [float(hit[0]), float(hit[1]), grasp_z]
             lift = [float(hit[0]), float(hit[1]), transit_z]
 
-            # Choose optimal wrist_3 grasp yaw maximizing bin-wall clearance at full pre-open width (keeps tilt <= 10 deg
-            # and keeps wrist_3 nearest to home within ±180 deg to avoid cable wind-up).
+            # Pure level straight-down grasp orientation (tilt=0 deg), strictly block-aligned when 3D yaw is known.
             block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
-            grasp_quat, _, _ = self.select_grasp_quat(
+            grasp_quat, wall_ok, wall_reason = self.select_grasp_quat(
                 float(hit[0]),
                 float(hit[1]),
                 grasp_z,
                 quat,
                 opening_mm=preopen_mm,
+                color=target_color,
                 block_angle_deg=block_angle,
+                block_short_yaw_rad=target_short_yaw,
                 current_wrist3_rad=cur_w3_s2,
             )
+            if not wall_ok:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"grasp orientation refused: {wall_reason}",
+                    error_kind="wall_clearance",
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            def _fmt_w(w_val: float | None, ok_flag: bool) -> str:
+                tag = "ok" if ok_flag else "FAIL"
+                return f"{w_val * 1000:.1f}mm({tag})" if w_val is not None else f"None({tag})"
+
+            def _open_for_release_or_abort() -> float | None:
+                if self.gripper_calib.has_width_map:
+                    self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+                    if self.dry_run_motions:
+                        return self.gripper_calib.reading_m_for_actual_mm(preopen_mm)
+                    gs_o = self.cell.gripper_state()
+                    return gs_o.get("width") if isinstance(gs_o, dict) else None
+                if self.dry_run_motions:
+                    self._planned_motions.append("dry-run: gripper_open()")
+                    return self.gripper_calib.open_width_m
+                self.cell.gripper_open()
+                gs_o = self.cell.gripper_state()
+                return gs_o.get("width") if isinstance(gs_o, dict) else None
 
             # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6)
             self._command_gripper_mm(preopen_mm, stop_event=stop_event)
-            self._safe_move_l(above, grasp_quat, stop_event, opening_mm=preopen_mm, label="approach")
-            self._guarded_descend(grasp, grasp_quat, stop_event, opening_mm=preopen_mm)
+            self._safe_move_l(above, grasp_quat, stop_event, opening_mm=preopen_mm, color=target_color, label="approach")
+            desc_ok, desc_reason = self._guarded_descend(
+                grasp, grasp_quat, stop_event, opening_mm=preopen_mm, color=target_color
+            )
+            if not desc_ok:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=desc_reason,
+                    error_kind="descent_contact",
+                    elapsed_s=time.monotonic() - t0,
+                )
 
             self._check_not_stopped(stop_event)
             close_stop_mm = self.close_stop_actual_mm(target_color, width_mm=grasp_w_mm)
@@ -2251,44 +2634,123 @@ class FallbackPolicyRunner:
                 self._planned_motions.append(
                     f"dry-run: gripper_move(close={close_cmd_m:.4f} m <- {close_stop_mm:.1f} mm, force={self.gripper_force_n})"
                 )
-                held_width = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
+                w_close: float | None = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
+                ok_a, note_a = True, "dry-run ok"
             else:
                 # Force-limited partial close to w_block - 7 mm (not empty_close_m!) so tips stay >= +1 mm above
                 # bin floor even on a miss while stalling cleanly on a held block.
                 self.cell.gripper_move(close_cmd_m, self.gripper_force_n)
-                gs = self.cell.gripper_state()
-                held_width = gs.get("width") if isinstance(gs, dict) else None
+                gs_a = self.cell.gripper_state()
+                w_close = gs_a.get("width") if isinstance(gs_a, dict) else None
+                ok_a, note_a = self.check_grasp_width(w_close, color=target_color)
 
-            # Always lift clear above bin rim before moving sideways (§6); credit actual post-close tip rise
-            # (from live held_width or close_stop_mm) so monotonic straight-up lift clears FK safely.
+            ckpt_a = f"close={_fmt_w(w_close, ok_a)}"
+            # Step A verification: BEFORE lifting out of bin or transiting!
+            if not ok_a:
+                _open_for_release_or_abort()
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"missed grasp after close: {ckpt_a} ({note_a})",
+                    error_kind="missed_grasp",
+                    min_gripper_width_m=w_close,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Credit calibrated post-close tip rise so monotonic straight-up lifts clear FK safely.
             lift_tip_rise: float | None = None
             lift_tip_floor: float | None = None
             if self.gripper_calib.has_width_map:
-                if held_width is not None and math.isfinite(float(held_width)):
-                    actual_held_mm = self.gripper_calib.actual_mm_for_reading_m(float(held_width))
+                if w_close is not None and math.isfinite(float(w_close)):
+                    actual_held_mm = self.gripper_calib.actual_mm_for_reading_m(float(w_close))
                 else:
                     actual_held_mm = close_stop_mm
                 lift_tip_rise = min(0.013, max(0.0, self.gripper_calib.delta_m(actual_held_mm)))
                 if lift_tip_rise > 0.0:
                     lift_tip_floor = MIN_CLOSE_STOP_FLOOR_CLEARANCE_M
+
+            # Step B: explicit initial +3 cm straight-up test lift & live grasp verification BEFORE full transit!
+            test_lift_z = min(transit_z, float(grasp[2]) + 0.030)
             self._safe_move_l(
-                lift,
+                [float(grasp[0]), float(grasp[1]), test_lift_z],
                 grasp_quat,
                 stop_event,
                 opening_mm=preopen_mm,
+                color=target_color,
                 monotonic_z_dir="up",
-                label="post-grasp lift",
+                label="post-grasp +3cm test lift",
                 gripper_tip_rise_m=lift_tip_rise,
                 min_fingertip_floor_m=lift_tip_floor,
             )
+            if self.dry_run_motions:
+                w_lift3: float | None = w_close
+                ok_b, note_b = True, "dry-run ok"
+            else:
+                gs_b = self.cell.gripper_state()
+                w_lift3 = gs_b.get("width") if isinstance(gs_b, dict) else None
+                ok_b, note_b = self.check_grasp_width(w_lift3, color=target_color)
+
+            ckpt_b = f"lift3cm={_fmt_w(w_lift3, ok_b)}"
+            if not ok_b:
+                _open_for_release_or_abort()
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"dropped block on +3cm test lift: {ckpt_a}, {ckpt_b} ({note_b})",
+                    error_kind="dropped_on_lift",
+                    min_gripper_width_m=w_lift3,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Finish lifting clear above bin rim before sideways transit (§6)
+            if test_lift_z < transit_z - 1e-4:
+                self._safe_move_l(
+                    lift,
+                    grasp_quat,
+                    stop_event,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    monotonic_z_dir="up",
+                    label="post-grasp lift",
+                    gripper_tip_rise_m=lift_tip_rise,
+                    min_fingertip_floor_m=lift_tip_floor,
+                )
 
             self._move_pose(dest_pose, stop_event=stop_event)
             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
-                                   min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
+                return StageResult(
+                    ok=False,
+                    reason="stopped before release",
+                    error_kind="stopped",
+                    min_gripper_width_m=w_lift3,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Step C: verify block is STILL held at destination right BEFORE release descent / opening!
+            if self.dry_run_motions:
+                w_pre_rel: float | None = w_lift3
+                ok_c, note_c = True, "dry-run ok"
+            else:
+                gs_c = self.cell.gripper_state()
+                w_pre_rel = gs_c.get("width") if isinstance(gs_c, dict) else None
+                ok_c, note_c = self.check_grasp_width(w_pre_rel, color=target_color)
+
+            ckpt_c = f"pre_release={_fmt_w(w_pre_rel, ok_c)}"
+            ckpt_summary = f"{ckpt_a}, {ckpt_b}, {ckpt_c}"
+            held_vals = [float(v) for v in (w_close, w_lift3, w_pre_rel) if v is not None]
+            held_width = min(held_vals) if held_vals else w_close
+            if not ok_c:
+                return StageResult(
+                    ok=False,
+                    reason=f"dropped block in transit to {dest_pose}: {ckpt_summary} ({note_c})",
+                    error_kind="dropped_in_transit",
+                    min_gripper_width_m=w_pre_rel,
+                    elapsed_s=time.monotonic() - t0,
+                )
 
             dest_tcp: list[float] | None = None
             dest_quat: list[float] | None = None
+            release_xy: tuple[float, float] | None = None
             lift_back_z: float | None = None
             descended_for_release = False
             if decision in (RouteDecision.KIT, RouteDecision.REJECT):
@@ -2305,11 +2767,25 @@ class FallbackPolicyRunner:
                     )
                 dest_tcp = list(st_dest["tcp_pose"])
                 dest_quat = dest_tcp[3:7]
-                release_z = self.safe_release_z_m(dest_tcp[0], dest_tcp[1], decision)
+                rx, ry = float(dest_tcp[0]), float(dest_tcp[1])
+                release_z = self.safe_release_z_m(rx, ry, decision)
+                if decision == RouteDecision.KIT:
+                    dx_off, dy_off = self._kit_release_xy_offset_m()
+                    cand_x, cand_y = rx + dx_off, ry + dy_off
+                    if (abs(dx_off) > 1e-6 or abs(dy_off) > 1e-6) and self.workspace.contains([cand_x, cand_y, release_z]):
+                        rx, ry = cand_x, cand_y
+                        self._safe_move_l(
+                            [rx, ry, float(dest_tcp[2])],
+                            dest_quat,
+                            stop_event,
+                            check_walls=False,
+                            label="kit spread offset",
+                        )
+                release_xy = (rx, ry)
                 lift_back_z = max(float(dest_tcp[2]), transit_z)
                 if release_z < float(dest_tcp[2]):
                     self._safe_move_l(
-                        [float(dest_tcp[0]), float(dest_tcp[1]), release_z],
+                        [rx, ry, release_z],
                         dest_quat,
                         stop_event,
                         check_walls=False,
@@ -2318,19 +2794,27 @@ class FallbackPolicyRunner:
                     )
                     descended_for_release = True
                 if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                    return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
-                                       min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before release",
+                        error_kind="stopped",
+                        min_gripper_width_m=held_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
 
             self._check_not_stopped(stop_event)
-            if self.dry_run_motions:
-                self._planned_motions.append("dry-run: gripper_open()")
-                after_width = self.gripper_calib.open_width_m
-            else:
-                self.cell.gripper_open()
-                gs_after = self.cell.gripper_state()
-                after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
+            after_width = _open_for_release_or_abort()
 
-            reopened = after_width is not None and after_width >= 0.08
+            if self.gripper_calib.has_width_map:
+                reopen_cut_m = min(0.08, self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm + 4.0))
+            else:
+                reopen_cut_m = 0.08
+            reopened = after_width is not None and after_width >= reopen_cut_m
+            if reopened:
+                if decision == RouteDecision.KIT:
+                    self._kit_drop_count += 1
+                elif decision == RouteDecision.REJECT:
+                    self._reject_drop_count += 1
 
             if (
                 dest_tcp is not None
@@ -2347,8 +2831,9 @@ class FallbackPolicyRunner:
                         last_gripper_width_m=after_width,
                         elapsed_s=time.monotonic() - t0,
                     )
+                lx, ly = release_xy if release_xy is not None else (float(dest_tcp[0]), float(dest_tcp[1]))
                 self._safe_move_l(
-                    [float(dest_tcp[0]), float(dest_tcp[1]), lift_back_z],
+                    [lx, ly, lift_back_z],
                     dest_quat,
                     stop_event,
                     check_walls=False,
@@ -2358,10 +2843,14 @@ class FallbackPolicyRunner:
 
             return StageResult(
                 ok=reopened,
-                reason=f"placed in {dest_pose}" if reopened else f"gripper did not reopen ({after_width})",
+                reason=(
+                    f"placed in {dest_pose} ({ckpt_summary})"
+                    if reopened
+                    else f"gripper did not reopen ({after_width}; {ckpt_summary})"
+                ),
                 min_gripper_width_m=held_width,
                 last_gripper_width_m=after_width,
-                steps=8 if descended_for_release else 6,
+                steps=9 if descended_for_release else 7,
                 elapsed_s=time.monotonic() - t0,
             )
         except Exception as exc:
@@ -2372,6 +2861,7 @@ class FallbackPolicyRunner:
             # Always clear target after Stage 2 so the next cycle can NEVER reuse a stale target!
             self._target_xyz = None
             self._target_candidate = None
+            self._target_short_yaw_rad = None
 
     def soft_stop(self) -> str:
         """Stop active motion without latching E-STOP; aborts any in-flight go_home/_move_pose RPC."""

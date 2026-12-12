@@ -652,6 +652,81 @@ class TestMoveLWithIKFallback(unittest.TestCase):
         self.assertTrue(res_up["used_fallback"])
         self.assertAlmostEqual(float(fk.fk(cell_rej.q)[2, 3]), p_rej[2], places=3)
 
+    def test_move_l_fallback_respects_linear_speed_and_scales_acceleration(self):
+        # HIGH #1 + #122.4: IK fallback MUST respect requested Cartesian speed (10 mm/s guarded descent AND
+        # 60 mm/s hover/lift) and scale acceleration down proportionally on slow moves!
+        start_pose = _pose_from_q(REFUSED_Q_RAD)
+        # 1. Guarded 10 mm/s descent (0.110 -> 0.095 m, 15 mm)
+        cell_slow = FakeCell(REFUSED_Q_RAD, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
+        target_slow = [start_pose[0], start_pose[1], start_pose[2] - 0.015] + start_pose[3:7]
+        res_slow = move_l_with_ik_fallback(
+            cell_slow,
+            target_slow,
+            speed=0.01,
+            acceleration=0.8,
+            ik_speed=0.15,
+            ik_acceleration=0.5,
+            floor=TEST_FLOOR,
+            monotonic_z_dir="down",
+        )
+        self.assertTrue(res_slow["used_fallback"])
+        self.assertGreaterEqual(len(cell_slow.move_j_calls), 1)
+        q_prev = REFUSED_Q_RAD.copy()
+        p_prev = np.asarray(start_pose[:3], dtype=float)
+        for call in cell_slow.move_j_calls:
+            q_next = np.asarray(call["joints"], dtype=float)
+            spd = float(call["speed"])
+            acc = float(call["acceleration"])
+            p_next = fk.fk(q_next)[:3, 3]
+            ds = float(np.linalg.norm(p_next - p_prev))
+            dq_max = float(np.max(np.abs(q_next - q_prev)))
+            eff_linear_v = ds / max(dq_max / spd, 1e-6)
+            self.assertLessEqual(eff_linear_v, 0.0105, f"guarded IK fallback exceeded 10 mm/s: {eff_linear_v:.4f}")
+            self.assertLess(spd, 0.15)
+            self.assertLess(acc, 0.5)
+            self.assertGreaterEqual(acc, 0.05)
+            q_prev, p_prev = q_next, p_next
+
+        # 2. Hover / lift 60 mm/s move (0.110 -> 0.250 m, 140 mm)
+        cell_lift = FakeCell(REFUSED_Q_RAD, move_l_exc=CellError(REAL_UR_REFUSAL_MSG))
+        target_lift = [start_pose[0], start_pose[1], 0.250] + start_pose[3:7]
+        res_lift = move_l_with_ik_fallback(
+            cell_lift,
+            target_lift,
+            speed=0.06,
+            acceleration=0.8,
+            ik_speed=0.15,
+            ik_acceleration=0.5,
+            floor=TEST_FLOOR,
+            monotonic_z_dir="up",
+        )
+        self.assertTrue(res_lift["used_fallback"])
+        q_prev = REFUSED_Q_RAD.copy()
+        p_prev = np.asarray(start_pose[:3], dtype=float)
+        for call in cell_lift.move_j_calls:
+            q_next = np.asarray(call["joints"], dtype=float)
+            spd = float(call["speed"])
+            acc = float(call["acceleration"])
+            p_next = fk.fk(q_next)[:3, 3]
+            ds = float(np.linalg.norm(p_next - p_prev))
+            dq_max = float(np.max(np.abs(q_next - q_prev)))
+            eff_linear_v = ds / max(dq_max / spd, 1e-6)
+            self.assertLessEqual(eff_linear_v, 0.0605, f"60 mm/s IK fallback exceeded 60 mm/s: {eff_linear_v:.4f}")
+            self.assertLessEqual(spd, 0.15 + 1e-9)
+            self.assertLessEqual(acc, 0.5 + 1e-9)
+            q_prev, p_prev = q_next, p_next
+
+        # 3. Invalid max_linear_speed_m_s is refused fail-closed
+        for bad_v in (0.0, -0.01, float("nan"), float("inf")):
+            with self.assertRaises(MoveRefused):
+                execute_segmented_ik_move(
+                    FakeCell(REFUSED_Q_RAD),
+                    target_lift,
+                    max_linear_speed_m_s=bad_v,
+                    floor=TEST_FLOOR,
+                    dry_run=True,
+                )
+
 
 class TestPlanTiltFlipWaypoints(unittest.TestCase):
     def test_default_105_deg_flip_keeps_pink_fingertips_and_body_clear(self):

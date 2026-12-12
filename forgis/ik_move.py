@@ -825,6 +825,7 @@ def execute_segmented_ik_move(
     monotonic_z_dir: str | int | None = None,
     speed: float = 0.15,
     acceleration: float = 0.5,
+    max_linear_speed_m_s: float | None = None,
     floor: Any = None,
     should_stop: Callable[[], bool] | Any = None,
     dry_run: bool = False,
@@ -837,12 +838,21 @@ def execute_segmented_ik_move(
 
     Checks `should_stop` before reading/moving and before EVERY segment. Sends ZERO commands if planning or FK
     verification fails, if `mode != 'ready'`, or if `dry_run=True`.
+
+    When `max_linear_speed_m_s` is provided (e.g. forwarded from `move_l_with_ik_fallback`'s Cartesian `speed`),
+    each IK segment's joint speed is capped to `dq_max / (ds / max_linear_speed_m_s)` (never exceeding `speed`)
+    and joint acceleration is scaled down proportionally for slow moves (`<= 0.06 m/s`), ensuring guarded
+    descents (`0.01 m/s`) and hover/lifts (`0.06 m/s`) respect their requested Cartesian speed on IK fallback.
     """
     _check_stop(should_stop, "segmented IK move")
     if not (math.isfinite(speed) and 0.0 < speed <= MAX_IK_JOINT_SPEED_RAD_S):
         raise MoveRefused(f"speed must be in (0, {MAX_IK_JOINT_SPEED_RAD_S}] rad/s, got {speed}")
     if not (math.isfinite(acceleration) and 0.0 <= acceleration <= MAX_IK_JOINT_ACCEL_RAD_S2):
         raise MoveRefused(f"acceleration must be in [0, {MAX_IK_JOINT_ACCEL_RAD_S2}] rad/s^2, got {acceleration}")
+    if max_linear_speed_m_s is not None and not (
+        math.isfinite(max_linear_speed_m_s) and float(max_linear_speed_m_s) > 0.0
+    ):
+        raise MoveRefused(f"max_linear_speed_m_s must be finite and > 0, got {max_linear_speed_m_s}")
 
     state = cell.state()
     mode = state.get("mode") if isinstance(state, dict) else None
@@ -864,6 +874,39 @@ def execute_segmented_ik_move(
         gripper_tip_rise_m=gripper_tip_rise_m,
     )
 
+    # Compute per-segment joint speed & acceleration respecting max_linear_speed_m_s when supplied.
+    seg_speeds: list[float] = []
+    seg_accels: list[float] = []
+    q_prev = np.asarray(plan.q_start, dtype=float)
+    p_prev = np.asarray(plan.sampled_tcp_xyz[0], dtype=float)
+    for idx, q_wp in enumerate(plan.joint_waypoints):
+        q_next = np.asarray(q_wp, dtype=float)
+        p_next = np.asarray(plan.cartesian_waypoints[idx][:3], dtype=float)
+        if max_linear_speed_m_s is None:
+            seg_spd = float(speed)
+            seg_acc = float(acceleration)
+        else:
+            lin_v = float(max_linear_speed_m_s)
+            ds = float(np.linalg.norm(p_next - p_prev))
+            dq_max = float(np.max(np.abs(q_next - q_prev)))
+            if ds > 1e-6:
+                dt = max(ds / max(lin_v, 1e-4), 1e-3)
+                if dq_max > 1e-9:
+                    seg_spd = max(0.005, min(float(speed), dq_max / dt))
+                else:
+                    seg_spd = max(0.01, float(speed))
+            else:
+                seg_spd = max(0.01, min(float(speed), float(speed) * min(1.0, lin_v / 0.06)))
+            if lin_v <= 0.06 + 1e-12:
+                ratio = min(1.0, seg_spd / max(float(speed), 1e-6))
+                seg_acc = min(float(acceleration), max(0.05, float(acceleration) * ratio))
+            else:
+                seg_acc = float(acceleration)
+        seg_speeds.append(seg_spd)
+        seg_accels.append(seg_acc)
+        q_prev = q_next
+        p_prev = p_next
+
     result: dict[str, Any] = {
         "method": "segmented_ik",
         "dry_run": bool(dry_run),
@@ -872,14 +915,16 @@ def execute_segmented_ik_move(
         "segments_executed": 0,
         "messages": [],
         "max_sideways_drift_m": plan.max_sideways_drift_m,
+        "segment_speeds_rad_s": seg_speeds,
+        "segment_accels_rad_s2": seg_accels,
     }
     if dry_run:
         return result
 
     try:
-        for idx, q_wp in enumerate(plan.joint_waypoints):
+        for idx, (q_wp, seg_spd, seg_acc) in enumerate(zip(plan.joint_waypoints, seg_speeds, seg_accels)):
             _check_stop(should_stop, f"IK segment {idx + 1}/{len(plan.joint_waypoints)}")
-            msg = cell.move_j(list(q_wp), speed=float(speed), acceleration=float(acceleration))
+            msg = cell.move_j(list(q_wp), speed=seg_spd, acceleration=seg_acc)
             result["messages"].append(msg)
             result["segments_executed"] += 1
     except KeyboardInterrupt:
@@ -936,6 +981,7 @@ def move_l_with_ik_fallback(
             monotonic_z_dir=monotonic_z_dir,
             speed=ik_speed,
             acceleration=ik_acceleration,
+            max_linear_speed_m_s=float(speed),
             floor=floor,
             should_stop=should_stop,
             dry_run=True,
@@ -969,6 +1015,7 @@ def move_l_with_ik_fallback(
             monotonic_z_dir=monotonic_z_dir,
             speed=ik_speed,
             acceleration=ik_acceleration,
+            max_linear_speed_m_s=float(speed),
             floor=floor,
             should_stop=should_stop,
             dry_run=False,

@@ -59,6 +59,19 @@ class GoHomeStopTest(unittest.TestCase):
         go_home(cell, verbose=False, should_stop=lambda: False)
         self.assertEqual(cell.sent, ["move_j"])
 
+    def test_2mm_tolerance_skips_redundant_lift_when_microns_short_and_lifts_when_5mm_short(self):
+        # IK lifts stopping 4-7 um (or 0.5 mm) short of safe_z_m must NOT trigger a redundant refused move_l.
+        cell_near = FakeCell(tcp_z=0.25 - 0.0005)
+        res_near = go_home(cell_near, safe_z_m=0.25, verbose=False)
+        self.assertEqual(cell_near.sent, ["move_j"])
+        self.assertFalse(res_near["lifted"])
+
+        # 5 mm below safe_z_m still lifts cleanly before move_j.
+        cell_low = FakeCell(tcp_z=0.25 - 0.005)
+        res_low = go_home(cell_low, safe_z_m=0.25, verbose=False)
+        self.assertEqual(cell_low.sent, ["move_l", "move_j"])
+        self.assertTrue(res_low["lifted"])
+
 
 if __name__ == "__main__":
     unittest.main()
