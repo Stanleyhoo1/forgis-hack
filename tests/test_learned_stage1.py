@@ -139,6 +139,9 @@ def test_homing_stops_servo_first_and_only_a_non_refusal_error_estops(refused, e
         def _safe_servo_stop(self):
             calls.append("servo_stop")
 
+        def soft_stop(self):
+            calls.append("soft_stop")
+
     class Refusing(DryRunPolicyRunner):
         def go_home(self, *a, **k):
             calls.append("go_home")
@@ -148,7 +151,7 @@ def test_homing_stops_servo_first_and_only_a_non_refusal_error_estops(refused, e
     assert orch.start()
     orch.wait(timeout=5.0)
     snap = orch.snapshot()
-    assert calls == ["servo_stop", "go_home"]
+    assert calls == ["servo_stop", "go_home", *(["soft_stop"] if refused else [])]
     assert snap["stage"] == "error" and "Homing before learned stage 1 failed" in snap["status_message"]
     assert orch._estop_latched.is_set() == estop
 

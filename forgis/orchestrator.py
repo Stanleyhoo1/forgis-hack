@@ -1649,6 +1649,10 @@ class KittingOrchestrator:
                                 MoveRefused = ()  # type: ignore[assignment,misc]
                             if not isinstance(exc, MoveRefused):  # a move may have been sent: stop the arm
                                 self.emergency_stop()
+                            else:  # nothing was sent, but the servo_stop above may have failed: stop, unlatched
+                                soft = getattr(self.runner, "soft_stop", None)
+                                if callable(soft):
+                                    soft()
                             self._set_state(Stage.ERROR, f"Homing before learned stage 1 failed: {exc}", "", "")
                         return
                     if self._stop_event.is_set() or self._estop_latched.is_set():
