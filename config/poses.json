@@ -1,0 +1,7 @@
+{
+  "_about": "Named joint poses for our cell (UR12e_2), in degrees, in the order shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3. Move to one with scripts/go_home.py [--pose NAME].",
+  "home": {
+    "joints_deg": [-90, -90, 90, -90, -90, 0],
+    "note": "2026-12-12: the pose the arm was left in after freedrive ([-89.4, -91.4, 89.3, -89.1, -88.9, 3.3] deg), rounded to the nearest 90 deg. Tool there was about [-0.19, 0.68, 0.46] m in the base frame."
+  }
+}

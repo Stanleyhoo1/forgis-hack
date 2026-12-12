@@ -16,3 +16,6 @@ env/
 .DS_Store
 .vscode/
 .idea/
+
+# CAD: STEP files are large; fetch them (see assets/cad/README.md)
+assets/cad/**/*.step
