@@ -158,6 +158,58 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 
 ---
 
+## Kit bench demo
+
+### 1. Setup
+
+- Grey source bin loaded with all blocks.
+- Green kit box and blue reject box empty.
+- Arm in `'ready'` mode with jogging off.
+- Dedicated operator at the physical e-stop.
+- Cell monitor open (`http://127.0.0.1:8090`).
+  - **CHECK 2:** the cell monitor **must** run from a checkout whose `forgis/monitor/controls.py` has `STOP_LATCH` (`origin/main`) — `git pull` the monitor machine before `14:00` (otherwise a monitor STOP pressed while the bench is idle won't reach the bench via `~/.forgis/stop_latch`).
+
+### 2. Run command
+
+```bash
+~/forgis-bench/run_kit.sh --repeat 0 [--fast] [--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt] [--cam1] 2>&1 | tee ~/forgis-bench/logs/kit_run.log
+```
+
+`~/forgis-bench/run_kit.sh` runs the pinned detached worktree of `claude/pickrim-bench` (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) and adds `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` itself. *(The optional bracketed flags `[--fast]`, `[--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt]`, and `[--cam1]` will be picked after the staged runs.)*
+
+### 3. What the log shows per cycle
+
+- Survey list
+- `INSPECTION` verdict
+- `KIT`/`REJECT` done
+- `cycle N took ...`
+- With `--fast`, the after-run `--fast check`
+
+### 4. Stopping & restart
+
+- Cell monitor **STOP**, `Ctrl-C`, and hardware **e-stop** all end the run (`#53`).
+- The arm stays put where it stopped.
+- To restart, first return home with `jog_home.py h`, then re-run the command above.
+
+### 5. If the run halts with `BLOCK STUCK ON THE ... FINGER`
+
+- The arm stops over the grey bin and nothing moves (the program has exited).
+- Operator checks both pink tips and the blue reject box.
+- **Tips clear (false alarm, seen once in staged run 3):** relaunch the same `~/forgis-bench/run_kit.sh` command — no `jog_home.py` needed (the arm is already ready over the bin and the first move goes to the check pose); restart takes ~15 s (FastSAM loading).
+- **Block really on a tip:** remove it by hand while the arm is idle, place it in the box its verdict named, then relaunch.
+- **State after relaunch:** the log's kit/reject counts restart at `0` and drop heights reset to base (tips `85 mm` over the table for the kit box, `145 mm` for reject — both over the rims); blocks already boxed stay put, and the bench simply continues on what is left in the bin. Total cost of a false halt: ~30 s.
+
+### 6. Known limits to tell judges
+
+Four defect types are too subtle for optical inspection:
+
+- `black 1`: missing screw
+- `black 3`: hairline crack
+- `beige 1`: missing middle column
+- `blue 3`: closed-side scratches
+
+---
+
 ## 3. Fault & Recovery Playbook
 
 | Fault / Symptom | Immediate Action | Do NOT Do | Safe Recovery Sequence |
