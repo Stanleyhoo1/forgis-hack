@@ -81,7 +81,9 @@ def check_path(fkm, ik, q_start, pose_start, pose_end=None, q_end=None, min_gap=
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dir", choices=("x", "-x", "y", "-y"), default="y", help="move_l direction (base frame)")
+    ap.add_argument("--dir", choices=("x", "-x", "y", "-y", "-z"), default="y",
+                    help="move_l direction (base frame); -z: straight DOWN (the vertical stop for --fast-descent; give "
+                    "--min-z for the lowest TCP z allowed, e.g. 0.25)")
     ap.add_argument("--len", type=float, default=0.20, help="move_l length, m")
     ap.add_argument("--speed", type=float, default=0.15, help="move_l speed, m/s")
     ap.add_argument("--at", type=float, default=0.08, help="stop() once the TCP has gone this far, m")
@@ -110,7 +112,7 @@ def main() -> int:
     print(f"arm mode {st['mode']}, jogging {jog}; TCP {np.round(p0[:3], 3).tolist()}, tool tilt {tilt:.1f} deg")
     if st["mode"] != "ready" or jog:
         raise SystemExit("not moving: the arm must be 'ready' with jogging off")
-    if p0[2] < a.min_z or tilt > 10:
+    if p0[2] < a.min_z + (a.len if a.dir == "-z" and not a.joint else 0.0) or tilt > 10:
         raise SystemExit(f"not moving: put the TCP >= {a.min_z} m up with the tool pointing down first")
     try:
         if a.joint:
@@ -118,8 +120,8 @@ def main() -> int:
             q1[0] += math.radians(a.deg)
             ok, worst, low = check_path(fkm, ik_move, q0, p0, q_end=q1, min_gap=a.min_gap, min_z=a.min_z)
         else:
-            d = {"x": (1, 0), "-x": (-1, 0), "y": (0, 1), "-y": (0, -1)}[a.dir]
-            p1 = [p0[0] + d[0] * a.len, p0[1] + d[1] * a.len, *p0[2:]]
+            d = {"x": (1, 0, 0), "-x": (-1, 0, 0), "y": (0, 1, 0), "-y": (0, -1, 0), "-z": (0, 0, -1)}[a.dir]
+            p1 = [p0[0] + d[0] * a.len, p0[1] + d[1] * a.len, p0[2] + d[2] * a.len, *p0[3:]]
             ok, worst, low = check_path(fkm, ik_move, q0, p0, pose_end=p1, min_gap=a.min_gap, min_z=a.min_z)
     except Exception as e:  # noqa: BLE001 - IK off the arm's reach / branch: no motion
         raise SystemExit(f"not moving: the path can't be checked ({type(e).__name__}: {e})")

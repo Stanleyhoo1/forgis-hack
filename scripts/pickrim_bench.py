@@ -582,7 +582,7 @@ def _kw_ok(fn, kw: dict) -> dict:
 
 
 FAST = {"on": False, "lin": 0.15, "clear_m": 0.03, "held_m": 0.008, "rim_ref_m": 0.125, "pre_tips_m": 0.045,
-        "log": None}
+        "descent": False, "log": None}
 # --fast (Yubo's review 09:51: approach OK in principle, opt-in, every contact move unchanged): a move_l asked for at
 # the default speed runs at FAST["lin"] only when the fingertips - and a held block, held_m below them - stay at least
 # clear_m above max(the grey bin's rim, rim_ref_m: the boxes' rims) at BOTH ends: a straight line between two such
@@ -2302,7 +2302,7 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     open_gripper_mm(runner, preopen, stop)
     ask(f"G1) above the block at the grasp angle: {[round(v, 4) for v in above]}")
     move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach")
-    if FAST["on"]:  # fast straight down to pre_tips_m over the floor (above a block lying on another), then guarded
+    if FAST["on"] and FAST["descent"]:  # --fast-descent: fast straight down to pre_tips_m over the floor, then guarded
         from forgis import tool as _T
         pre_z = float(runner.floor.z_at(x, y)) + FAST["pre_tips_m"] + _T.FINGERTIP_BELOW_TCP_M
         if grasp_z + 0.01 < pre_z < float(above[2]) - 0.01:
@@ -3153,6 +3153,10 @@ def main() -> int:
                     "the floor then guarded as before, move_j at 0.25 rad/s. Contact moves unchanged. Off by default: "
                     "Yubo's review (stub dry run, stopping distance, hold check, staged runs) before a live run.")
     ap.add_argument("--fast-speed", type=float, default=0.15, help="--fast free-space move_l speed, m/s (max 0.15)")
+    ap.add_argument("--fast-descent", type=float, default=None, metavar="TIPS_M",
+                    help="with --fast: the grasp descent at --fast-speed down to the tips TIPS_M over the floor, then "
+                    "guarded. Off by default: below the rim it needs the measured VERTICAL stopping distance (Devin, "
+                    "10:30): TIPS_M >= stop + 2 cm + 12 mm (a block on another)")
     ap.add_argument("--detector", default=None, help="kit / snap: our trained block detector (YOLO-seg .pt, det/) for the "
                     "overhead survey photo: outlines + colour + side up in one pass (exam piles: 12-14 of 14 found vs "
                     "3-13). Close-ups keep FastSAM. Off by default.")
@@ -3214,6 +3218,8 @@ def main() -> int:
     CAM1["on"], CAM1["speed"] = bool(args.cam1), min(0.15, float(args.cam1_speed))
     if args.fast:
         FAST["on"], FAST["lin"] = True, min(0.15, float(args.fast_speed))
+        if args.fast_descent is not None:
+            FAST["descent"], FAST["pre_tips_m"] = True, max(0.04, float(args.fast_descent))
         runner.move_j_speed = 0.25
         print(f"--fast: free-space move_l {FAST['lin']:.2f} m/s (tips >= {FAST['clear_m'] * 100:.0f} cm over the rims), "
               f"move_j {runner.move_j_speed:.2f} rad/s - review build")
