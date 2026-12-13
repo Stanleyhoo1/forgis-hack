@@ -3,7 +3,7 @@ backgrounds at their true size for the spot (cam2's fisheye scale map), random r
 lying on another, soft shadows, photometric jitter -> YOLO-seg images + labels (the VISIBLE outline of each block).
 No mirroring: a block's closed side is the mirror of its open side.
 
-    python det_synth.py DATA_DIR OUT_DIR --n 300 --seed 0 [--split train]
+    python scripts/detector/det_synth.py [DATA_DIR] [OUT_DIR] --n 300 --seed 0 [--split train]
 """
 import os, json, math, random, argparse
 import numpy as np
@@ -13,7 +13,8 @@ W, H, STEP = 1024, 768, 8
 
 
 def load(data_dir):
-    bank = [json.loads(l) for l in open(os.path.join(data_dir, "bank", "instances.jsonl"))]
+    with open(os.path.join(data_dir, "bank", "instances.jsonl")) as f:
+        bank = [json.loads(l) for l in f]
     for b in bank:
         b["rgba"] = cv2.imread(os.path.join(data_dir, "bank", b["file"]), cv2.IMREAD_UNCHANGED)
     bgs = [cv2.imread(os.path.join(data_dir, "bg", f)) for f in sorted(os.listdir(os.path.join(data_dir, "bg")))]
@@ -139,16 +140,27 @@ def run(data_dir, out_dir, n, seed, split="train"):
         img, labels = synth_one(rng, bank, bgs, scale, floor, by_cls)
         name = f"syn_{seed:03d}_{j:05d}"
         cv2.imwrite(os.path.join(out_dir, "images", split, name + ".jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        open(os.path.join(out_dir, "labels", split, name + ".txt"), "w").write("\n".join(labels) + ("\n" if labels else ""))
+        with open(os.path.join(out_dir, "labels", split, name + ".txt"), "w") as f:
+            f.write("\n".join(labels) + ("\n" if labels else ""))
     return n
+
+
+def _default_data_dir():
+    env = os.environ.get("DETECTOR_DATA")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(os.path.dirname(os.path.dirname(here)), "data", "detector")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("data")
-    ap.add_argument("out")
+    ap.add_argument("data", nargs="?", default=None, help="Bank data dir (default: $DETECTOR_DATA or data/detector)")
+    ap.add_argument("out", nargs="?", default=None, help="Output dataset dir (default: $DETECTOR_SYNTH_OUT or <data>/synth)")
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--split", default="train")
     a = ap.parse_args()
-    print(run(a.data, a.out, a.n, a.seed, a.split), "images")
+    data_dir = a.data or _default_data_dir()
+    out_dir = a.out or os.environ.get("DETECTOR_SYNTH_OUT") or os.path.join(data_dir, "synth")
+    print(run(data_dir, out_dir, a.n, a.seed, a.split), "images")

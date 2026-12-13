@@ -1,14 +1,16 @@
 """Block detector on Modal: upload the bank (det_bank.py), synthesize copy-paste piles on CPU containers, train a
 YOLO11 segmentation model on a GPU, score it on the REAL held-out photos, download the weights.
 
-    modal run det_modal.py --model yolo11s-seg.pt --epochs 8 --n-train 1500       # smoke test
-    modal run det_modal.py --model yolo11m-seg.pt --epochs 60 --n-train 8000      # the real one
+    modal run scripts/detector/det_modal.py --model yolo11s-seg.pt --epochs 8 --n-train 1500   # smoke test
+    modal run scripts/detector/det_modal.py --model yolo11m-seg.pt --epochs 60 --n-train 8000  # the real one
 """
 import os
 import modal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOCAL_DATA = os.path.join(HERE, "data")
+REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
+DEFAULT_DATA = os.environ.get("DETECTOR_DATA") or os.path.join(REPO_ROOT, "data", "detector")
+BANK_ITEMS = ("bank", "bg", "real", "scale.npy", "floor.png")
 CLASSES = ["blue_open", "blue_closed", "black_open", "black_closed", "beige_open", "beige_closed"]
 
 app = modal.App("forgis-block-detector")
@@ -84,13 +86,22 @@ def train(tag: str, model: str, epochs: int, imgsz: int, batch: int):
 
 @app.local_entrypoint()
 def main(model: str = "yolo11s-seg.pt", epochs: int = 8, n_train: int = 1500, n_val: int = 200, shards: int = 15,
-         imgsz: int = 1024, batch: int = 16, tag: str = "smoke", skip_synth: bool = False):
-    import json, tarfile
-    tar_local = os.path.join(HERE, "data.tar")
-    with tarfile.open(tar_local, "w") as t:  # ONE file: the volume is slow per file, fast per byte
-        t.add(LOCAL_DATA, arcname=".", filter=lambda ti: None if "before_" in ti.name else ti)
-    with vol.batch_upload(force=True) as b:
-        b.put_file(tar_local, "/data.tar")
+         imgsz: int = 1024, batch: int = 16, tag: str = "smoke", skip_synth: bool = False,
+         data_dir: str = "", out_dir: str = ""):
+    import json, tarfile, tempfile
+    src_data = os.path.abspath(data_dir or os.environ.get("DETECTOR_DATA") or DEFAULT_DATA)
+    weights_dir = os.path.abspath(out_dir or os.environ.get("DETECTOR_WEIGHTS_OUT") or src_data)
+    if not os.path.isdir(os.path.join(src_data, "bank")):
+        raise FileNotFoundError(f"detector bank not found under {src_data} (run scripts/detector/det_bank.py first)")
+    with tempfile.TemporaryDirectory() as tmp:
+        tar_local = os.path.join(tmp, "data.tar")
+        with tarfile.open(tar_local, "w") as t:  # ONE file: the volume is slow per file, fast per byte
+            for item in BANK_ITEMS:
+                p = os.path.join(src_data, item)
+                if os.path.exists(p):
+                    t.add(p, arcname=item, filter=lambda ti: None if "before_" in ti.name else ti)
+        with vol.batch_upload(force=True) as b:
+            b.put_file(tar_local, "/data.tar")
     print("uploaded the bank (one tar)")
     if not skip_synth:
         per = max(1, n_train // shards)
@@ -99,7 +110,8 @@ def main(model: str = "yolo11s-seg.pt", epochs: int = 8, n_train: int = 1500, n_
         print(f"synthesized {got} images")
     res = train.remote(tag, model, epochs, imgsz, batch)
     print(json.dumps(res, indent=1))
-    dst = os.path.join(HERE, f"best_{tag}.pt")
+    os.makedirs(weights_dir, exist_ok=True)
+    dst = os.path.join(weights_dir, f"best_{tag}.pt")
     with open(dst, "wb") as f:
         for chunk in vol.read_file(f"runs/{tag}/weights/best.pt"):
             f.write(chunk)
