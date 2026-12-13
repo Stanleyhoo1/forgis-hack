@@ -949,11 +949,14 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     yaws = [across + t for t in ((0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi))]
     long_mm = min(max(part["long"], long_nom), long_nom + 8.0)
     options = []
-    if GRIP in ("short", "auto"):
-        options.append(("short", short_w, yaws, {}))
+    # the LONG grip first (fingers on the flatter short ends): closing fully at 60 N, the short grip's tips wrapped
+    # round the notched long sides (24 mm on a 46.5 mm block) and it slipped out on the lift, twice (live 05:00);
+    # the long grip held every time. The short grip only where the long one can't clear.
     if GRIP in ("long", "auto") and long_nom > short_w + 5:
         options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
                         {"grip_mm": long_nom, "other_mm": short_w}))
+    if GRIP in ("short", "auto"):
+        options.append(("short", short_w, yaws, {}))
     best = None
     for name, w_mm, bases, kw in options:
         gz = runner.safe_grasp_z_m(x, y, width_mm=w_mm) - GRASP_LOWER_M
@@ -961,7 +964,7 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
         if verbose:
             print(f"   {name} grip (across {w_mm:.1f} mm): "
                   + (f"claw {b[5]:+d} deg off, pre-open {b[4]:.0f} mm" if b else "no angle clears the walls/neighbours"))
-        if b is not None and (best is None or b[0] < best[2][0]):
+        if b is not None and best is None:  # first that fits, in preference order
             best = (name, w_mm, b)
     return best
 
@@ -1484,14 +1487,18 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
     grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
             for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
     grid.sort(key=lambda d: math.dist(d, b["c"]))
+    fallback = None
     for d in grid:
         if math.dist(d, b["c"]) < 0.012:
             continue
         if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
             continue
-        if evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others) is not None:
+        ev = evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others)
+        if ev is not None and (ev[0] == "long" or b.get("colour") == "beige"):
             return d
-    return None
+        if ev is not None and fallback is None:
+            fallback = d
+    return fallback  # only the short grip fits anywhere near: better than nothing
 
 
 def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0):
@@ -2014,8 +2021,17 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
         print(f"   SECOND LOOK: {res2.get('explanation', '')[-60:]} | intact {res2.get('intact')} -> {route2}")
         if route2 == "REJECT":
             return route, part2, colour
-        print(f"   the two looks disagree (REJECT / {route2}): not rejecting on that - setting it aside")
-        return "UNKNOWN", part2, colour
+        part3 = block_at_hover(cell, runner, colour, runner._target_xyz, expect=dict(cand, c=part["c"]))
+        part3["survey_pts"] = cand.get("pts")
+        res3 = inspect_part(part3)
+        route3 = decide(res3, colour)
+        print(f"   the looks disagree (REJECT / {route2}); THIRD LOOK: {res3.get('explanation', '')[-60:]} -> {route3}")
+        if route3 == "REJECT":
+            return "REJECT", part3, colour
+        if route3 == route2:
+            return route2, part3, colour
+        print("   no majority: setting it aside for this cycle")
+        return "UNSURE", part3, colour
     return route, part, colour
 
 
@@ -2119,9 +2135,10 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                     route = "ISOLATE"
                 elif route == "KIT":
                     print("   it touches another block, but a cut-out outline only ever looks worse: KIT stands")
-            elif route == "UNKNOWN":  # still unsure after the second look: set it aside, go on with the others
+            elif route in ("UNKNOWN", "UNSURE"):  # no clear verdict: set it aside, go on with the others
                 SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
-                print("   still can't tell which side is up: setting it aside for this cycle")
+                print("   " + ("still can't tell which side is up" if route == "UNKNOWN" else "the looks don't agree")
+                      + ": setting it aside for this cycle")
                 continue
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
             break
