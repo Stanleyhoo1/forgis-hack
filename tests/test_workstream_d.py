@@ -8936,6 +8936,71 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 if exp != "black":
                     self.assertNotIn("black", cols, f"{p.name}: unexpected black FP in {cols}")
 
+    def test_m6_640x480_black_touching_strong_blue(self) -> None:
+        """Yubo M6 (#191): 640x480 black block touching strong_blue never loses solidity under scaled morphology."""
+        def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.array([[[h, s, v]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+            return (int(px[0]), int(px[1]), int(px[2]))
+
+        floor = np.full((768, 1024, 3), (145, 145, 145), dtype=np.uint8)
+        blue_bgr = _hsv_bgr(114, 210, 195)
+        dark_blue_fringe = _hsv_bgr(112, 135, 50)  # shadowed blue fringe along contact edge (caught by strong_blue)
+        cool_blk_bgr = _hsv_bgr(110, 75, 24)       # cool-LED black block
+
+        # 1. Open-face RS PRO black block (48x72 @ 1024 -> 30x45 px @ 640x480) abutting a strong_blue block
+        #    with shadowed-blue fringe thinning the shared black rim:
+        img1024 = floor.copy()
+        cv2.rectangle(img1024, (448, 224), (496, 296), cool_blk_bgr, -1)
+        cv2.rectangle(img1024, (466, 240), (489, 280), (195, 195, 195), -1)  # internal metal clamp recess
+        cv2.rectangle(img1024, (496, 224), (546, 296), blue_bgr, -1)
+        cv2.rectangle(img1024, (494, 238), (498, 282), dark_blue_fringe, -1)  # strong_blue fringe bites rim
+        img640 = cv2.resize(img1024, (640, 480), interpolation=cv2.INTER_AREA)
+
+        # Confirm the old fixed 5x5 OPEN genuinely breaks the thinned rim at 640x480 (solidity < 0.70 < 0.78)
+        x0, y0, x1, y1 = int(0.16 * 640), int(0.08 * 480), int(0.84 * 640), int(0.60 * 480)
+        hsv640 = cv2.cvtColor(img640[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        ch, cs, cv_ = hsv640[..., 0], hsv640[..., 1], hsv640[..., 2]
+        sb640 = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 35)
+        raw_blk640 = ((cv_ <= 68) & (cs <= 120) & ~sb640).astype(np.uint8) * 255
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        old_bm = cv2.morphologyEx(cv2.morphologyEx(raw_blk640, cv2.MORPH_OPEN, k5), cv2.MORPH_CLOSE, k3)
+        old_cnts, _ = cv2.findContours(old_bm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        old_sol = max(
+            cv2.contourArea(c) / max(1.0, cv2.contourArea(cv2.convexHull(c)))
+            for c in old_cnts
+            if cv2.contourArea(c) > 100
+        )
+        self.assertLess(old_sol, 0.70, f"expected old 5x5 OPEN solidity collapse, got {old_sol:.3f}")
+
+        # Resolution-scaled detect_blocks retains BOTH black and blue cleanly across 640x480, 1024x768, 2048x1536!
+        for wh, im_in in (
+            ((640, 480), img640),
+            ((1024, 768), img1024),
+            ((2048, 1536), cv2.resize(img1024, (2048, 1536), interpolation=cv2.INTER_LINEAR)),
+        ):
+            dets = detect_blocks(im_in)
+            self.assertEqual(sorted(d.color for d in dets), ["black", "blue"], f"M6 failed at {wh}: {dets}")
+            blk = next(d for d in dets if d.color == "black")
+            self.assertAlmostEqual(blk.u * 1024.0 / wh[0], 472.0, delta=4.0)
+            self.assertAlmostEqual(blk.v * 768.0 / wh[1], 260.0, delta=4.0)
+
+        self.assertEqual([d.color for d in detect_blocks(img640, target_color="black")], ["black"])
+        self.assertEqual([d.color for d in detect_blocks(img640, target_color="blue")], ["blue"])
+
+        # 2. Rotated 25-deg 30x45 px black block at 640x480 with concave strong_blue corner/edge bite + camera blur
+        img_rot = np.full((480, 640, 3), (140, 140, 140), dtype=np.uint8)
+        cv2.fillConvexPoly(img_rot, cv2.boxPoints(((295, 162), (30, 45), 25)).astype(np.int32), cool_blk_bgr)
+        cv2.fillConvexPoly(img_rot, cv2.boxPoints(((324, 174), (30, 45), 25)).astype(np.int32), blue_bgr)
+        cv2.line(img_rot, (306, 146), (314, 184), dark_blue_fringe, 4)
+        img_rot_blur = cv2.GaussianBlur(img_rot, (3, 3), 0.7)
+        for tag, im_r in (("sharp", img_rot), ("cam_blur", img_rot_blur)):
+            dets_r = detect_blocks(im_r)
+            self.assertEqual(sorted(d.color for d in dets_r), ["black", "blue"], f"M6 rotated {tag} failed: {dets_r}")
+            blk_r = next(d for d in dets_r if d.color == "black")
+            self.assertAlmostEqual(blk_r.u, 294.0, delta=5.0)
+            self.assertAlmostEqual(blk_r.v, 162.0, delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
