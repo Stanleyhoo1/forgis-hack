@@ -2766,6 +2766,15 @@ def inspect_part(part: dict) -> dict:
         b = d.find_block(crop)
     finally:
         d.find_block = orig_find
+    if b is not None and BLACK_GATE["on"] and res.get("color") == "black" and res.get("face") == "open" \
+            and res.get("intact"):
+        z = black_metal_excess(d, crop, b)
+        res["metal_excess"] = z
+        if z is not None and z >= BLACK_GATE["T"]:
+            print(f"   black metal check: excess metal {z:.2f} >= {BLACK_GATE['T']} in one clamp cell: a screw missing")
+            res.update(intact=False, confidence=0.9, defect_reason=f"metal excess {z:.2f}: clamp screw missing?")
+        elif z is not None:
+            print(f"   black metal check: worst cell {z:.2f} (< {BLACK_GATE['T']}): clamps look complete")
     if b is not None:  # the face call's confidence and the metal share, for decide()'s tie-break
         ff = d.face_features(crop, b)
         res["face_conf"] = float(model.face(b.color, ff)[1])
@@ -2773,6 +2782,36 @@ def inspect_part(part: dict) -> dict:
         res["edges"] = float(ff[1])
     part["face_seen"] = res.get("face")
     return res
+
+
+BLACK_GATE = {"on": False, "T": 4.0, "stats": None}  # --black-metal-gate
+
+
+def black_metal_excess(d, crop, block):
+    """--black-metal-gate (offline experiment 12-13, scratch inspector_refit): the aligned BLACK open face (defect.align,
+    both 180-deg turns) in a 4x6 grid; each cell's metal share (HSV sat < 45 & v > 140, inside the block) as a z-score
+    against the good blocks' (config/inspector/metal_black_open.json: mean/std per cell, fit on data/inspector/live +
+    tests/data/blocks_real, std floored 0.05); the lower of the two turns' worst cell. A missing clamp screw (black 1)
+    shows the clamp's bright inside: all 5 black 1 shots >= 4.24 (same cell); 38 good black open shots <= 3.71."""
+    import cv2
+    if BLACK_GATE["stats"] is None:
+        g = json.loads((Path(__file__).resolve().parents[1] / "config" / "inspector" / "metal_black_open.json").read_text())
+        BLACK_GATE.update(stats=g, T=float(g["T"]))
+    g = BLACK_GATE["stats"]
+    GH, GW = g["grid"]
+    mu, sd = np.asarray(g["mean"], np.float32), np.asarray(g["std"], np.float32)
+    best = None
+    try:
+        for a in d.align(crop, block):
+            hsv = cv2.cvtColor(a.crop, cv2.COLOR_BGR2HSV)
+            inside = cv2.resize(a.mask, d.CANON) > 0.5
+            metal = ((hsv[..., 1] < 45) & (hsv[..., 2] > 140) & inside).astype(np.float32)
+            z = float(np.max((cv2.resize(metal, (GW, GH), interpolation=cv2.INTER_AREA) - mu) / sd))
+            best = z if best is None else min(best, z)
+    except Exception as e:  # noqa: BLE001 - the check only ever adds a REJECT: on any trouble, no verdict change
+        print(f"   black metal check skipped ({e})")
+        return None
+    return best
 
 
 METAL_MISSING_MAX = 0.010  # decide(): a blue face with less metal than this ...
@@ -3581,6 +3620,9 @@ def main() -> int:
                     "data/inspector/model_live.json if it exists (refit 2026-12-13 with Yubo's capture-mode shots, framed as "
                     "the bench's hover frames blocks: today's falsely rejected good blocks pass, the caught defects still "
                     "caught), else the team's data/inspector/model.json. '' = the team's")
+    ap.add_argument("--black-metal-gate", action="store_true",
+                    help="kit mode: also REJECT a black open face with excess metal in a clamp cell (a missing screw, "
+                         "black 1); offline 5/5 black 1, 0/38 good blacks - opt-in until validated live")
     ap.add_argument("--kit-margin", type=float, default=1.0, help="kit mode: KIT only with every inspector score "
                     "under this x tau, else a second look; still borderline -> REJECT. Default 1.0 = the inspector's own "
                     "line (0.85 rejected a good blue, 07:40)")
@@ -3630,6 +3672,9 @@ def main() -> int:
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
+    if getattr(args, "black_metal_gate", False):
+        BLACK_GATE["on"] = True
+        print("black metal check ON: a black open face with excess metal in a clamp cell (missing screw) -> REJECT")
     CAM1["on"], CAM1["speed"] = bool(args.cam1), min(0.15, float(args.cam1_speed))
     if args.fast:
         FAST["on"], FAST["lin"] = True, min(0.15, float(args.fast_speed))
