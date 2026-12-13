@@ -1,7 +1,7 @@
 """STOP and the (allow_motion-gated) motion actions.
 
-stop(): starts touching STOP_LATCH (a local file, in a thread), then calls
-control_cell.stop() — no lock, no queue, no waiting on anything — then
+stop(): touches STOP_LATCH (a local file, in a thread, waiting 50 ms at most),
+then calls control_cell.stop() — no lock, no queue, no waiting on anything — then
 servo_stop()/gripper_stop() best effort. Motion
 actions run in a worker thread; the busy lock covers only the flag, never a
 motion call.
@@ -69,10 +69,15 @@ def stop(control_cell) -> dict:
                 STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
             except OSError as e:
                 latch_err.append(str(e))
-        # started before the stop (a bench between two moves sees it before its next one), in a thread so a stalled
-        # disk never holds the stop back
-        latch = threading.Thread(target=touch, name="stop-latch", daemon=True)
-        latch.start()
+        # written before the stop (a bench between two moves sees it before its next one: a local write takes well
+        # under a ms), in a thread so a stalled disk holds the stop back 50 ms at most
+        try:
+            latch = threading.Thread(target=touch, name="stop-latch", daemon=True)
+            latch.start()
+            latch.join(0.05)
+        except Exception as e:  # noqa: BLE001 - no thread: the stop goes out anyway
+            latch = None
+            results["latch"] = f"error: {e}"
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001
