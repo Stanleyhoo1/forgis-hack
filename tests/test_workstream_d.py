@@ -1249,8 +1249,8 @@ class TestReleaseDescentAndFloorSafety(unittest.TestCase):
                 return "ok"
 
             def gripper_move(self, width, force):
-                # Simulate holding a flat block (~49.2 mm reading) when closing to empty_close_m
-                self.width = 0.0492 if width <= 0.016 else width
+                # Simulate holding a 6 mm block (~20 mm reading) when closing to empty_close_m
+                self.width = 0.0205 if width <= 0.016 else width
                 self.events.append(("gripper_move", width))
                 return {"width": self.width}
 
@@ -4782,7 +4782,7 @@ class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
                 return "ok"
 
             def gripper_move(self, width, force):
-                self.width = 0.0492 if width <= 0.016 else width
+                self.width = 0.0205 if width <= 0.016 else width
                 self.events.append(("gripper_move", width))
                 return {"width": self.width}
 
@@ -6924,18 +6924,16 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
             def gripper_stop(self) -> str:
                 return "stopped"
 
-        # 1. Happy path: grasp_and_lift_from_bin -> two-phase close (60 N RS PRO short: Phase 1 w-20mm, +2 cm lift,
-        #    Phase 2 full close 0.0148 m), width + cam2 verify at transit, and chain directly into rim_ledge_flip_held_block!
-        c_ok = _GraspCell([0.0492] * 8, cam2_held_seq=[True, True, True])
+        # 1. Happy path: grasp_and_lift_from_bin -> closes at 40 N (w-20mm), cam2 verifies bottom + lifted transit,
+        #    and chains directly into rim_ledge_flip_held_block!
+        c_ok = _GraspCell([0.0492, 0.0492, 0.0492, 0.0492], cam2_held_seq=[True, True, True])
         fb_ok = FallbackPolicyRunner(cell=c_ok, estop_cell=c_ok, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
         res_g = fb_ok.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertTrue(res_g.ok, res_g.reason)
         self.assertTrue(res_g.verified_by_camera)
         self.assertIn("close=49.2mm", res_g.reason)
         self.assertIn("lift_cam2=held", res_g.reason)
-        self.assertAlmostEqual(c_ok.grip_forces[1], 60.0, places=2)
-        self.assertAlmostEqual(c_ok.grip_forces[2], 60.0, places=2)
-        self.assertAlmostEqual(c_ok.grip_cmds[2], fb_ok.two_phase_full_close_command_m(), places=6)
+        self.assertAlmostEqual(c_ok.grip_forces[1], 40.0, places=2)
         self.assertGreaterEqual(c_ok.tcp[2], fb_ok._effective_transit_z_m() - 1e-4)
         # Chain directly into rim_ledge_flip_held_block!
         res_f = fb_ok.rim_ledge_flip_held_block(
@@ -6944,8 +6942,8 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
         self.assertTrue(res_f.ok, res_f.reason)
         self.assertTrue(res_f.verified_by_camera)
 
-        # 2. Missed grasp (Phase 2 drops to empty_close_m + cam2 empty at transit) -> opens WIDE (#221 H.3), error_kind="missed_grasp"
-        c_miss = _GraspCell([0.0492, 0.0492, gc.empty_close_m, gc.empty_close_m], cam2_held_seq=[False, False])
+        # 2. Missed grasp (empty at bottom & after lift confirmed by cam2) -> opens WIDE at transit (#221 H.3), error_kind="missed_grasp"
+        c_miss = _GraspCell([0.0492, 0.0492], cam2_held_seq=[False, False])
         fb_miss = FallbackPolicyRunner(cell=c_miss, estop_cell=c_miss, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
         res_m = fb_miss.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertFalse(res_m.ok)
@@ -6953,8 +6951,8 @@ class TestRimLedgeFlipAndGraspOnly(unittest.TestCase):
         self.assertGreaterEqual(c_miss.width, 0.105, "empty missed_grasp MUST open WIDE at transit (#221 H.3)")
         self.assertGreaterEqual(c_miss.tcp[2], fb_miss._effective_transit_z_m() - 1e-4)
 
-        # 3. Dropped on lift (occupied at bottom, slips -> Phase 2 drops to empty_close_m + cam2 empty) -> opens WIDE (#221 H.3), error_kind="dropped_on_lift"
-        c_drop3 = _GraspCell([0.0492, 0.0492, gc.empty_close_m, gc.empty_close_m], cam2_held_seq=[True, False])
+        # 3. Dropped on lift (occupied at bottom, empty after straight-up lift confirmed by cam2) -> opens WIDE (#221 H.3), error_kind="dropped_on_lift"
+        c_drop3 = _GraspCell([0.0492, 0.0492], cam2_held_seq=[True, False])
         fb_drop3 = FallbackPolicyRunner(cell=c_drop3, estop_cell=c_drop3, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
         res_d3 = fb_drop3.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertFalse(res_d3.ok)
@@ -7442,15 +7440,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                         return "stopped"
 
                 c = _SqueezeCell()
-                fb = FallbackPolicyRunner(
-                    cell=c,
-                    estop_cell=c,
-                    floor=fc,
-                    gripper_calib=gc,
-                    dry_run_motions=False,
-                    settle_s=0.0,
-                    use_two_phase_close=False,
-                )
+                fb = FallbackPolicyRunner(cell=c, estop_cell=c, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
                 fb._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb.h_c_m])
 
                 def _go_kit(_cell, *, pose="home", **_kw):
@@ -7642,8 +7632,6 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 def _go_kit(_cell, *, pose="home", **_kw):
                     c.q = q_kit.copy()
                     c.tcp = list(tcp_kit)
-                    if case_lbl == "dropped_in_transit":
-                        c.width = gc.empty_close_m
                     return {"final_deg": poses["kit_above"]["joints_deg"]}
 
                 with mock.patch.object(cellmod, "load_pose", return_value=[0.0] * 6), \
@@ -8326,10 +8314,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                     def gripper_move(self, width, force) -> dict:
                         if width < gc.command_m_for_actual_mm(50.0):
                             self.closed_once = True
-                            if lbl == "clean_empty_reopens" and width <= gc.empty_close_m + 0.002:
-                                self.width = gc.empty_close_m
-                            else:
-                                self.width = 0.0492
+                            self.width = 0.0492
                         else:
                             if self.closed_once:
                                 self.opens_after_close += 1
@@ -9486,7 +9471,21 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
         self.assertAlmostEqual(TWO_PHASE_SETTLE_S, 0.4, places=4)
         self.assertAlmostEqual(TWO_PHASE_HELD_MARGIN_M, 0.008, places=4)
 
-        fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        # Default is opt-in False (preserves single-phase 40 N default unless --two-phase-close / use_two_phase_close=True)!
+        fb_default = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        self.assertFalse(fb_default.use_two_phase_close)
+        self.assertFalse(fb_default.two_phase_close)
+        for col, side in (("blue", "short"), ("blue", "long"), ("beige", "square")):
+            self.assertAlmostEqual(fb_default.close_force_for_grip(col, side=side), 40.0, places=2)
+
+        # Opt-in via either use_two_phase_close=True or two_phase_close=True alias
+        fb_alias = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True, two_phase_close=True)
+        self.assertTrue(fb_alias.use_two_phase_close)
+        self.assertTrue(fb_alias.two_phase_close)
+
+        fb = FallbackPolicyRunner(
+            cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True, use_two_phase_close=True
+        )
         self.assertTrue(fb.use_two_phase_close)
         self.assertAlmostEqual(fb.two_phase_settle_s, 0.4, places=3)
         self.assertAlmostEqual(fb.two_phase_full_close_command_m(), gc.command_m_for_actual_mm(0.0), places=6)
@@ -9620,7 +9619,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
                 c = _TwoPhaseIKCell()
                 fb = FallbackPolicyRunner(
-                    cell=c, estop_cell=c, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                    cell=c,
+                    estop_cell=c,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    settle_s=0.0,
+                    use_two_phase_close=True,
                 )
                 fb._target_short_yaw_rad = short_yaw
                 res = fb.grasp_and_lift_from_bin(
@@ -9730,7 +9735,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
                 c = _EmptyOutcomeCell()
                 fb = FallbackPolicyRunner(
-                    cell=c, estop_cell=c, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                    cell=c,
+                    estop_cell=c,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    settle_s=0.0,
+                    use_two_phase_close=True,
                 )
                 res = fb.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
                 self.assertFalse(res.ok)
@@ -9803,7 +9814,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
         c_mik = _MissIKCell()
         fb_mik = FallbackPolicyRunner(
-            cell=c_mik, estop_cell=c_mik, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+            cell=c_mik,
+            estop_cell=c_mik,
+            floor=fc,
+            gripper_calib=gc,
+            dry_run_motions=False,
+            settle_s=0.0,
+            use_two_phase_close=True,
         )
         res_mik = fb_mik.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertFalse(res_mik.ok)
@@ -9890,7 +9907,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
                 c = _DisagreeCell()
                 fb = FallbackPolicyRunner(
-                    cell=c, estop_cell=c, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                    cell=c,
+                    estop_cell=c,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    settle_s=0.0,
+                    use_two_phase_close=True,
                 )
                 res = fb.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
                 self.assertFalse(res.ok)
@@ -9949,7 +9972,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
                 cd = _DestDisagreeCell()
                 fbd = FallbackPolicyRunner(
-                    cell=cd, estop_cell=cd, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                    cell=cd,
+                    estop_cell=cd,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    settle_s=0.0,
+                    use_two_phase_close=True,
                 )
                 fbd._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fbd.h_c_m])
 
@@ -10007,7 +10036,13 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
 
                 cr = _RimDisagreeCell()
                 fbr = FallbackPolicyRunner(
-                    cell=cr, estop_cell=cr, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                    cell=cr,
+                    estop_cell=cr,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    settle_s=0.0,
+                    use_two_phase_close=True,
                 )
                 res_r = fbr.rim_ledge_flip_held_block(
                     threading.Event(),
@@ -10054,7 +10089,9 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
                 raise AssertionError("dry-run must not call gripper_open")
 
         c_dry = _DryReadOnlyCell()
-        fb_dry = FallbackPolicyRunner(cell=c_dry, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        fb_dry = FallbackPolicyRunner(
+            cell=c_dry, floor=fc, gripper_calib=gc, dry_run_motions=True, use_two_phase_close=True
+        )
         res_dry = fb_dry.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertTrue(res_dry.ok, res_dry.reason)
         self.assertEqual(c_dry.hw_calls, 0)
@@ -10118,6 +10155,7 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
             gripper_calib=gc,
             dry_run_motions=False,
             settle_s=0.0,
+            use_two_phase_close=True,
             two_phase_settle_s=2.0,
         )
         t0 = time.monotonic()
@@ -10170,12 +10208,49 @@ class TestTwoPhaseForceLimitedClose(unittest.TestCase):
             gripper_calib=gc,
             dry_run_motions=False,
             settle_s=0.0,
-            use_two_phase_close=False,
         )
+        self.assertFalse(fb_1p.use_two_phase_close)
         res_1p = fb_1p.grasp_and_lift_from_bin(threading.Event(), expected_color="blue", target_xyz=target_pt)
         self.assertTrue(res_1p.ok, res_1p.reason)
         self.assertEqual(len(c1p.grip_calls), 2, c1p.grip_calls)  # pre-open + single Phase-1 close ONLY
         self.assertAlmostEqual(c1p.grip_calls[1][1], 40.0, places=2)
+
+        # 4. scripts/operator_ui.py --two-phase-close CLI flag defaults to False and wires opt-in True cleanly!
+        import importlib.util
+
+        ui_spec = importlib.util.spec_from_file_location(
+            "operator_ui_two_phase_test", self._ROOT / "scripts" / "operator_ui.py"
+        )
+        assert ui_spec is not None and ui_spec.loader is not None
+        ui_mod = importlib.util.module_from_spec(ui_spec)
+        ui_spec.loader.exec_module(ui_mod)
+
+        args_default = ui_mod.build_arg_parser().parse_args([])
+        self.assertFalse(args_default.two_phase_close)
+        fb_cli_off = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=gc,
+            dry_run_motions=True,
+            use_two_phase_close=bool(args_default.two_phase_close),
+            **ui_mod._fallback_platform_kwargs(args_default),
+        )
+        self.assertFalse(fb_cli_off.use_two_phase_close)
+
+        args_on = ui_mod.build_arg_parser().parse_args(["--two-phase-close"])
+        self.assertTrue(args_on.two_phase_close)
+        fb_cli_on = FallbackPolicyRunner(
+            cell=None,
+            floor=fc,
+            gripper_calib=gc,
+            dry_run_motions=True,
+            use_two_phase_close=bool(args_on.two_phase_close),
+            **ui_mod._fallback_platform_kwargs(args_on),
+        )
+        self.assertTrue(fb_cli_on.use_two_phase_close)
+        # Verify scripts/operator_ui.py main() wires args.two_phase_close into FallbackPolicyRunner
+        ui_src = (self._ROOT / "scripts" / "operator_ui.py").read_text(encoding="utf-8")
+        self.assertIn("use_two_phase_close=bool(args.two_phase_close)", ui_src)
 
 
 if __name__ == "__main__":

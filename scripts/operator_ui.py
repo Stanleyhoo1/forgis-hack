@@ -142,6 +142,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run Stage 1 hover + inspection + image logging only (skip Stage 2 grasp/place)",
     )
+    ap.add_argument(
+        "--two-phase-close",
+        action="store_true",
+        help="enable opt-in two-phase force-limited close (Phase 1 w-20mm @ 60/50N -> +2 cm lift -> Phase 2 full close + width+cam2 verdict; default False)",
+    )
     ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
     ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
     ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
@@ -268,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             estop_cell=estop_cell,
             cam_cells=cam_cells,
             dry_run_motions=args.dry_run_motions,
+            use_two_phase_close=bool(args.two_phase_close),
             **_fallback_platform_kwargs(args),
         )
         inspector = build_inspector(args, live=True)
@@ -277,8 +283,10 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})" + (
-            ", HOVER-ONLY" if args.hover_only else ""
+        label = (
+            f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})"
+            + (", HOVER-ONLY" if args.hover_only else "")
+            + (", 2-phase-close" if args.two_phase_close else "")
         )
     else:
         learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
@@ -290,8 +298,10 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})" + (
-            ", HOVER-ONLY" if args.hover_only else ""
+        label = (
+            f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})"
+            + (", HOVER-ONLY" if args.hover_only else "")
+            + (", 2-phase-close" if args.two_phase_close else "")
         )
 
     orch = KittingOrchestrator(

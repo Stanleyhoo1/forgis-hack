@@ -2899,7 +2899,8 @@ class FallbackPolicyRunner:
         staging_pose: str = "staging_above",
         gripper_force_n: float = 18.0,
         close_force_n: float = DEFAULT_CLOSE_FORCE_N,
-        use_two_phase_close: bool = True,
+        use_two_phase_close: bool = False,
+        two_phase_close: bool | None = None,
         close_force_short_n: float = CLOSE_FORCE_SHORT_N,
         close_force_long_n: float = CLOSE_FORCE_LONG_N,
         close_force_wtn4_n: float = CLOSE_FORCE_WTN4_N,
@@ -2975,7 +2976,7 @@ class FallbackPolicyRunner:
         self.staging_pose = staging_pose
         self.gripper_force_n = float(gripper_force_n)
         self.close_force_n = float(close_force_n)
-        self.use_two_phase_close = bool(use_two_phase_close)
+        self.use_two_phase_close = bool(two_phase_close) if two_phase_close is not None else bool(use_two_phase_close)
         self.close_force_short_n = float(close_force_short_n)
         self.close_force_long_n = float(close_force_long_n)
         self.close_force_wtn4_n = float(close_force_wtn4_n)
@@ -3395,6 +3396,11 @@ class FallbackPolicyRunner:
         if not self.gripper_calib.has_width_map:
             return float(self.gripper_calib.empty_close_m)
         return self.gripper_calib.command_m_for_actual_mm(self.close_stop_actual_mm(color, width_mm=width_mm))
+
+    @property
+    def two_phase_close(self) -> bool:
+        """Alias for ``use_two_phase_close`` (opt-in two-phase force-limited close, default False)."""
+        return self.use_two_phase_close
 
     def close_force_for_grip(
         self,
