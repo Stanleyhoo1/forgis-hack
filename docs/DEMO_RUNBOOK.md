@@ -173,6 +173,7 @@ Complete **every** item before pressing **Start** or passing `--auto`:
   - `scripts/pickrim_bench.py` on **`claude/pickrim-bench` (PR #48, PR #53 already merged)** — its built-in `ResilientCell` (`budget_s=180 s`) reads `STOP_LATCH` by default and raises `RunAborted` with zero further arm or gripper commands even if STOP landed between moves.
   - `forgis/resilient_cell.py` on **PR #50 (`antigravity/resilient-cell` @ `5121618`, NOT yet on `main`)** — `DEFAULT_USE_MONITOR_STOP_LATCH=True`, raises `StopRequested`.
   - **Current `main` controllers** (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) **do NOT read `~/.forgis/stop_latch` yet** — until PR #50 / orchestrator latch checking lands on `main`, use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` in the terminal.
+- **In-flight command caveat:** a command already in flight past the pre-send latch check is **not** refused pre-send — it is halted by STOP follow-up re-sends or the physical hardware E-STOP.
 - Because the latch is a local file, the Cell Monitor and the active bench / `ResilientCell` **must run on the same host** (or share `FORGIS_STOP_LATCH`).
 
 ---
