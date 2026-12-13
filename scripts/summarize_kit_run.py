@@ -70,14 +70,20 @@ _RE_SO_FAR = re.compile(
 _RE_DONE_EMPTY = re.compile(r"^\s*DONE:\s+the bin is empty")
 _RE_DONE_CAM1 = re.compile(r"^\s*DONE:\s+(\d+)\s+block\(s\)\s+left within\s+([0-9.]+)\s+cm.*cam1")
 _RE_STOPPING = re.compile(r"^\s*stopping:\s+(.+)$")
+_RE_NORMAL_STOPPING = re.compile(
+    r"^(?:\d+\s+cycles\s+in\s+a\s+row\s+failed\b|\d+\s+cycles\s*$)",
+    re.IGNORECASE,
+)
 
 _RE_FAST_HDR = re.compile(r"^\s*--fast check:\s+(\d+)\s+moves logged\s+->\s+(.+)$")
 _RE_FAST_LEGS = re.compile(
     r"^\s*fast move_l legs\s+(\d+):\s+lowest tips \(held block incl\.\)\s+([+-]?[0-9.]+|nan|inf|-inf)\s+m over\s+"
-    r"the reference rim\s+([0-9.]+)\s+\(rule >=\s+([0-9.]+)\);\s+below the rule:\s+(\d+)(?:\s+->\s+(\[.*\]))?"
+    r"the reference rim\s+([0-9.]+)\s+\(rule >=\s+([0-9.]+)\);\s+below the rule:\s+(\d+)"
+    r"(?:\s+->\s+(PASS|FAIL))?"
+    r"(?:\s+->\s+(\[.*\]))?"
 )
 _RE_FAST_DESCENT = re.compile(
-    r"^\s*fast grasp descents:\s+(\d+)\s+\(--fast-descent\s+(on|off)\);\s+move_j at\s+([0-9.]+)\s+rad/s"
+    r"^\s*fast grasp descents:\s+(\d+)\s+\(([^)]+)\);\s+move_j at\s+([0-9.]+)\s+rad/s"
 )
 
 _RE_GRIP_CLOSED = re.compile(
@@ -364,8 +370,9 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
         if m:
             reason = m.group(1).strip()
             outcomes.append(f"STOPPING({reason})")
-            counts["abort"] += 1
-            _add_safety("stopping", reason, line_no)
+            if not _RE_NORMAL_STOPPING.match(reason):
+                counts["abort"] += 1
+                _add_safety("stopping", reason, line_no)
             continue
 
         # 10. --fast check report lines
@@ -384,8 +391,11 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
                 "violations": [],
                 "fast_grasp_descents": 0,
                 "fast_descent_enabled": False,
+                "fast_descent_pre_tips_m": None,
                 "move_j_rad_s": None,
-                "passed": True,
+                "logged_status": None,
+                "fast_check_status": None,
+                "passed": None,
                 "source": source,
             }
             fast_checks.append(cur_fast)
@@ -406,8 +416,11 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
                     "violations": [],
                     "fast_grasp_descents": 0,
                     "fast_descent_enabled": False,
+                    "fast_descent_pre_tips_m": None,
                     "move_j_rad_s": None,
-                    "passed": True,
+                    "logged_status": None,
+                    "fast_check_status": None,
+                    "passed": None,
                     "source": source,
                 }
                 fast_checks.append(cur_fast)
@@ -416,7 +429,8 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
             ref_rim = float(m.group(3))
             rule_margin = float(m.group(4))
             below = int(m.group(5))
-            viol_raw = m.group(6)
+            logged_status = m.group(6)
+            viol_raw = m.group(7)
             viols: list[str] = []
             if viol_raw:
                 try:
@@ -427,7 +441,8 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
                     viols = [viol_raw]
             rule_abs = round(ref_rim + rule_margin, 4)
             low_abs = round(ref_rim + margin, 4) if margin is not None else None
-            passed = below == 0 and (low_abs is None or low_abs >= rule_abs - 1e-4)
+            passed = below == 0 and (low_abs is None or low_abs >= rule_abs - 1e-4) and logged_status != "FAIL"
+            status_str = "PASS" if passed else "FAIL"
             cur_fast.update(
                 fast_move_l_legs=legs,
                 lowest_tips_over_ref_m=round(margin, 4) if margin is not None else None,
@@ -437,13 +452,25 @@ def _parse_single_log(text: str, source: str) -> dict[str, Any]:
                 lowest_tips_abs_z_m=low_abs,
                 below_rule_count=below,
                 violations=viols,
+                logged_status=logged_status,
+                fast_check_status=status_str,
                 passed=passed,
             )
             continue
         m = _RE_FAST_DESCENT.match(line)
         if m and cur_fast is not None:
-            cur_fast["fast_grasp_descents"] = int(m.group(1))
-            cur_fast["fast_descent_enabled"] = m.group(2) == "on"
+            desc_count = int(m.group(1))
+            desc_mode = m.group(2).strip()
+            if re.search(r"\boff\b", desc_mode, re.IGNORECASE):
+                desc_on = False
+                desc_pre_m = None
+            else:
+                num_m = re.search(r"([0-9]+(?:\.[0-9]+)?)", desc_mode)
+                desc_pre_m = _safe_float(num_m.group(1)) if num_m else None
+                desc_on = bool(re.search(r"\bon\b", desc_mode, re.IGNORECASE)) or (desc_pre_m is not None) or (desc_count > 0)
+            cur_fast["fast_grasp_descents"] = desc_count
+            cur_fast["fast_descent_enabled"] = desc_on
+            cur_fast["fast_descent_pre_tips_m"] = desc_pre_m
             cur_fast["move_j_rad_s"] = float(m.group(3))
             continue
 
@@ -625,10 +652,18 @@ def summarize_logs(sources: list[tuple[str, str]], budget_min: float = 10.0) -> 
             phase_means[ph] = round(statistics.fmean(vals), 2)
 
     budget_s = budget_min * 60.0
+    blocks_boxed = totals["kit"] + totals["reject"]
+    elapsed_total_s = round(sum(sorted_durs), 1) if sorted_durs else 0.0
+    elapsed_total_min = round(elapsed_total_s / 60.0, 2)
+    assumption_note = "assumes a 5-block stop (demo has no hardcoded block quota; runs until bin is empty or stopped)"
     if mean_s is not None:
         proj_7_s = round(7.0 * mean_s, 1)
         proj_9_s = round(9.0 * mean_s, 1)
         projection = {
+            "blocks_boxed": blocks_boxed,
+            "elapsed_total_s": elapsed_total_s,
+            "elapsed_total_min": elapsed_total_min,
+            "assumption": assumption_note,
             "budget_min": round(budget_min, 2),
             "budget_s": round(budget_s, 1),
             "projected_7_cycles_s": proj_7_s,
@@ -641,6 +676,10 @@ def summarize_logs(sources: list[tuple[str, str]], budget_min: float = 10.0) -> 
         }
     else:
         projection = {
+            "blocks_boxed": blocks_boxed,
+            "elapsed_total_s": elapsed_total_s,
+            "elapsed_total_min": elapsed_total_min,
+            "assumption": assumption_note,
             "budget_min": round(budget_min, 2),
             "budget_s": round(budget_s, 1),
             "projected_7_cycles_s": None,
@@ -657,21 +696,36 @@ def summarize_logs(sources: list[tuple[str, str]], budget_min: float = 10.0) -> 
         abs_lows = [f["lowest_tips_abs_z_m"] for f in all_fast if f["lowest_tips_abs_z_m"] is not None]
         margin_lows = [f["lowest_tips_over_ref_m"] for f in all_fast if f["lowest_tips_over_ref_m"] is not None]
         rule_abs_vals = [f["rule_abs_z_m"] for f in all_fast if f["rule_abs_z_m"] is not None]
+        move_j_vals = [f["move_j_rad_s"] for f in all_fast if f["move_j_rad_s"] is not None]
+        pre_tips_vals = [f["fast_descent_pre_tips_m"] for f in all_fast if f["fast_descent_pre_tips_m"] is not None]
         total_fast_legs = sum(f["fast_move_l_legs"] for f in all_fast)
         total_below = sum(f["below_rule_count"] for f in all_fast)
         all_viols = [v for f in all_fast for v in f["violations"]]
+        check_passes = [f["passed"] for f in all_fast]
+        if any(p is False for p in check_passes):
+            agg_passed: bool | None = False
+            fast_status: str | None = "FAIL"
+        elif check_passes and all(p is True for p in check_passes):
+            agg_passed = True
+            fast_status = "PASS"
+        else:
+            agg_passed = None
+            fast_status = None
         fast_summary = {
             "present": True,
             "checks": len(all_fast),
             "fast_move_l_legs": total_fast_legs,
             "fast_grasp_descents": sum(f["fast_grasp_descents"] for f in all_fast),
             "fast_descent_enabled": any(f["fast_descent_enabled"] for f in all_fast),
+            "fast_descent_pre_tips_m": min(pre_tips_vals) if pre_tips_vals else None,
+            "move_j_rad_s": max(move_j_vals) if move_j_vals else None,
             "min_tip_clearance_abs_z_m": min(abs_lows) if abs_lows else None,
             "min_tip_margin_over_ref_m": min(margin_lows) if margin_lows else None,
             "rule_abs_z_m": max(rule_abs_vals) if rule_abs_vals else 0.155,
             "below_rule_count": total_below,
             "violations": all_viols,
-            "passed": all(f["passed"] for f in all_fast),
+            "fast_check_status": fast_status,
+            "passed": agg_passed,
         }
     else:
         fast_summary = {
@@ -680,11 +734,14 @@ def summarize_logs(sources: list[tuple[str, str]], budget_min: float = 10.0) -> 
             "fast_move_l_legs": 0,
             "fast_grasp_descents": 0,
             "fast_descent_enabled": False,
+            "fast_descent_pre_tips_m": None,
+            "move_j_rad_s": None,
             "min_tip_clearance_abs_z_m": None,
             "min_tip_margin_over_ref_m": None,
             "rule_abs_z_m": 0.155,
             "below_rule_count": 0,
             "violations": [],
+            "fast_check_status": None,
             "passed": None,
         }
 
@@ -715,6 +772,7 @@ def summarize_logs(sources: list[tuple[str, str]], budget_min: float = 10.0) -> 
             "per_cycle_s": [c["duration_s"] for c in all_cycles if c["duration_s"] is not None],
         },
         "budget_projection": projection,
+        "fast_check_status": fast_summary["fast_check_status"],
         "fast_check": fast_summary,
         "gripper": gripper_summary,
         "safety": {
@@ -742,7 +800,7 @@ def format_terminal(summary: dict[str, Any]) -> str:
     lines = [
         f"=== Kit Run Summary ({', '.join(summary['sources'])}) ===",
         (
-            f"Cycles: {t['cycles']} | KIT: {t['kit']} | REJECT: {t['reject']} | FLIP: {t['flip']} | "
+            f"Cycles: {t['cycles']} | KIT: {t['kit']} | REJECT (defect or borderline): {t['reject']} | FLIP: {t['flip']} | "
             f"NUDGE: {t['nudge']} | ISOLATE: {t['isolate']} | CAM1: {t['cam1']} | ABORT: {t['abort']}"
         ),
     ]
@@ -753,8 +811,8 @@ def format_terminal(summary: dict[str, Any]) -> str:
         lines.append("Per-colour breakdown:")
         for col, d in summary["per_colour"].items():
             lines.append(
-                f"  {col:6s}: kit={d['kit']} reject={d['reject']} "
-                f"(inspected pass={d['inspected_pass']} defect={d['inspected_defect']} "
+                f"  {col:6s}: kit={d['kit']} reject(defect or borderline)={d['reject']} "
+                f"(inspected pass={d['inspected_pass']} reject={d['inspected_defect']} "
                 f"closed={d['inspected_closed']} unknown={d['inspected_unknown']}"
                 + (f"; cam1 pass={d['cam1_pass']} defect={d['cam1_defect']}"
                    if (d["cam1_pass"] or d["cam1_defect"]) else "")
@@ -763,29 +821,33 @@ def format_terminal(summary: dict[str, Any]) -> str:
 
     if tm["timed_cycles"]:
         lines.append(
-            f"Cycle timing ({tm['timed_cycles']} timed): mean={tm['mean_s']:.1f}s, "
+            f"Cycle timing ({tm['timed_cycles']} timed, {bp['blocks_boxed']} block(s) boxed): mean={tm['mean_s']:.1f}s, "
             f"median={tm['median_s']:.1f}s, p95={tm['p95_s']:.1f}s "
-            f"(min={tm['min_s']:.1f}s, max={tm['max_s']:.1f}s, total={tm['total_s']:.1f}s)"
+            f"(min={tm['min_s']:.1f}s, max={tm['max_s']:.1f}s, total={tm['total_s']:.1f}s / {bp['elapsed_total_min']:.2f} min)"
         )
         if tm["phase_mean_s"]:
             ph_s = ", ".join(f"{k}={v:.1f}s" for k, v in tm["phase_mean_s"].items())
             lines.append(f"  Mean phases: {ph_s}")
         verdict_9 = "PASS" if bp["within_budget_9"] else ("WARN (7 ok, 9 over)" if bp["within_budget_7"] else "OVER")
         lines.append(
-            f"Budget projection (7-9 cycles vs {bp['budget_min']:.1f} min): "
+            f"Reference projection (7-9 cycles assuming a 5-block stop vs {bp['budget_min']:.1f} min budget): "
             f"{bp['projected_7_cycles_min']:.2f}-{bp['projected_9_cycles_min']:.2f} min "
             f"({bp['projected_7_cycles_s']:.0f}-{bp['projected_9_cycles_s']:.0f}s) -> {verdict_9}"
         )
     else:
-        lines.append(f"Cycle timing: no timed cycles recorded (budget: {bp['budget_min']:.1f} min)")
+        lines.append(
+            f"Cycle timing: no timed cycles recorded ({bp['blocks_boxed']} block(s) boxed; "
+            f"reference budget: {bp['budget_min']:.1f} min assuming a 5-block stop)"
+        )
 
     if fc["present"]:
-        status = "PASS" if fc["passed"] else "FAIL"
+        status = fc["fast_check_status"] or "UNKNOWN"
         low_s = f"{fc['min_tip_clearance_abs_z_m']:.3f} m" if fc["min_tip_clearance_abs_z_m"] is not None else "N/A"
+        mj_s = f" | move_j={fc['move_j_rad_s']:.2f} rad/s" if fc["move_j_rad_s"] is not None else ""
         lines.append(
             f"--fast check: {status} | legs={fc['fast_move_l_legs']} | "
             f"min tip z={low_s} (rule >= {fc['rule_abs_z_m']:.3f} m) | "
-            f"below rule={fc['below_rule_count']}"
+            f"below rule={fc['below_rule_count']}{mj_s}"
             + (f" violations={fc['violations']}" if fc["violations"] else "")
         )
     else:
@@ -835,12 +897,12 @@ def format_markdown(summary: dict[str, Any]) -> str:
         "|---|---:|",
         f"| Cycles | {t['cycles']} |",
         f"| KIT (pass) | {t['kit']} |",
-        f"| REJECT (defect) | {t['reject']} |",
+        f"| REJECT (defect or borderline) | {t['reject']} |",
         f"| Rim flips | {t['flip']} |",
         f"| Nudges | {t['nudge']} |",
         f"| Isolations | {t['isolate']} |",
         f"| cam1 verdicts | {t['cam1']} |",
-        f"| Aborts / stops | {t['abort']} |",
+        f"| Aborts / safety stops | {t['abort']} |",
     ]
     if summary["outcomes"]:
         lines += ["", "**Final status:** " + ", ".join(f"`{o}`" for o in summary["outcomes"])]
@@ -848,7 +910,7 @@ def format_markdown(summary: dict[str, Any]) -> str:
     lines += ["", "## Per-Colour Breakdown", ""]
     if summary["per_colour"]:
         lines += [
-            "| Colour | KIT | REJECT | Inspected Pass | Inspected Defect | Inspected Closed | cam1 Pass | cam1 Defect |",
+            "| Colour | KIT | REJECT (defect or borderline) | Inspected Pass | Inspected REJECT (defect or borderline) | Inspected Closed | cam1 Pass | cam1 Defect |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for col, d in summary["per_colour"].items():
@@ -866,18 +928,26 @@ def format_markdown(summary: dict[str, Any]) -> str:
             "| Metric | Value |",
             "|---|---:|",
             f"| Timed cycles | {tm['timed_cycles']} |",
+            f"| Blocks boxed (KIT + REJECT) | {bp['blocks_boxed']} ({t['kit']} KIT, {t['reject']} REJECT) |",
+            f"| Elapsed timed total | {tm['total_s']:.1f} s ({bp['elapsed_total_min']:.2f} min) |",
             f"| Mean / Median / p95 | {tm['mean_s']:.1f} s / {tm['median_s']:.1f} s / {tm['p95_s']:.1f} s |",
-            f"| Min / Max / Total | {tm['min_s']:.1f} s / {tm['max_s']:.1f} s / {tm['total_s']:.1f} s |",
-            f"| Projected 7–9 cycles | {bp['projected_7_cycles_min']:.2f}–{bp['projected_9_cycles_min']:.2f} min |",
-            f"| Demo budget ({bp['budget_min']:.1f} min) | **{verdict}** (9-cycle margin: {bp['margin_9_cycles_s']:+.1f} s) |",
+            f"| Min / Max | {tm['min_s']:.1f} s / {tm['max_s']:.1f} s |",
+            f"| Projected 7–9 cycles (assuming a 5-block stop; demo has no block quota) | {bp['projected_7_cycles_min']:.2f}–{bp['projected_9_cycles_min']:.2f} min |",
+            f"| Reference budget ({bp['budget_min']:.1f} min, assuming a 5-block stop) | **{verdict}** (9-cycle margin: {bp['margin_9_cycles_s']:+.1f} s) |",
         ]
     else:
-        lines.append(f"_No timed cycles recorded (budget: {bp['budget_min']:.1f} min)._")
+        lines.append(
+            f"_No timed cycles recorded ({bp['blocks_boxed']} block(s) boxed; "
+            f"reference budget: {bp['budget_min']:.1f} min assuming a 5-block stop)._"
+        )
 
     lines += ["", "## `--fast` Clearance Verification", ""]
     if fc["present"]:
-        status = "**PASS**" if fc["passed"] else "**FAIL**"
+        status = f"**{fc['fast_check_status']}**" if fc["fast_check_status"] else "**UNKNOWN**"
         low_s = f"{fc['min_tip_clearance_abs_z_m']:.3f} m" if fc["min_tip_clearance_abs_z_m"] is not None else "N/A"
+        desc_s = f"`--fast-descent` on ({fc['fast_descent_pre_tips_m']:.3f} m)" if (fc["fast_descent_enabled"] and fc["fast_descent_pre_tips_m"] is not None) else (
+            "`--fast-descent` on" if fc["fast_descent_enabled"] else "`--fast-descent` off"
+        )
         lines += [
             "| Check | Value |",
             "|---|---|",
@@ -885,8 +955,10 @@ def format_markdown(summary: dict[str, Any]) -> str:
             f"| Fast `move_l` legs | {fc['fast_move_l_legs']} |",
             f"| Min tip clearance (held block incl.) | {low_s} (rule >= {fc['rule_abs_z_m']:.3f} m) |",
             f"| Legs below rule | {fc['below_rule_count']} |",
-            f"| Fast grasp descents | {fc['fast_grasp_descents']} (`--fast-descent` {'on' if fc['fast_descent_enabled'] else 'off'}) |",
+            f"| Fast grasp descents | {fc['fast_grasp_descents']} ({desc_s}) |",
         ]
+        if fc["move_j_rad_s"] is not None:
+            lines.append(f"| `move_j` speed | {fc['move_j_rad_s']:.2f} rad/s |")
         if fc["violations"]:
             lines += ["", "**Violating leg labels:** " + ", ".join(f"`{v}`" for v in fc["violations"])]
     else:
@@ -916,7 +988,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", dest="json_out", default=None, help="Optional path to write structured JSON summary")
     ap.add_argument("--md", dest="md_out", default=None, help="Optional path to write judge-ready Markdown report")
     ap.add_argument("--budget-min", type=float, default=10.0,
-                    help="Demo time budget in minutes for 7-9 cycle projection (default: 10.0)")
+                    help="Reference time budget in minutes for hypothetical 7-9 cycle projection assuming a 5-block stop (default: 10.0)")
     return ap
 
 

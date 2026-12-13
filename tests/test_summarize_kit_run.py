@@ -78,8 +78,8 @@ block detector: /repo/data/detector/best_smoke.pt (overhead survey photos)
 DONE: the bin is empty - every block classified
 
 --fast check: 142 moves logged -> data/pickrim_bench/fast_moves_120000.json
-  fast move_l legs 38: lowest tips (held block incl.) 0.035 m over the reference rim 0.125 (rule >= 0.030); below the rule: 0 (none)
-  fast grasp descents: 0 (--fast-descent off); move_j at 0.25 rad/s
+  fast move_l legs 38: lowest tips (held block incl.) 0.035 m over the reference rim 0.125 (rule >= 0.030); below the rule: 0 -> PASS (none)
+  fast grasp descents: 0 (off); move_j at 0.25 rad/s
 """
 
 FAST_VIOLATION_AND_ABORT_LOG = """\
@@ -91,7 +91,7 @@ FAST_VIOLATION_AND_ABORT_LOG = """\
 RUN ABORTED: jaws not clear after the release (STILL STUCK after the knocks, or the tips can't be seen)  | stop(): stopped
 
 --fast check: 24 moves logged -> data/pickrim_bench/fast_moves_121500.json
-  fast move_l legs 10: lowest tips (held block incl.) -0.005 m over the reference rim 0.125 (rule >= 0.030); below the rule: 2 -> ['pick:approach:fast-part', 'rim:R1']
+  fast move_l legs 10: lowest tips (held block incl.) -0.005 m over the reference rim 0.125 (rule >= 0.030); below the rule: 2 -> FAIL -> ['pick:approach:fast-part', 'rim:R1']
   fast grasp descents: 2 (--fast-descent on); move_j at 0.25 rad/s
 """
 
@@ -134,6 +134,10 @@ class TestSummarizeKitRun(unittest.TestCase):
 
         # 7-9 cycle projection vs 10.0 min (600 s): 7*66=462s, 9*66=594s -> both within 600s!
         bp = s["budget_projection"]
+        self.assertEqual(bp["blocks_boxed"], 4)
+        self.assertAlmostEqual(bp["elapsed_total_s"], 330.0)
+        self.assertAlmostEqual(bp["elapsed_total_min"], 5.5)
+        self.assertIn("5-block stop", bp["assumption"])
         self.assertAlmostEqual(bp["projected_7_cycles_s"], 462.0)
         self.assertAlmostEqual(bp["projected_9_cycles_s"], 594.0)
         self.assertTrue(bp["within_budget_7"])
@@ -145,16 +149,30 @@ class TestSummarizeKitRun(unittest.TestCase):
         self.assertTrue(s_tight["budget_projection"]["within_budget_7"])
         self.assertFalse(s_tight["budget_projection"]["within_budget_9"])
 
-        # --fast check PASS: 0.125 + 0.035 = 0.160 m >= 0.155 m rule
+        # --fast check PASS (exact c66828e lines: "-> PASS (none)" and "(off)"): 0.125 + 0.035 = 0.160 m >= 0.155 m rule
         fc = s["fast_check"]
         self.assertTrue(fc["present"])
         self.assertTrue(fc["passed"])
+        self.assertEqual(fc["fast_check_status"], "PASS")
+        self.assertEqual(s["fast_check_status"], "PASS")
         self.assertEqual(fc["fast_move_l_legs"], 38)
         self.assertAlmostEqual(fc["min_tip_clearance_abs_z_m"], 0.160)
         self.assertAlmostEqual(fc["rule_abs_z_m"], 0.155)
         self.assertEqual(fc["below_rule_count"], 0)
         self.assertEqual(fc["violations"], [])
         self.assertFalse(fc["fast_descent_enabled"])
+        self.assertAlmostEqual(fc["move_j_rad_s"], 0.25)
+
+        # Terminal & Markdown wording checks: 5-block stop assumption + REJECT (defect or borderline)
+        term = skr.format_terminal(s)
+        self.assertIn("REJECT (defect or borderline): 1", term)
+        self.assertIn("assuming a 5-block stop", term)
+        self.assertIn("4 block(s) boxed", term)
+        self.assertIn("--fast check: PASS", term)
+        md = skr.format_markdown(s)
+        self.assertIn("REJECT (defect or borderline)", md)
+        self.assertIn("assuming a 5-block stop", md)
+        self.assertIn("Blocks boxed (KIT + REJECT)", md)
 
         # Gripper & detector stats
         self.assertEqual(s["gripper"]["readings"], 5)
@@ -176,12 +194,15 @@ class TestSummarizeKitRun(unittest.TestCase):
         fc = s["fast_check"]
         self.assertTrue(fc["present"])
         self.assertFalse(fc["passed"])
+        self.assertEqual(fc["fast_check_status"], "FAIL")
+        self.assertEqual(s["fast_check_status"], "FAIL")
         self.assertAlmostEqual(fc["min_tip_clearance_abs_z_m"], 0.120)
         self.assertAlmostEqual(fc["rule_abs_z_m"], 0.155)
         self.assertEqual(fc["below_rule_count"], 2)
         self.assertEqual(fc["violations"], ["pick:approach:fast-part", "rim:R1"])
         self.assertTrue(fc["fast_descent_enabled"])
         self.assertEqual(fc["fast_grasp_descents"], 2)
+        self.assertAlmostEqual(fc["move_j_rad_s"], 0.25)
 
         md = skr.format_markdown(s)
         self.assertIn("**FAIL**", md)
@@ -196,10 +217,12 @@ class TestSummarizeKitRun(unittest.TestCase):
         self.assertIsNone(s_empty["timing"]["mean_s"])
         self.assertIsNone(s_empty["budget_projection"]["projected_9_cycles_s"])
         self.assertFalse(s_empty["fast_check"]["present"])
+        self.assertIsNone(s_empty["fast_check_status"])
+        self.assertIsNone(s_empty["fast_check"]["fast_check_status"])
         # Ensure strict JSON serialization succeeds (allow_nan=False)
         json.dumps(s_empty, allow_nan=False)
 
-        # 2. Partial summary-only tail log + nan lowest tips (0 fast legs) + cam1 DONE + Ctrl-C
+        # 2. Partial summary-only tail log + nan lowest tips (0 fast legs, legacy format without -> PASS|FAIL)
         partial = """\
    cycle 9 took 45.5 s: photo 2, survey 3, nudge 0, inspect 10, grip 12, place 18.5
    so far: kit 6, reject 2, flips 4, set apart 1, nudges 5
@@ -219,6 +242,8 @@ Ctrl-C: STOP: stopped
         self.assertIn("DONE_CAM1_KEEPOUT(2 left)", s_part["outcomes"])
         self.assertTrue(s_part["fast_check"]["present"])
         self.assertTrue(s_part["fast_check"]["passed"])
+        self.assertEqual(s_part["fast_check_status"], "PASS")
+        self.assertAlmostEqual(s_part["fast_check"]["move_j_rad_s"], 0.25)
         self.assertIsNone(s_part["fast_check"]["min_tip_clearance_abs_z_m"])
         json.dumps(s_part, allow_nan=False)
 
@@ -238,17 +263,20 @@ Ctrl-C: STOP: stopped
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("Cycles: 6 | KIT: 3 | REJECT: 1", proc.stdout)
+            self.assertIn("Cycles: 6 | KIT: 3 | REJECT (defect or borderline): 1", proc.stdout)
             self.assertIn("--fast check: FAIL", proc.stdout)
 
             data = json.loads(j_out.read_text(encoding="utf-8"))
             self.assertEqual(data["totals"]["cycles"], 6)
             self.assertEqual(data["totals"]["abort"], 1)
             self.assertFalse(data["fast_check"]["passed"])
+            self.assertEqual(data["fast_check_status"], "FAIL")
             self.assertEqual(data["fast_check"]["fast_move_l_legs"], 48)
 
             md = m_out.read_text(encoding="utf-8")
             self.assertIn("# Kit Run Summary", md)
+            self.assertIn("REJECT (defect or borderline)", md)
+            self.assertIn("assuming a 5-block stop", md)
             self.assertIn("## Per-Colour Breakdown", md)
             self.assertIn("## Cycle Timing & Demo Budget", md)
             self.assertIn("## `--fast` Clearance Verification", md)
@@ -269,7 +297,8 @@ Ctrl-C: STOP: stopped
                 self.assertEqual(skr.main([str(p1), "--budget-min", "nan"]), 2)
                 self.assertEqual(skr.main([str(Path(tmp) / "missing.log")]), 1)
 
-    def test_lost_block_stopped_fail_closed_and_three_failures(self):
+    def test_lost_block_stopped_fail_closed_and_normal_completion_stops(self):
+        # 1. Genuine safety/abort events count; "stopping: 3 cycles in a row failed" does NOT count as abort/safety!
         log = """\
 ===== kit cycle 1 (blue) =====
    target: blue block at (0.240, 0.590) -> hover and inspect
@@ -280,16 +309,86 @@ STOPPED: RuntimeError: guarded descent stopped  | stop(): stopped
 stopping: 3 cycles in a row failed (2 block(s) still in the bin)
 """
         s = skr.parse_kit_log(log, source="safety.log")
-        self.assertEqual(s["totals"]["abort"], 3)
+        self.assertEqual(s["totals"]["abort"], 2)  # RUN ABORTED + STOPPED only (not "3 cycles in a row failed")
         self.assertEqual(s["inspections_count"], 1)
         kinds = [e["kind"] for e in s["safety"]["events"]]
         self.assertIn("lost_block", kinds)
         self.assertIn("stopped", kinds)
-        self.assertIn("stopping", kinds)
+        self.assertNotIn("stopping", kinds)
+        self.assertIn("STOPPING(3 cycles in a row failed (2 block(s) still in the bin))", s["outcomes"])
         term = skr.format_terminal(s)
         self.assertIn("lost_block", term)
         self.assertIn("stopped", term)
         json.dumps(s, allow_nan=False)
+
+        # 2. Normal cycle-limit / 3-failure completion logs have 0 aborts and 0 safety events!
+        for normal_line in (
+            "stopping: 3 cycles in a row failed (2 block(s) still in the bin)",
+            "stopping: 60 cycles",
+        ):
+            with self.subTest(normal_stop=normal_line):
+                sn = skr.parse_kit_log(f"===== kit cycle 1 (any) =====\n{normal_line}\n", source="normal.log")
+                self.assertEqual(sn["totals"]["abort"], 0)
+                self.assertEqual(sn["safety"]["event_count"], 0)
+                self.assertEqual(len(sn["outcomes"]), 1)
+                self.assertTrue(sn["outcomes"][0].startswith("STOPPING("))
+
+        # 3. Genuine operator/latch stop ("stopping: stop requested" / "stopping: STOP latch") STILL counts!
+        for real_stop in (
+            "stopping: stop requested",
+            "stopping: STOP latch tripped",
+        ):
+            with self.subTest(real_stop=real_stop):
+                sr = skr.parse_kit_log(f"===== kit cycle 1 (any) =====\n{real_stop}\n", source="stop.log")
+                self.assertEqual(sr["totals"]["abort"], 1)
+                self.assertEqual(sr["safety"]["event_count"], 1)
+                self.assertEqual(sr["safety"]["events"][0]["kind"], "stopping")
+
+    def test_c66828e_exact_fast_check_variants_and_backward_compat(self):
+        # 1. Exact c66828e PASS line with "-> PASS (none)" and "(off)"
+        c66828e_pass = """\
+--fast check: 96 moves logged -> /tmp/pickrim_bench/fast_moves_134500.json
+  fast move_l legs 27: lowest tips (held block incl.) 0.041 m over the reference rim 0.125 (rule >= 0.030); below the rule: 0 -> PASS (none)
+  fast grasp descents: 0 (off); move_j at 0.25 rad/s
+"""
+        sp = skr.parse_kit_log(c66828e_pass, source="c66828e_pass.log")
+        self.assertEqual(sp["fast_check_status"], "PASS")
+        self.assertTrue(sp["fast_check"]["passed"])
+        self.assertEqual(sp["fast_check"]["fast_move_l_legs"], 27)
+        self.assertEqual(sp["fast_check"]["below_rule_count"], 0)
+        self.assertEqual(sp["fast_check"]["violations"], [])
+        self.assertFalse(sp["fast_check"]["fast_descent_enabled"])
+        self.assertEqual(sp["fast_check"]["fast_grasp_descents"], 0)
+        self.assertAlmostEqual(sp["fast_check"]["move_j_rad_s"], 0.25)
+
+        # 2. Exact c66828e FAIL line with "-> FAIL -> [...]" and "(off)"
+        c66828e_fail = """\
+--fast check: 40 moves logged -> /tmp/pickrim_bench/fast_moves_135000.json
+  fast move_l legs 12: lowest tips (held block incl.) 0.012 m over the reference rim 0.125 (rule >= 0.030); below the rule: 1 -> FAIL -> ['pick:approach:fast-part']
+  fast grasp descents: 0 (off); move_j at 0.25 rad/s
+"""
+        sf = skr.parse_kit_log(c66828e_fail, source="c66828e_fail.log")
+        self.assertEqual(sf["fast_check_status"], "FAIL")
+        self.assertFalse(sf["fast_check"]["passed"])
+        self.assertEqual(sf["fast_check"]["below_rule_count"], 1)
+        self.assertEqual(sf["fast_check"]["violations"], ["pick:approach:fast-part"])
+        self.assertFalse(sf["fast_check"]["fast_descent_enabled"])
+        self.assertAlmostEqual(sf["fast_check"]["move_j_rad_s"], 0.25)
+
+        # 3. Legacy FAIL without -> FAIL AND numeric --fast-descent value (0.045)
+        legacy_num = """\
+--fast check: 30 moves logged -> data/fast.json
+  fast move_l legs 8: lowest tips (held block incl.) 0.010 m over the reference rim 0.125 (rule >= 0.030); below the rule: 1 -> ['rim:R2']
+  fast grasp descents: 3 (--fast-descent 0.045); move_j at 0.25 rad/s
+"""
+        sl = skr.parse_kit_log(legacy_num, source="legacy_num.log")
+        self.assertEqual(sl["fast_check_status"], "FAIL")
+        self.assertFalse(sl["fast_check"]["passed"])
+        self.assertEqual(sl["fast_check"]["violations"], ["rim:R2"])
+        self.assertTrue(sl["fast_check"]["fast_descent_enabled"])
+        self.assertEqual(sl["fast_check"]["fast_grasp_descents"], 3)
+        self.assertAlmostEqual(sl["fast_check"]["fast_descent_pre_tips_m"], 0.045)
+        self.assertAlmostEqual(sl["fast_check"]["move_j_rad_s"], 0.25)
 
 
 if __name__ == "__main__":
