@@ -909,7 +909,9 @@ class PinkFingertipTest(TouchOffCase):
     def test_outer_fingers_under_the_rim_warned(self):
         self.write(self.floor_p, floor_json())
         self.run_script(FakeCell(), self.rim_answers(rim_touches(), wall_touches(heights=(0.015, 0.018))), t.rim)
-        self.assertIn("2F-140's outer fingers (64 mm out", self.out)
+        self.assertIn(f"2F-140's outer fingers ({tool.OUTER_FINGERS_FROM_AXIS_M * 1000:.0f} mm out", self.out)
+        too_far_in_mm = (tool.OUTER_FINGERS_FROM_AXIS_M - tool.FINGER_BLOCK_OUTER_MIN_M) * 1000   # 58 - 35
+        self.assertIn(f"up to ~{too_far_in_mm:.0f} mm too far in", self.out)
         self.assertIn("low: the outer fingers may be under the rim (safe, costs room)", self.out)
         lo, hi = t.fingertip_window(DEPTH + 0.002)                   # rim_touches' highest point: 127 mm
         self.assertIn(f"127 mm above the bin floor: touch the walls with the fingertips' ends {lo * 1000:.0f}-"

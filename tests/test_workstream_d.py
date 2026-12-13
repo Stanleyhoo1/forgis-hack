@@ -2072,11 +2072,14 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
 
         fb = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
 
-        # 1. Raw source_above yaw closes near X -> 0% pickable even at center; select_grasp_quat aligns tool_x to Y!
+        # 1. Raw source_above yaw closes near X -> ~0% pickable (with the measured 58 mm outer fingers it clears the
+        # walls only within a few mm of the center in x; with the twin's 64 mm not even there); select_grasp_quat
+        # aligns tool_x to Y!
         for color, open_mm in (("blue", 60.5), ("grey", 54.9)):
             with self.subTest(color=color):
                 gz = fb.safe_grasp_z_m(cx, cy, width_mm=fb.grasp_width_mm_for_color(color))
-                self.assertFalse(fb.check_bin_wall_clearance(cx, cy, gz, opening_mm=open_mm, quat=sa_quat)[0])
+                for dx in (-0.005, 0.005):
+                    self.assertFalse(fb.check_bin_wall_clearance(cx + dx, cy, gz, opening_mm=open_mm, quat=sa_quat)[0])
                 chosen_q, ok, reason = fb.select_grasp_quat(cx, cy, gz, sa_quat, opening_mm=open_mm)
                 self.assertTrue(ok, reason)
                 self.assertTrue(fb.check_bin_wall_clearance(cx, cy, gz, opening_mm=open_mm, quat=chosen_q)[0])

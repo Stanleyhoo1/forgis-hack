@@ -93,8 +93,9 @@ RIM_TIPS_CLEARANCE_M = 0.02         # tips at least this above the rim count as 
 
 # Heights above the closed pink tips (photos measure these directly, whatever the tips' length from the flange), and
 # reaches from the tool axis along tool x / across tool y. Reaches: the twin's (sim/assets' Robotiq meshes posed
-# closed), upper bounds of the photo's. Heights: the photo's (ruler_imgs/..835046983.jpg, scaled by the pink finger),
-# LOWER than the twin's by ~20 mm (see the module docstring), so a part counts as under a rim no later than it is.
+# closed), upper bounds of the photo's, except the outer fingers' (measured 2026-12-13, below). Heights: the photo's
+# (ruler_imgs/..835046983.jpg, scaled by the pink finger), LOWER than the twin's by ~20 mm (see the module
+# docstring), so a part counts as under a rim no later than it is.
 BLOCK_FACE_ABOVE_TIPS_M = (PINK_FINGER_LENGTH_M, round(PINK_FINGER_LENGTH_M + FINGER_BLOCK_THICKNESS_M, 6))
                                     # (0.068, 0.078): the aluminium blocks' outer faces, bottom and top: what touches
                                     # a wall in touch_off.py rim (the black 2F-140 inner finger sits on the block's top
@@ -103,9 +104,15 @@ INNER_FINGER_HALF_WIDTH_M = 0.0077  # inner finger across (tool y): rigid, the l
 INNER_KNUCKLES_ABOVE_TIPS_M = 0.078  # the 2F-140's inner fingers / knuckles: from the blocks' top (photo: pivots 81-83
                                     # mm above the tips; twin 98)
 OUTER_FINGERS_ABOVE_TIPS_M = 0.080  # the outer fingers' lowest point (photo: their pivots 87-89 mm above the tips, the
-                                    # link ends ~80; twin 104) ...
-OUTER_FINGERS_FROM_AXIS_M = 0.064   # ... and how far out they stick along tool x (twin 64, photo 54-60): further than
-                                    # the blocks
+                                    # link ends ~80; twin 104; measured 2026-12-13 ~82-83 above the tip end: 80 kept,
+                                    # the safe side) ...
+OUTER_FINGERS_FROM_AXIS_M = 0.058   # ... and how far out they stick along tool x beyond half the tip gap: further
+                                    # than the blocks. MEASURED 2026-12-13 (ruler photos, ~100 mm opening): the outer
+                                    # link's rounded lower end sticks out ~53 mm on the ruler (~55 after parallax)
+                                    # beyond the inner face of the pink tip on the same side, the same at any opening
+                                    # over ~40 mm (tip and link end sit on the same rigid inner finger); 58 = 55 + 3 mm
+                                    # photo uncertainty. Was the twin's 64 (sim/ keeps its meshes); photos of 12 Dec
+                                    # said 54-60
 
 # The tool's parts by height, for wall clearance: (lowest point above the closed fingertips, reach from the tool axis
 # along the closing direction BEYOND half the tip gap, half-width across the closing direction, name). Closed

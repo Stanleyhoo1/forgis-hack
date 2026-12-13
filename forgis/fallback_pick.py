@@ -300,6 +300,101 @@ def _compare_measured_timestamps(a: str | None, b: str | None) -> int | None:
     return 0
 
 
+BIN_WALL_NAMES: tuple[str, ...] = ("x_min", "x_max", "y_min", "y_max")
+MAX_WALL_DRAFT_DEG = 10.0   # scripts/touch_off.py rim accepts --draft-deg 0-10; a steeper slope in floor.json is junk
+
+
+def parse_wall_slopes(sb: Any) -> tuple[tuple[tuple[float, float], ...] | None, str]:
+    """How the source bin's walls slope OUT going up, from floor.json's source_bin (scripts/touch_off.py rim).
+
+    rim saves the inner floor box (x_min..y_max) at FLOOR level: each wall touch (an aluminium block's face bottom
+    against the wall, contact_above_floor_mm over the bin floor) was moved IN by slope_in_mm = that height *
+    tan(draft_deg) to reach the floor. So, with the same model, a wall's inner face at height h above the floor is
+    tan(draft) * h further OUT than the floor box, up to the touch height, where it is the measured wall itself.
+    Returns (per wall, in BIN_WALL_NAMES order, (tan_out, cap_m)), "") where tan_out = min(tan(draft_deg), every
+    touch's slope_in / contact height) and cap_m = the wall's LOWEST touch contact height: the slope is never taken
+    above a measured touch (no extrapolation past what was touched, so never further out than a touch; going higher
+    would need the opposite assumption about the draft from the one going lower makes). Returns (None, why) when
+    anything is missing or malformed: the caller then keeps the floor-level box (never something looser)."""
+    if not isinstance(sb, dict):
+        return None, "no source_bin"
+    walls = sb.get("walls")
+    if not isinstance(walls, dict):
+        return None, "source_bin.walls missing (floor-level box)"
+    draft = sb.get("draft_deg")
+    if isinstance(draft, bool) or not isinstance(draft, (int, float)) or not math.isfinite(float(draft)) \
+            or not 0.0 <= float(draft) <= MAX_WALL_DRAFT_DEG:
+        return None, f"source_bin.draft_deg missing or not in [0, {MAX_WALL_DRAFT_DEG:g}]: {draft!r}"
+    tan_draft = math.tan(math.radians(float(draft)))
+    out: list[tuple[float, float]] = []
+    for name in BIN_WALL_NAMES:
+        w = walls.get(name)
+        touches = w.get("touches") if isinstance(w, dict) else None
+        if not isinstance(touches, list) or len(touches) < 2:
+            return None, f"source_bin.walls.{name}: need 2+ touches"
+        tans, heights = [], []
+        for i, t in enumerate(touches):
+            if not isinstance(t, dict):
+                return None, f"source_bin.walls.{name}.touches[{i}] is not an object"
+            above, slope = t.get("contact_above_floor_mm"), t.get("slope_in_mm")
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                   for v in (above, slope)):
+                return None, f"source_bin.walls.{name}.touches[{i}]: contact_above_floor_mm / slope_in_mm not numbers"
+            above_m, slope_m = float(above) / 1000.0, float(slope) / 1000.0
+            if above_m <= 0.0 or slope_m < 0.0:
+                return None, (f"source_bin.walls.{name}.touches[{i}]: contact {above_m * 1000:.1f} mm above the floor, "
+                              f"slope in {slope_m * 1000:.2f} mm")
+            tans.append(slope_m / above_m)
+            heights.append(above_m)
+        out.append((max(0.0, min([tan_draft] + tans)), min(heights)))
+    return tuple(out), ""
+
+
+def tool_dip_above_tips_m(bottom_m: float, top_m: float, open_half_m: float, sin_tilt: float,
+                          cos_tilt: float) -> float:
+    """How high over the closed fingertips' end (vertically, base z) the LOWEST point of the tool between bottom_m and
+    top_m above them along its axis is, the tool tilted from straight down (sin_tilt, cos_tilt): bottom * cos(tilt)
+    minus (half the opening + the reach along the closing direction + across it of everything lower than top_m,
+    forgis.tool.reach_below_m) * sin(tilt). A lower bound: a corner a along and c across from the axis dips
+    a * |R[2,0]| + c * |R[2,1]| <= (a + c) * sin(tilt) below its height on the axis. Straight down: bottom_m."""
+    along, across, _ = _tool.reach_below_m(top_m)
+    return bottom_m * cos_tilt - (open_half_m + along + across) * sin_tilt
+
+
+def wall_check_levels(below_rim_m: float, open_half_m: float, sin_tilt: float,
+                      cos_tilt: float) -> tuple[list[float], float, float]:
+    """Where the height-aware bin wall check cuts the tool: (levels, last_top_m, extent_m), heights above the closed
+    fingertips along the tool axis; below_rim_m is the rim + 5 mm over the tips (vertically).
+
+    The tool is banded at its parts' lowest points (forgis.tool.TOOL_PARTS), each band reaching as far as everything
+    lower than the next part's bottom. A band COUNTS when its LOWEST point, the tilt's dip included
+    (tool_dip_above_tips_m, the formula the check takes a level's height with), is under the rim + 5 mm: NOT its
+    bottom along the axis, since a tilted tool dips a wide part above that height (the 2F-140's outer fingers, 80 mm
+    up) under the rim on its low side by its reach * sin(tilt). levels: 0 (the pink fingers, always) and every counted
+    band's bottom, ascending. last_top_m: the height the topmost level's reach is taken at (reach_below_m): below_rim_m,
+    raised to the topmost counted band's top (for the pink band: as high as it can be under the rim) so that every
+    counted part is in it. extent_m: the highest point along the axis that can be under the rim + 5 mm, at least
+    below_rim_m (for the tilt's side offset). Straight down (sin 0, cos 1) a band counts exactly when its bottom <
+    below_rim_m and the levels and reaches are those of the check before the dip was counted."""
+    bottoms = sorted({0.0, *(float(p[0]) for p in _tool.TOOL_PARTS[1:])})
+    levels, last_top, extent = [0.0], float(below_rim_m), float(below_rim_m)
+    for k, bottom in enumerate(bottoms):
+        band_top = bottoms[k + 1] if k + 1 < len(bottoms) else 1.0      # 1.0: the whole tool (gripper_wall_clearance_m)
+        if not tool_dip_above_tips_m(bottom, band_top, open_half_m, sin_tilt, cos_tilt) < below_rim_m:
+            continue
+        along, across, _ = _tool.reach_below_m(band_top)
+        # a point h up this band, (open_half + along + across) out at most, is under the rim + 5 mm only while
+        # h * cos(tilt) - that * sin(tilt) < below_rim_m
+        under_to = min(band_top, (below_rim_m + (open_half_m + along + across) * sin_tilt) / cos_tilt)
+        extent = max(extent, under_to)
+        if bottom > 0.0:
+            levels.append(bottom)
+            last_top = max(last_top, band_top)
+        else:
+            last_top = max(last_top, under_to)
+    return levels, last_top, extent
+
+
 @dataclass(frozen=True)
 class BinFootprint:
     """Source bin inner XY bounds and wall height in UR12e base frame (m), for wall-clearance & finger rejection."""
@@ -318,6 +413,23 @@ class BinFootprint:
     wall_x_min_line: tuple[float, float] | None = None  # wall_lines['x_min'] = (a, s): x(y) = a + s*y
     wall_x_max_line: tuple[float, float] | None = None  # wall_lines['x_max'] = (a, s): x(y) = a + s*y
     wall_y_max_line: tuple[float, float] | None = None  # wall_lines['y_max'] = (a, s): y(x) = a + s*x
+    wall_slopes: tuple[tuple[float, float], ...] | None = None  # parse_wall_slopes: per wall (BIN_WALL_NAMES order)
+                                                 # (tan_out, cap_m); None: the floor-level box at every height
+    wall_slopes_note: str = ""                   # why wall_slopes is None ("" when it is set)
+
+    def wall_out_m(self, wall: str, height_above_floor_m: float, rim_above_floor_m: float | None = None) -> float:
+        """How much further OUT than this floor-level box `wall`'s inner face is at a height above the bin floor:
+        tan_out * the height, clamped to [0, the wall's lowest touch height] (and to the rim). 0 without measured
+        walls (wall_slopes None) or for a non-finite height."""
+        if self.wall_slopes is None:
+            return 0.0
+        tan_out, cap = self.wall_slopes[BIN_WALL_NAMES.index(wall)]
+        if rim_above_floor_m is not None:
+            cap = min(cap, float(rim_above_floor_m))
+        h = float(height_above_floor_m)
+        if not math.isfinite(h) or not math.isfinite(cap):
+            return 0.0
+        return float(tan_out) * min(max(h, 0.0), max(cap, 0.0))
 
     def near_wall_inner_edge_y(
         self,
@@ -755,6 +867,10 @@ class FloorConfig:
                             _finite_float(pair[0], f"source_bin.wall_lines.{wk}[0]"),
                             _finite_float(pair[1], f"source_bin.wall_lines.{wk}[1]"),
                         )
+            slopes, slopes_note = parse_wall_slopes(sb)
+            if slopes is None and sb.get("walls") is not None:
+                warnings.warn(f"floor.json source_bin.walls unusable ({slopes_note}): the bin wall check keeps the "
+                              "floor-level box at every height", RuntimeWarning, stacklevel=2)
             src_bin = BinFootprint(
                 x_min=_finite_float(sb["x_min"], "source_bin.x_min"),
                 x_max=_finite_float(sb["x_max"], "source_bin.x_max"),
@@ -777,6 +893,8 @@ class FloorConfig:
                 wall_x_min_line=parsed_wl.get("x_min"),
                 wall_x_max_line=parsed_wl.get("x_max"),
                 wall_y_max_line=parsed_wl.get("y_max"),
+                wall_slopes=slopes,
+                wall_slopes_note=slopes_note,
             )
 
         staging_plat: StagingPlatform | None = None
@@ -2802,8 +2920,9 @@ class FallbackPolicyRunner:
         """(along the fingers' closing direction, across it): how far the open gripper reaches from its axis over the
         parts of it that are below the rim (below_rim_m: the rim's height above the fingertips + 5 mm; None: the whole
         tool) plus finger_pad_margin_m of air. The pink fingertips reach 5-22 mm out (tapered), the aluminium blocks
-        44 mm (an upper bound) from 65 mm above the tips, the 2F-140's outer fingers 64 mm from 80 mm above them
-        (forgis.tool.reach_below_m), each plus half the opening along the closing direction."""
+        44 mm (an upper bound) from 65 mm above the tips, the 2F-140's outer fingers 58 mm (measured 2026-12-13,
+        forgis.tool.OUTER_FINGERS_FROM_AXIS_M) from 80 mm above them (forgis.tool.reach_below_m), each plus half the
+        opening along the closing direction."""
         open_mm = self.preopen_actual_mm(color) if opening_mm is None else float(opening_mm)
         h = 1.0 if below_rim_m is None else float(below_rim_m)
         along, across, _ = _tool.reach_below_m(h)
@@ -2818,35 +2937,21 @@ class FallbackPolicyRunner:
         from the walls. quat (the tool's, [qx qy qz qw]) gives the closing direction and the tilt; without it the
         larger reach is kept in every direction and the tool is taken as straight down. A tilted tool puts the parts
         along its axis off to the side of the TCP (a part h above the tips is (0.032 - h) * sin(tilt) from it): that
-        is added to the margins (the reaches are for a vertical tool); more than MAX_WALL_TILT_DEG is refused."""
-        sb = self.floor.source_bin
-        if sb is None:
-            return True, "no source_bin bounds in floor.json (workspace box only)"
-        if quat is not None:
-            R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
-            tips_z = float(z) + FINGERTIP_BELOW_TCP_M * float(R[2, 2])
-        else:
-            R, tips_z = None, float(z) - FINGERTIP_BELOW_TCP_M
-        if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
-            return True, "fingertips above bin wall top"
-        below_rim = sb.wall_top_z_m + 0.005 - tips_z
-        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
-        if R is None:
-            mx = my = max(along, across)
-        else:
-            tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2])))))
-            if tilt > self.MAX_WALL_TILT_DEG:
-                return False, (f"tool tilted {tilt:.1f} deg from straight down with the fingertips under the bin's "
-                               f"rim (max {self.MAX_WALL_TILT_DEG:g} deg there)")
-            side = max(FINGERTIP_BELOW_TCP_M, below_rim - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
-            mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
-            my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
-        return sb.contains_with_margin(x, y, mx, my)
+        is added to the margins (the reaches are for a vertical tool); more than MAX_WALL_TILT_DEG is refused.
+
+        Height-aware walls: the bin's walls slope OUT going up (floor.json source_bin.walls, touch_off.py rim), so
+        each part of the tool is held against the walls AT ITS OWN HEIGHT, the lowest point it reaches, and a part
+        counts when that lowest point, the tilt's dip included, is under the rim + 5 mm (see _bin_wall_clearance).
+        Without usable measured walls this is the floor-level box at every height, exactly as before (parts counted
+        by their height along the tool axis)."""
+        ok, _margin, reason = self._bin_wall_clearance(x, y, z, opening_mm=opening_mm, quat=quat, color=color)
+        return ok, reason
 
     MAX_WALL_TILT_DEG = 10.0   # the tool's tilt from straight down when any of it is under the source bin's rim.
-                               # Not 20: the tilt margin shifts the parts sideways but doesn't count parts that
-                               # dip under the rim; above ~13 deg accepted poses put the 2F-140's outer fingers
-                               # past the wall (final safety check of d7dade1). touch_off.py pose saves <= 10 deg.
+                               # Not 20: the floor-box check (no measured walls) shifts the parts sideways but doesn't
+                               # count parts that dip under the rim; above ~13 deg accepted poses put the 2F-140's
+                               # outer fingers past the wall (final safety check of d7dade1). The height-aware check
+                               # counts the dip (wall_check_levels) but keeps this limit. touch_off.py pose saves <= 10.
 
     def _wall_clearance_margin_m(
         self,
@@ -2858,34 +2963,131 @@ class FallbackPolicyRunner:
         quat: Sequence[float] | None = None,
         color: str | None = None,
     ) -> tuple[bool, float, str]:
-        """Return (ok, min_wall_margin_m, reason) using the exact `check_bin_wall_clearance` geometry."""
-        ok, reason = self.check_bin_wall_clearance(x, y, z, opening_mm=opening_mm, quat=quat, color=color)
+        """Return (ok, min_wall_margin_m, reason) using the exact `check_bin_wall_clearance` geometry (the same
+        _bin_wall_clearance call: the same accept/refuse). margin: -1.0 when refused, inf without a source bin or with
+        the fingertips over the rim, else the least slack (m) of any tool part to any wall at that part's height."""
+        return self._bin_wall_clearance(x, y, z, opening_mm=opening_mm, quat=quat, color=color)
+
+    def _bin_wall_height_ref(self) -> tuple[float, float] | None:
+        """(bin floor z, rim height above it) that the height-aware wall check measures part heights from, or None:
+        keep the floor-level box. None unless the walls' slopes were parsed (source_bin.walls), the bin floor and the
+        rim top are measured, and the walls were measured with this bin floor and this fingertip length. The floor z
+        is the HIGHEST the bin floor plane gets over the inner floor box (heights come out lower: walls less far out).
+        """
         sb = self.floor.source_bin
-        if not ok or sb is None:
-            return ok, (-1.0 if not ok else float("inf")), reason
+        if sb is None or sb.wall_slopes is None or not sb.has_wall_top_z or not self.floor.has_bin_floor:
+            return None
+        if sb.fingertip_from_tool0_m is None or abs(sb.fingertip_from_tool0_m - _tool.FINGERTIP_FROM_TOOL0_M) > 1e-6:
+            return None
+        if (sb.bin_floor_measured is not None and self.floor.bin_floor_measured is not None
+                and sb.bin_floor_measured != self.floor.bin_floor_measured):
+            return None                                  # the bin floor was measured again after rim
+        if sb.measured is not None and self.floor.bin_floor_measured is not None:
+            cmp_ts = _compare_measured_timestamps(sb.measured, self.floor.bin_floor_measured)
+            if cmp_ts is not None and cmp_ts < 0:
+                return None                              # rim older than the bin floor (as _require_live_calibration)
+        floor_z = max(self.floor.z_at(bx, by) for bx in (sb.x_min, sb.x_max) for by in (sb.y_min, sb.y_max))
+        rim_h = float(sb.wall_top_z_m) - floor_z
+        if not (math.isfinite(floor_z) and math.isfinite(rim_h)) or rim_h <= 0.0:
+            return None
+        return floor_z, rim_h
+
+    def _bin_wall_clearance(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        opening_mm: float | None = None,
+        quat: Sequence[float] | None = None,
+        color: str | None = None,
+    ) -> tuple[bool, float, str]:
+        """(ok, min margin m, reason): THE bin wall check (check_bin_wall_clearance and _wall_clearance_margin_m).
+
+        The tool is cut at its parts' lowest points (forgis.tool.TOOL_PARTS) that are under the rim + 5 mm, a part
+        counting by its LOWEST point with the tilt's dip (wall_check_levels: tilted, the 2F-140's outer fingers dip
+        under the rim on their low side while their bottom along the axis is still over it). Each level, from its
+        bottom b up to the next level (the topmost: up to the rim + 5 mm, or its whole band when it only dips under),
+        reaches as far as everything lower than its top (forgis.tool.reach_below_m, as gripper_wall_clearance_m: half
+        the opening + reach + finger_pad_margin_m along the closing direction, reach + margin across it, plus the tilt's
+        side offset: the tool axis' sideways shift over the highest point that can be under the rim). It must fit
+        inside the inner floor box (x_min..y_max) moved OUT on each wall by how far that wall slopes out at the
+        level's LOWEST point (BinFootprint.wall_out_m: tan(draft) * its height above the bin floor, at most the
+        wall's lowest touch height; the wall only moves out going up, so a part's lowest point binds). That lowest
+        point is taken low: tool_dip_above_tips_m (b * cos(tilt) above the closed tips minus the level's whole reach
+        * sin(tilt)), minus the tips' FINGERTIP_UNCERTAINTY_M, over the highest point of the bin floor. Without usable
+        measured walls (_bin_wall_height_ref None) there is one level with the whole tool against the floor-level
+        box: exactly the old check (parts counted by their bottom along the axis, no dip; no slope credited either)."""
+        sb = self.floor.source_bin
+        if sb is None:
+            return True, float("inf"), "no source_bin bounds in floor.json (workspace box only)"
         if quat is not None:
             R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
             tips_z = float(z) + FINGERTIP_BELOW_TCP_M * float(R[2, 2])
         else:
             R, tips_z = None, float(z) - FINGERTIP_BELOW_TCP_M
         if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
-            return True, float("inf"), reason
+            return True, float("inf"), "fingertips above bin wall top"
         below_rim = sb.wall_top_z_m + 0.005 - tips_z
-        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
-        if R is None:
-            mx = my = max(along, across)
-        else:
+        tilt = 0.0
+        if R is not None:
             tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2])))))
-            side = max(FINGERTIP_BELOW_TCP_M, below_rim - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
-            mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
-            my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
-        margin = min(
-            float(x) - (sb.x_min + mx),
-            (sb.x_max - mx) - float(x),
-            float(y) - (sb.y_min + my),
-            (sb.y_max - my) - float(y),
-        )
-        return True, margin, reason
+            if tilt > self.MAX_WALL_TILT_DEG:
+                return False, -1.0, (f"tool tilted {tilt:.1f} deg from straight down with the fingertips under the "
+                                     f"bin's rim (max {self.MAX_WALL_TILT_DEG:g} deg there)")
+        ref = self._bin_wall_height_ref()
+        open_half_m = 0.5 * (self.preopen_actual_mm(color) if opening_mm is None else float(opening_mm)) / 1000.0
+        sin_t, cos_t = math.sin(math.radians(tilt)), math.cos(math.radians(tilt))
+        if ref is None:
+            levels, last_top, extent = [0.0], below_rim, below_rim   # the old check: the whole tool, one level
+        else:
+            if not (math.isfinite(below_rim) and math.isfinite(open_half_m)):
+                return False, -1.0, (f"bin wall check: fingertips z {tips_z!r} m / opening {2000 * open_half_m!r} mm "
+                                     "not finite")
+            levels, last_top, extent = wall_check_levels(below_rim, open_half_m, sin_t, cos_t)
+        side = 0.0                                 # the tool axis' sideways offset from the TCP over that height
+        if R is not None:
+            side = max(FINGERTIP_BELOW_TCP_M, extent - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
+        least = float("inf")                       # the least slack over every level and wall (when all fit)
+        fail: tuple[float, str] | None = None      # (worst slack, reason) of the level that misses by the most
+        for i, bottom in enumerate(levels):
+            top = levels[i + 1] if i + 1 < len(levels) else last_top
+            along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=top, color=color)
+            if R is None:
+                mx = my = max(along, across)
+            else:
+                mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
+                my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
+            out = (0.0, 0.0, 0.0, 0.0)
+            where = ""
+            if ref is not None:
+                floor_z, rim_h = ref
+                dip_h = tool_dip_above_tips_m(bottom, top, open_half_m, sin_t, cos_t)
+                low_z = tips_z + dip_h - _tool.FINGERTIP_UNCERTAINTY_M
+                h_floor = low_z - floor_z
+                out = tuple(sb.wall_out_m(w, h_floor, rim_h) for w in BIN_WALL_NAMES)
+                names = "/".join(p[3] for p in _tool.TOOL_PARTS if abs(float(p[0]) - bottom) < 1e-12)
+                dips = ", tilted under the rim" if bottom >= below_rim > dip_h else ""
+                where = (f" at the {names} ({bottom * 1000:.0f} mm above the tips{dips}, ~{h_floor * 1000:.0f} mm "
+                         f"above the bin floor: walls {min(out) * 1000:.1f}-{max(out) * 1000:.1f} mm further out than "
+                         f"at the floor)")
+            lo_x, hi_x = (sb.x_min - out[0]) + mx, (sb.x_max + out[1]) - mx
+            lo_y, hi_y = (sb.y_min - out[2]) + my, (sb.y_max + out[3]) - my
+            slacks = (float(x) - lo_x, hi_x - float(x), float(y) - lo_y, hi_y - float(y))
+            bad = [sl for sl in slacks if not sl >= 0.0]          # (NaN counts as bad)
+            if not bad:
+                least = min(least, min(slacks))
+                continue
+            worst_here = min(sl if math.isfinite(sl) else -float("inf") for sl in bad)
+            if not (slacks[0] >= 0.0 and slacks[1] >= 0.0):      # x first, as BinFootprint.contains_with_margin
+                why = f"x={float(x):.3f} m violates bin wall clearance [{lo_x:.3f}, {hi_x:.3f}]"
+            else:
+                why = f"y={float(y):.3f} m violates bin wall clearance [{lo_y:.3f}, {hi_y:.3f}]"
+            if fail is None or worst_here < fail[0]:
+                fail = (worst_here, why + where)
+        if fail is not None:
+            return False, -1.0, fail[1]
+        return True, least, "inside bin with wall clearance"
 
     def check_wrist3_cable_guard(
         self,

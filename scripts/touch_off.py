@@ -66,9 +66,10 @@ DEFAULT_WIDTHS_M = [0.0148, 0.030, 0.045, 0.060, 0.075, 0.090, 0.110, 0.1384]
 # mm at the top, so the contact point moves with the height) and their width across is unmeasured. Instead the closed
 # gripper's rigid aluminium finger block (its flat outer face 36-40 mm from the tool axis along the closing direction,
 # tool x, in the ruler photos; from 68 to 78 mm above the pink tips) goes against the wall: the fingers close TOWARD
-# the wall. Nothing lower sticks out further that way. The 2F-140's outer fingers higher up do (54-64 mm out, from ~80
-# mm above the tips in the photos): if they are under the rim too they touch first and the wall comes out further IN
-# (safe, the picker loses room), so rim prints a window of fingertip heights that keeps them over it.
+# the wall. Nothing lower sticks out further that way. The 2F-140's outer fingers higher up do (~58 mm beyond the pink
+# tip's inner face, measured 2026-12-13: tool.OUTER_FINGERS_FROM_AXIS_M; from ~80 mm above the tips): if they are under
+# the rim too they touch first and the wall comes out further IN (safe, the picker loses room), so rim prints a window
+# of fingertip heights that keeps them over it.
 # CONTACT_MM: the touching part's size, mm, along tool x and across tool y, each a LOWER bound (the safe side: the
 # axis is at least that far from the wall; a bigger real part only puts the wall further in): along, 2 x
 # tool.FINGER_BLOCK_OUTER_MIN_M (35 mm, under the photos' 36-40; NOT the 2F-140 CAD's 44.4 mm, which is its inner
@@ -524,8 +525,10 @@ def footprint_checks(fp: dict, floor: dict) -> tuple[list[str], list[str]]:
         warns.append(f"wall(s) {', '.join(low)} touched with the fingertips so low that the 2F-140's outer fingers "
                      f"({tool.OUTER_FINGERS_FROM_AXIS_M * 1000:.0f} mm out, from "
                      f"{tool.OUTER_FINGERS_ABOVE_TIPS_M * 1000:.0f} mm above the tips) were under the rim: they may "
-                     f"have touched first, so these walls come out up to ~30 mm too far in (safe, the picker loses "
-                     f"room). The window is {lo * 1000:.0f}-{hi * 1000:.0f} mm above the floor (aim for the top)")
+                     f"have touched first, so these walls come out up to "
+                     f"~{(tool.OUTER_FINGERS_FROM_AXIS_M - tool.FINGER_BLOCK_OUTER_MIN_M) * 1000:.0f} mm too far in "
+                     f"(safe, the picker loses room). The window is {lo * 1000:.0f}-{hi * 1000:.0f} mm above the "
+                     f"floor (aim for the top)")
     if any(t["tilt_deg"] > TILT_WARN_DEG for t in touches):
         warns.append(f"a wall touch had the tool tilted > {TILT_WARN_DEG:g} deg: up to a few mm off")
     side = [k for k, w in fp["walls"].items() if any(t.get("side_to_wall") for t in w["touches"])]
