@@ -190,5 +190,47 @@ def test_lowered_close_up_outside_the_zone_goes_straight(monkeypatch):
                                   ["--mode", "empty"]])
 def test_refused_before_connecting(monkeypatch, argv):
     monkeypatch.setattr(pb.sys, "argv", ["pickrim_bench.py", *argv])
-    monkeypatch.delenv("CELL_HOST", raising=False)
+    _no_real_cell(monkeypatch, lambda *a, **k: pytest.fail("main connected to a cell"))
     assert pb.main() == 1
+
+
+def _no_real_cell(monkeypatch, cell_factory):
+    """main() never reads .env nor builds a real cell_api.Cell here."""
+    monkeypatch.setattr(pb, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "cell_api", SimpleNamespace(Cell=cell_factory))
+    for k in ("CELL_HOST", "CELL_TOKEN", "CELL_PORT"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_repeat_reports_a_halt_before_cam1(monkeypatch, capsys):
+    """--repeat N: a cycle that ends 'cam1' while the cell is halted reports the halt, not 'move them by hand'."""
+    class Runner:
+        def __init__(self, **kw):
+            self.floor = SimpleNamespace(source_bin=SB, z_at=lambda x, y: FLOOR_Z)
+            self.check_bin_wall_clearance = lambda *a, **k: (True, "")
+            self.finger_pad_margin_m = 0.005
+
+        def safe_release_z_m(self, *a):
+            return 0.2
+
+        def _require_live_calibration(self):
+            return None
+
+    cell = SimpleNamespace(halted="protective stop", start_watch=lambda: None, stop_once=lambda: "stopped",
+                           state=lambda: {"mode": "ready"}, jog_status=lambda: {"on": False})
+    _no_real_cell(monkeypatch, lambda *a, **k: object())
+    monkeypatch.setenv("CELL_HOST", "stub")
+    monkeypatch.setenv("CELL_TOKEN", "stub")
+    monkeypatch.setenv("FORGIS_DEFECT_MODEL", "")
+    monkeypatch.setattr(pb, "ResilientCell", lambda *a, **k: cell)
+    monkeypatch.setattr(pb, "FallbackPolicyRunner", Runner)
+    monkeypatch.setattr(pb, "kit_cycle", lambda *a, **k: "cam1")
+    for g in ("AUTO", "RIM_WALL", "GRIP", "SQUEEZE_MM", "GRIP_FORCE_N", "KIT_MARGIN", "SQUEEZE_SHORT_MM",
+              "GRIP_FORCE_SHORT_N", "USE_FASTSAM", "CAM1_WALL_M", "GRASP_LOWER_M", "OUTER_REACH_M"):
+        monkeypatch.setattr(pb, g, getattr(pb, g))
+    for k, v in pb.CAM1.items():
+        monkeypatch.setitem(pb.CAM1, k, v)
+    monkeypatch.setattr(pb.sys, "argv", ["pickrim_bench.py", "--mode", "kit", "--repeat", "2", "--inspector-model", ""])
+    assert pb.main() == 1
+    out = capsys.readouterr().out
+    assert "aborted (protective stop)" in out and "DONE:" not in out

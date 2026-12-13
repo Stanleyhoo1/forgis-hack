@@ -2718,7 +2718,9 @@ def capture_block(cell, runner, stop, args) -> bool:
     """Labelled inspector shots of ONE known block (--label colour_good|defect_id_open|closed, e.g. blue_good_2_open),
     lying anywhere in the bin as the only block of its colour, or the one nearest the middle: hover shots at the usual
     height, raised 20 mm (as near a wall) and 12 mm off-centre both ways, saved as the inspector's 0.65 centre crop
-    (the training format of tests/data/blocks_real) into data/inspector/live/."""
+    (the training format of tests/data/blocks_real) into data/inspector/live/. labels.jsonl's offset_m z is the height
+    the shot was taken at over the usual hover (mm-rounded): it includes any raise to clear a wall, so it can differ
+    from dz_requested_m."""
     import re as _re
     from forgis.inspector import center_crop_jpeg
     m = _re.fullmatch(r"(blue|black|beige)_(good|defect)_(\d+)_(open|closed)", args.label or "")
@@ -2768,7 +2770,7 @@ def capture_block(cell, runner, stop, args) -> bool:
         with open(out_dir / "labels.jsonl", "a") as f:
             f.write(json.dumps({"file": f"{stamp}_{args.label}.jpg", "label": args.label, "camera": "cam2",
                                 "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "tcp_pose": list(st["tcp_pose"]),
-                                "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, dz_actual],
+                                "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, round(dz_actual, 3)],
                                 "dz_requested_m": dz}) + "\n")
         saved += 1
     print(f"   saved {saved} shots to {out_dir}")
@@ -3113,7 +3115,7 @@ def main() -> int:
     global RIM_WALL
     RIM_WALL = args.rim_wall
     if not math.isfinite(args.cam1_wall) or args.cam1_wall < 0:
-        print("not moving: --cam1-wall must be >= 0 (0 turns cam1's keep-out off)")
+        print("not moving: --cam1-wall must be a finite number >= 0 (0 turns cam1's keep-out off)")
         return 1
     if args.cam1_wall > 0 and args.mode in ("empty", "block", "pick"):
         print(f"not moving: --mode {args.mode} (the tilt flip) puts the upper arm in cam1's keep-out margin; "
