@@ -49,3 +49,14 @@ def test_a_block_far_away_is_not_touching():
 def test_a_neighbour_half_out_of_the_photo_still_counts():
     edge = _rect(322, 220, 640, 280)  # a long blob running off the photo: big enough
     assert pb.touching_neighbours(OWN, [OWN, edge]) == (1, 0)
+
+
+def test_a_wall_or_shadow_segment_is_not_a_neighbour():
+    """antigravity's replay (12-13): black 2's 'neighbour' was a dark wall/shadow segment 4.75-9.33x the block's area."""
+    wall = _rect(0, 290, 640, 400)  # 640 x 110 px along its edge: ~6.5x the block (120 x 90)
+    assert pb.touching_neighbours(OWN, [OWN, wall]) == (0, 1)
+
+
+def test_two_merged_touching_blocks_still_count():
+    pair = _rect(322, 200, 560, 290)  # 238 x 90 px: ~2x the block
+    assert pb.touching_neighbours(OWN, [OWN, pair]) == (1, 0)

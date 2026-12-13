@@ -926,12 +926,15 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
             p["touching_any"] = True
             print("   it touches another block in the close-up")
         elif small:
-            print(f"   {small} small block-coloured piece(s) touch it in the close-up (its shadow or a broken-off bit; "
-                  f"< {TOUCH_MIN_FRAC:.0%} of a block): not a neighbour")
+            print(f"   {small} block-coloured segment(s) touch it in the close-up that aren't block-sized (a shadow, a "
+                  f"broken-off bit, the wall: < {TOUCH_MIN_FRAC:.0%} or > {TOUCH_MAX_FRAC:.0f}x a block): not a neighbour")
     return p
 
 
 TOUCH_MIN_FRAC = 0.4  # a touching segment counts as a neighbouring BLOCK only at >= this share of the block's area
+TOUCH_MAX_FRAC = 3.0  # ... and at most this many times it: bigger is the bin's wall / its shadow, not a block (antigravity's
+                      # replay, 12-13: black 2's 'neighbour' in 4/4 close-ups was a dark wall/shadow segment of 4.75-9.33x
+                      # the block's area; two touching blocks merged into one segment are ~2x)
 
 
 def touching_neighbours(own, masks) -> tuple[int, int]:
@@ -949,7 +952,9 @@ def touching_neighbours(own, masks) -> tuple[int, int]:
             continue
         if int((grown & cm_ & ~own).sum()) < 40:
             continue
-        if n >= TOUCH_MIN_FRAC * area:
+        if n > TOUCH_MAX_FRAC * area:
+            small += 1  # a wall / shadow segment: logged with the small ones, never a neighbour
+        elif n >= TOUCH_MIN_FRAC * area:
             big += 1
         else:
             small += 1
