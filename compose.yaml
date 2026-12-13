@@ -14,6 +14,7 @@ services:
       CELL_PORT: ${CELL_PORT:-5560}
       CELL_TOKEN: ${CELL_TOKEN:-}
       GROOT_API_TOKEN: ${GROOT_API_TOKEN:-}
+      FORGIS_FENCE_KEEP_OUT: ${FORGIS_FENCE_KEEP_OUT:-}
     # The console can start the arm and has no login: by default only this laptop can open it.
     # UI_BIND=0.0.0.0 shares it on the network (e.g. a second laptop driving the projector).
     ports:

@@ -9,11 +9,13 @@ backoff; nothing here ever holds a lock across a cell call.
 from __future__ import annotations
 
 import math
+import secrets
 import threading
 import time
 from collections import deque
 
-from forgis.monitor import kinematics
+from forgis.monitor import kinematics, watch
+from forgis.monitor.logbook import LogBook
 
 TEMP_WARM_C = 45.0
 TEMP_HOT_C = 60.0
@@ -40,15 +42,28 @@ class CellHub:
     def __init__(self, state_cell, image_cell=None, control_cell=None,
                  state_hz: float = 10.0, gripper_hz: float = 2.0,
                  cam_fps: float = 1.0, allow_motion: bool = False,
-                 cams=CAMS):
+                 deadman_s: float = 2.0, cams=CAMS,
+                 log_dir=None, log_prefix="cell_monitor",
+                 frame_client=None, frame_server_fallback_interval_s: float = 2.0):
         self.state_cell = state_cell
         self.image_cell = image_cell or state_cell
         self.control_cell = control_cell or state_cell
+        self.frame_client = frame_client
+        self.frame_server_fallback_interval_s = float(frame_server_fallback_interval_s)
+        self.logs = LogBook(log_dir=log_dir, file_prefix=log_prefix)
+        self._w_cell = watch.ReachWatch("cell")
+        self._w_grip_reach = watch.ReachWatch("gripper")
+        self._w_state = watch.StateWatch()
+        self._w_grip = watch.GripperWatch()
+        self._w_cam = {c: watch.CamWatch(c) for c in cams}
         self.state_hz = state_hz
         self.gripper_hz = gripper_hz
         self.cam_fps = cam_fps
         self.allow_motion = allow_motion
+        self.deadman_s = deadman_s
         self.cams = tuple(cams)
+        self.cam_lease_s = max(2.5, 2.5 / cam_fps)
+        self._boot_id = secrets.token_urlsafe(6)
 
         self._cond = threading.Condition()
         self._version = 0
@@ -65,23 +80,35 @@ class CellHub:
         self._history = deque(maxlen=int(HISTORY_S * HISTORY_HZ))
         self._last_hist = 0.0
 
-        self._cam_subs = {c: 0 for c in self.cams}
+        self._cam_viewers = {c: {} for c in self.cams}   # viewer_id -> last poll (monotonic)
         self._cam_pause = False
         self._cam_lock = threading.Lock()
-        self._cam_cond = {c: threading.Condition() for c in self.cams}
         self._cam_frame = {c: None for c in self.cams}     # jpeg bytes
-        self._cam_meta = {c: {"last_t": None, "error": None, "seq": 0} for c in self.cams}
+        self._cam_meta = {c: {"last_t": None, "error": None, "seq": 0, "source": None} for c in self.cams}
+        self._fs_warn_t = {c: None for c in self.cams}
+        self._fs_last_fallback_t = {c: None for c in self.cams}
+        self._overlay_cache_lock = threading.Lock()
+        self._overlay_render_locks = {c: threading.Lock() for c in self.cams}
+        self._overlay_cache: dict[tuple[str, str], tuple[str, bytes]] = {}
 
         self._busy_lock = threading.Lock()
+        self._action_lock = self._busy_lock
         self._busy = False
         self._last_action = None
         self._stop_seq = 0            # bumped by every STOP: ends a running action
+        self._running_action = None   # name of the action in flight (plain attribute, no lock)
+        self._action_start = None     # monotonic time it started
+        self._last_stop = None        # {"t", "reason", "results"} of the last STOP
+        self._clients = 0             # connected dashboard (SSE) clients
+        self._deadman_fired = None    # action-start stamp the deadman already stopped
+        self._fake_pause_after_cycle = False
 
     # ---------- lifecycle
     def start(self):
         for target, name in (
             (self._state_loop, "state-poller"),
             (self._gripper_loop, "gripper-poller"),
+            (self._deadman_loop, "deadman"),
         ) + tuple((lambda c=c: self._cam_loop(c), f"cam-{c}") for c in self.cams):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -89,10 +116,11 @@ class CellHub:
 
     def close(self):
         self._stop.set()
-        with self._cam_lock:
-            for c in self.cams:
-                with self._cam_cond[c]:
-                    self._cam_cond[c].notify_all()
+        if self.frame_client is not None and hasattr(self.frame_client, "close"):
+            try:
+                self.frame_client.close()
+            except Exception:  # noqa: BLE001
+                pass
         with self._cond:
             self._cond.notify_all()
 
@@ -114,9 +142,11 @@ class CellHub:
                 self._state = st
                 self._record_history(st)
                 self._publish()
+                self._log(self._w_cell.ok() + self._w_state.feed(st))
                 backoff = 0.5
             except Exception as e:  # noqa: BLE001 - any cell error -> unreachable
                 self._publish(unreachable=str(e))
+                self._log(self._w_cell.error(str(e), backoff))
                 time.sleep(backoff)
                 backoff = min(5.0, backoff * 2)
                 continue
@@ -128,42 +158,101 @@ class CellHub:
         backoff = 0.5
         while not self._stop.is_set():
             try:
-                self._gripper = self.state_cell.gripper_state()
+                gs = self.state_cell.gripper_state()
+                self._gripper = gs
                 self._gripper_err = None
+                self._log(self._w_grip_reach.ok() + self._w_grip.feed(gs))
                 backoff = 0.5
             except Exception as e:  # noqa: BLE001
                 self._gripper_err = str(e)
+                self._log(self._w_grip_reach.error(str(e), backoff))
                 time.sleep(backoff)
                 backoff = min(5.0, backoff * 2)
                 continue
             self._stop.wait(1.0 / max(0.1, self.gripper_hz))
 
+    def _cam_active(self, cam):
+        with self._cam_lock:
+            self._prune_viewers(cam)
+            return bool(self._cam_viewers[cam]) and not self._cam_pause
+
+    def _prune_viewers(self, cam):
+        # drop viewer leases older than cam_lease_s (call under _cam_lock)
+        cutoff = time.monotonic() - self.cam_lease_s
+        v = self._cam_viewers[cam]
+        for vid in [vid for vid, t in v.items() if t < cutoff]:
+            del v[vid]
+
     def _cam_loop(self, cam):
         period = 1.0 / max(0.05, self.cam_fps)
         next_t = 0.0                  # earliest start of the next image() call
         while not self._stop.is_set():
-            with self._cam_lock:
-                active = self._cam_subs[cam] > 0 and not self._cam_pause
-            if not active:
+            if not self._cam_active(cam):
                 time.sleep(0.1)
                 continue
             t0 = time.monotonic()
-            if t0 < next_t:           # fps cap, re-checking subscribers every 0.25 s
+            if t0 < next_t:           # fps cap, re-checking viewers every 0.25 s
                 time.sleep(min(next_t - t0, 0.25))
                 continue
             next_t = t0 + period
             try:
-                data = self.image_cell.image(cam)
+                source = "cell"
+                if self.frame_client is not None:
+                    try:
+                        data = self.frame_client.image(cam)
+                        source = "frame_server"
+                    except Exception as fe:  # noqa: BLE001 - throttled fallback to image_cell (L2)
+                        now_m = time.monotonic()
+                        if self._fs_warn_t[cam] is None or (now_m - self._fs_warn_t[cam]) >= 15.0:
+                            self._fs_warn_t[cam] = now_m
+                            self.logs.add("warn", cam, f"frame server fallback to cell.image(): {fe}")
+                        if (self._fs_last_fallback_t[cam] is not None
+                                and (now_m - self._fs_last_fallback_t[cam]) < self.frame_server_fallback_interval_s):
+                            self._cam_meta[cam]["error"] = str(fe)
+                            continue
+                        self._fs_last_fallback_t[cam] = now_m
+                        data = self.image_cell.image(cam)
+                else:
+                    data = self.image_cell.image(cam)
+                dt_s = time.monotonic() - t0
                 meta = self._cam_meta[cam]
                 meta["last_t"] = time.time()
                 meta["error"] = None
-                with self._cam_cond[cam]:
-                    self._cam_frame[cam] = data
-                    meta["seq"] += 1
-                    self._cam_cond[cam].notify_all()
+                meta["source"] = source
+                self._cam_frame[cam] = data
+                meta["seq"] += 1
+                self._log(self._w_cam[cam].ok(dt_s, data))
             except Exception as e:  # noqa: BLE001
                 self._cam_meta[cam]["error"] = str(e)
+                self._log(self._w_cam[cam].error(str(e)))
                 time.sleep(0.5)
+
+    def _deadman_loop(self):
+        # an action with no dashboard connected gets stopped after deadman_s;
+        # makes no cell calls except via hub.stop()
+        zero_since = None
+        while not self._stop.is_set():
+            if self._busy and self._clients <= 0:
+                start = self._action_start
+                if zero_since is None:
+                    # first tick with zero clients; if no client was ever
+                    # connected that's ~the action's start, so the countdown
+                    # covers its whole run
+                    zero_since = time.monotonic()
+                if (time.monotonic() - zero_since > self.deadman_s
+                        and self._deadman_fired != start):
+                    self._deadman_fired = start
+                    try:
+                        act = self._running_action or "action"
+                        res = self.stop(reason="deadman: no dashboard connected")
+                        self.logs.add("error", "stop",
+                                      f"deadman: no dashboard for {self.deadman_s} s during "
+                                      f"{act}: STOP sent -> {res.get('stop')!r}")
+                    except Exception:
+                        pass
+            else:
+                zero_since = None
+            self._stop.wait(0.1)
 
     # ---------- snapshot
     def _record_history(self, st):
@@ -256,21 +345,26 @@ class CellHub:
         for c in self.cams:
             m = self._cam_meta[c]
             with self._cam_lock:
-                subs = self._cam_subs[c]
+                self._prune_viewers(c)
+                subs = len(self._cam_viewers[c])
             cam_meta[c] = {
                 "last_t": m["last_t"],
                 "age_s": (time.time() - m["last_t"]) if m["last_t"] else None,
                 "subscribers": subs,
                 "error": m["error"],
                 "paused": self._cam_pause,
+                "source": m.get("source"),
             }
         with self._busy_lock:
             busy, last = self._busy, self._last_action
+        from forgis.monitor import controls
+        run_status = controls.read_run_status()
         return to_jsonable({
             "t": time.time(),
             "reachable": unreachable is None,
             "unreachable_reason": unreachable,
             "allow_motion": self.allow_motion,
+            "poses": list(controls.valid_poses()),
             "state": st,
             "gripper": self._gripper,
             "gripper_error": self._gripper_err,
@@ -278,7 +372,14 @@ class CellHub:
             "staleness": {"age_s": age, "since_ok_s": since_ok,
                           "stale_s": stale_s, "stale": stale_s > STALE_S},
             "cameras": cam_meta,
+            "cam_fps": self.cam_fps,
+            "clients": self._clients,
             "motion": {"busy": busy, "last": last},
+            "last_stop": self._last_stop,
+            "run_status": run_status,
+            "pause_after_cycle": controls.read_pause_state(
+                self.control_cell, fake_paused=self._fake_pause_after_cycle, run_status=run_status
+            ),
         })
 
     # ---------- browser-facing API
@@ -303,39 +404,118 @@ class CellHub:
             return dict(self._snapshot), self._version
 
     # cameras
-    def cam_subscribe(self, cam):
+    def cam_poll(self, cam, viewer):
+        # a browser's short poll: refresh its lease, return (jpeg, etag, age_s);
+        # (None, None, None) when no frame exists yet
         if cam not in self.cams:
             raise KeyError(cam)
         with self._cam_lock:
-            self._cam_subs[cam] += 1
+            self._cam_viewers[cam][viewer] = time.monotonic()
+            self._prune_viewers(cam)
+        meta = self._cam_meta[cam]
+        if not meta["seq"] or self._cam_frame[cam] is None:
+            return None, None, None
+        etag = '"%s-%s"' % (self._boot_id, meta["seq"])
+        age = (time.time() - meta["last_t"]) if meta["last_t"] else None
+        return self._cam_frame[cam], etag, age
 
-    def cam_unsubscribe(self, cam):
+    def cam_poll_overlay(self, cam, viewer, overlay: str = "detect", if_none_match: str | None = None):
+        """Per-frame cached read-only overlay poll: renders AT MOST ONCE per (cam, raw_etag)."""
+        raw_data, raw_etag, age = self.cam_poll(cam, viewer)
+        if raw_data is None or raw_etag is None:
+            return None, None, None, False
+        ov_etag = (raw_etag[:-1] + f'-{overlay}"') if raw_etag.endswith('"') else f"{raw_etag}-{overlay}"
+        if if_none_match and if_none_match == ov_etag:
+            return None, ov_etag, age, True
+        cache_key = (cam, overlay)
+        with self._overlay_cache_lock:
+            cached = self._overlay_cache.get(cache_key)
+            if cached is not None and cached[0] == raw_etag:
+                return cached[1], ov_etag, age, False
+        with self._overlay_render_locks[cam]:
+            with self._overlay_cache_lock:
+                cached = self._overlay_cache.get(cache_key)
+                if cached is not None and cached[0] == raw_etag:
+                    return cached[1], ov_etag, age, False
+            from forgis.monitor.overlay import render_detect_overlay
+            rendered = render_detect_overlay(raw_data)
+            with self._overlay_cache_lock:
+                self._overlay_cache[cache_key] = (raw_etag, rendered)
+        return rendered, ov_etag, age, False
+
+    def _log(self, entries):
+        for level, source, msg in entries:
+            try:
+                self.logs.add(level, source, msg)
+            except ValueError:
+                pass
+
+    def client_connected(self, tab=None):
         with self._cam_lock:
-            self._cam_subs[cam] = max(0, self._cam_subs[cam] - 1)
+            self._clients += 1
+            n = self._clients
+        self.logs.add("info", "client", f"tab {str(tab or '?')[:6]} connected ({n} tabs open)")
 
-    def cam_wait_frame(self, cam, seq: int, timeout: float = 30.0):
-        """Return (jpeg, seq) once a newer frame exists."""
-        end = time.monotonic() + timeout
-        with self._cam_cond[cam]:
-            while self._cam_meta[cam]["seq"] == seq and not self._stop.is_set():
-                left = end - time.monotonic()
-                if left <= 0:
-                    return None, seq
-                self._cam_cond[cam].wait(min(left, 1.0))
-            return self._cam_frame[cam], self._cam_meta[cam]["seq"]
+    def client_disconnected(self, tab=None):
+        with self._cam_lock:
+            self._clients = max(0, self._clients - 1)
+            n = self._clients
+        self.logs.add("info", "client", f"tab {str(tab or '?')[:6]} disconnected ({n} tabs open)")
 
     def set_cam_pause(self, paused: bool):
         with self._cam_lock:
             self._cam_pause = bool(paused)
 
     # ---------- control (implementation in controls.py)
-    def stop(self):
-        """STOP: control_cell.stop() first, then servo/gripper stops, best effort."""
+    def stop(self, reason="button", trigger=None, tab=None, ip=None, t_start=None):
+        """STOP: control_cell.stop() first, then servo/gripper stops, best effort.
+        t_start: monotonic time the request was received, for the logged latency."""
         from forgis.monitor import controls
         self._stop_seq += 1   # a plain write, no lock: a running action sends nothing more
-        return controls.stop(self.control_cell)
+        # read plain attributes, no lock: STOP must never wait on anything
+        freedrive_off = ((self._state or {}).get("mode") == "freedrive"
+                         or self._running_action == "freedrive_on")
+        results = controls.stop(self.control_cell, freedrive_off=freedrive_off)
+        self._last_stop = {"t": time.time(), "reason": reason,
+                           "results": to_jsonable(results)}
+        if reason == "button":
+            ms = (time.monotonic() - t_start) * 1000 if t_start else None
+            fd = f" (freedrive_off -> {results.get('freedrive_off')!r})" if freedrive_off else ""
+            latch_note = f" [LATCH FAILED: {results['latch']}]" if results.get("latch") else ""
+            who = f" from tab {str(tab)[:6]}" + (f" [{ip}]" if ip else "") if tab else ""
+            lvl = ("error" if str(results.get("stop", "")).startswith("error") or results.get("latch")
+                   else "info")
+            try:
+                self.logs.add(lvl, "stop",
+                              f"STOP ({trigger or 'unknown'}){who}: stop -> {results.get('stop')!r}{fd}{latch_note}"
+                              + (f" in {ms:.1f} ms" if ms is not None else ""))
+            except ValueError:
+                pass
+        elif results.get("latch"):
+            try:
+                self.logs.add("error", "stop", f"STOP ({reason}) latch failed: {results['latch']}")
+            except ValueError:
+                pass
+        return results
 
-    def action(self, name: str) -> dict:
+    def action(self, name: str, tab=None, pose: str | None = None) -> dict:
         """Run a motion action in a worker thread (needs allow_motion)."""
         from forgis.monitor import controls
-        return controls.start_action(self, name)
+        return controls.start_action(self, name, tab=tab, pose=pose)
+
+    def set_pause_after_cycle(self, paused: bool, tab=None) -> dict:
+        """Toggle pause-after-cycle latch (refuses 409 when arming without a pause_supported runner)."""
+        from forgis.monitor import controls
+        res = controls.set_pause_after_cycle(self.control_cell, paused, run_status=controls.read_run_status())
+        who = f" by tab {str(tab)[:6]}" if tab else ""
+        if res.get("ok"):
+            self._fake_pause_after_cycle = bool(res.get("paused"))
+            state_s = "enabled" if res["paused"] else "cleared"
+            sim_s = " (fake)" if res.get("simulated") else ""
+            self.logs.add("info", "action", f"pause_after_cycle {state_s}{sim_s}{who}")
+            self._publish()
+        elif res.get("status") == 409:
+            self.logs.add("warn", "action", f"pause_after_cycle refused{who}: {res.get('error')}")
+        else:
+            self.logs.add("error", "action", f"pause_after_cycle failed: {res.get('error')}")
+        return res

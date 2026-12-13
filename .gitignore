@@ -27,3 +27,6 @@ data/
 team_key.json
 *team_key*.json
 episodes/
+
+# cell monitor run logs
+logs/
