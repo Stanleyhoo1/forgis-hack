@@ -345,3 +345,11 @@ def test_the_exit_stop_is_sent_once_without_waiting_for_the_cell():
     t0 = time.monotonic()
     assert rc.stop_once().startswith("not answered")
     assert time.monotonic() - t0 < 1.0
+
+
+def test_the_fake_monitors_stop_leaves_the_latch_alone(monkeypatch):
+    from forgis.monitor import controls
+    from forgis.monitor.fake_cell import FakeCell
+    monkeypatch.setattr(controls, "STOP_LATCH", pb.STOP_LATCH)
+    controls.stop(FakeCell())
+    assert not pb.STOP_LATCH.exists()

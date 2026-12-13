@@ -61,11 +61,12 @@ STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis"
 
 def stop(control_cell) -> dict:
     results = {}
-    try:  # a local file, before the stop: a bench between two moves sees it before it can send the next one
-        STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
-        STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
-    except OSError as e:
-        results["latch"] = f"error: {e}"
+    if not getattr(control_cell, "is_fake", False):  # a simulator's STOP must not end a live bench run
+        try:  # a local file, before the stop: a bench between two moves sees it before it can send the next one
+            STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
+            STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
+        except OSError as e:
+            results["latch"] = f"error: {e}"
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001

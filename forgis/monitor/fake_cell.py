@@ -38,6 +38,8 @@ GRIPPER_OPEN_M = 0.1384
 class FakeCell:
     """The monitor (and forgis.cell.go_home) use these method names."""
 
+    is_fake = True  # controls.stop() leaves the bench's STOP latch alone
+
     def __init__(self, host: str = "fake", token: str = "fake-token", port: int = 0,
                  timeout_s: float = 30.0, **_ignored):
         self.host, self.port = host, port
