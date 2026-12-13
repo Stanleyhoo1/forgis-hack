@@ -2084,13 +2084,15 @@ def _detect_inspected_block_in_bgr(
     *,
     crop_frac: float = 0.65,
     calib: FisheyeCalibration | None = None,
+    expected_color: str | None = None,
 ) -> tuple[BlockDetection | None, bool]:
     """Run the inspector's own block detector (`forgis.defect.find_block`) on the central crop of `bgr`.
 
     Uses the exact same `repair_torn_rows` + central `crop_frac` crop (0.65) as `CompositeInspector` and maps the
     detected centroid/bbox back to full-frame pixel coordinates so Stage 2 grasps the exact block that was inspected.
-    Falls back gracefully to `detect_blocks` on the same central crop when `forgis.defect` is not importable.
-    Returns `(detection_or_none, used_forgis_defect)`.
+    Forwards `expected_color` to `find_block` when supported by its signature (checked via `inspect.signature`, never
+    via blanket `except TypeError:`), and passes `target_color` in the `detect_blocks` fallback when `forgis.defect`
+    is not importable. Returns `(detection_or_none, used_forgis_defect)`.
     """
     if bgr is None or bgr.size == 0:
         return None, False
@@ -2103,6 +2105,7 @@ def _detect_inspected_block_in_bgr(
     else:
         cw, ch, x0, y0 = w, h, 0, 0
     crop = bgr_clean[y0 : y0 + ch, x0 : x0 + cw]
+    norm_exp = _normalize_block_color(expected_color) if expected_color else None
 
     find_block_fn = None
     try:
@@ -2115,8 +2118,22 @@ def _detect_inspected_block_in_bgr(
         find_block_fn = None
 
     if find_block_fn is not None:
+        accepts_expected = False
+        if norm_exp is not None:
+            import inspect as _inspect
+
+            try:
+                _params = _inspect.signature(find_block_fn).parameters
+                accepts_expected = any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values()
+                ) or (
+                    "expected_color" in _params
+                    and _params["expected_color"].kind != _inspect.Parameter.POSITIONAL_ONLY
+                )
+            except (TypeError, ValueError):
+                accepts_expected = False
         try:
-            blk = find_block_fn(crop)
+            blk = find_block_fn(crop, expected_color=norm_exp) if (norm_exp is not None and accepts_expected) else find_block_fn(crop)
         except Exception:
             return None, True
         if blk is None:
@@ -2176,7 +2193,7 @@ def _detect_inspected_block_in_bgr(
     # Graceful fallback when forgis.defect is unavailable: detect_blocks on the same central crop (y capped <= 0.68
     # to keep bottom Robotiq 2F-140 fingers excluded), picking the blob nearest optical centre within 0.35 * min(cw, ch).
     crop_roi = (x0 / float(w), y0 / float(h), (x0 + cw) / float(w), min(0.68, (y0 + ch) / float(h)))
-    dets = detect_blocks(bgr_clean, roi=crop_roi, calib=calib)
+    dets = detect_blocks(bgr_clean, roi=crop_roi, calib=calib, target_color=norm_exp)
     max_dist_px = 0.35 * min(cw, ch)
     near = [d for d in dets if math.hypot(d.u - w / 2.0, d.v - h / 2.0) <= max_dist_px]
     near.sort(key=lambda d: math.hypot(d.u - w / 2.0, d.v - h / 2.0))
@@ -7563,7 +7580,7 @@ class FallbackPolicyRunner:
                 return None
 
             inspected_det, used_defect = _detect_inspected_block_in_bgr(
-                bgr_insp, crop_frac=inspect_crop_frac, calib=self.calib
+                bgr_insp, crop_frac=inspect_crop_frac, calib=self.calib, expected_color=norm_expected
             )
             if inspected_det is None:
                 self._last_hover_acquire_error = "no block detected in inspected cam2 close-up (fail-closed)"
@@ -7670,7 +7687,9 @@ class FallbackPolicyRunner:
             best_same_d: float | None = None
             nearest_miss: float = min((d for d, _ in det_same_dists), default=float("inf"))
             if used_defect:
-                live_def, _ = _detect_inspected_block_in_bgr(bgr_live, crop_frac=inspect_crop_frac, calib=self.calib)
+                live_def, _ = _detect_inspected_block_in_bgr(
+                    bgr_live, crop_frac=inspect_crop_frac, calib=self.calib, expected_color=norm_expected
+                )
                 if live_def is not None:
                     lp_def = self.calib.pixel_to_plane_base(
                         live_def.u,

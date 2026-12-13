@@ -4901,6 +4901,116 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertEqual(buggy_s2_calls, 1, "must NOT catch internal TypeError and retry run_stage2")
         self.assertEqual(orch_bug_s2.snapshot()["stage"], Stage.ERROR.value)
 
+        # 11. #175 crowded-bin expected_color forwarding (compatibility with #159 defect-expected-color):
+        #     Closer black neighbour at u=320 (0 mm) + target blue block at u=270 (-25 mm, x=-0.225).
+        crowded_jpg = _make_jpg([(320, 240, 44, 44, BLACK), (270, 240, 44, 44, BLUE)])
+
+        # 11a. find_block supporting expected_color receives expected_color="blue" on BOTH calls (inspected + live)
+        #      and locks onto the blue block (-0.225), while still failing closed on missing or mismatched colour!
+        seen_expected_colors: list[str | None] = []
+
+        def _find_crowded_with_expected(_crop, *, expected_color: str | None = None):
+            seen_expected_colors.append(expected_color)
+            if expected_color == "blue":
+                return _fake_blk_at(270.0, 240.0, color="blue")
+            if expected_color in (None, "black"):
+                return _fake_blk_at(320.0, 240.0, color="black")
+            return None
+
+        mod_11a = types.ModuleType("forgis.defect")
+        mod_11a.find_block = _find_crowded_with_expected  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"forgis.defect": mod_11a}):
+            had_attr = hasattr(_forgis_pkg, "defect")
+            old_attr = getattr(_forgis_pkg, "defect", None)
+            _forgis_pkg.defect = mod_11a  # type: ignore[attr-defined]
+            try:
+                r_11a = _make_runner(crowded_jpg)
+                hit_11a = r_11a._acquire_hover_target(
+                    threading.Event(), expected_color="blue", inspect_jpeg=crowded_jpg
+                )
+                self.assertIsNotNone(hit_11a, r_11a._last_hover_acquire_error)
+                self.assertAlmostEqual(float(hit_11a[0]), -0.225, delta=0.004)
+                self.assertIsNotNone(r_11a._target_candidate)
+                self.assertEqual(r_11a._target_candidate.color, "blue")
+                self.assertEqual(seen_expected_colors, ["blue", "blue"])
+
+                # Missing colour (beige) fails closed cleanly
+                r_11a_miss = _make_runner(crowded_jpg)
+                self.assertIsNone(
+                    r_11a_miss._acquire_hover_target(
+                        threading.Event(), expected_color="beige", inspect_jpeg=crowded_jpg
+                    )
+                )
+                self.assertIn("no block detected", r_11a_miss._last_hover_acquire_error)
+
+                # Wrong colour returned despite expected_color still fails closed on colour mismatch
+                mod_11a.find_block = lambda _c, expected_color=None: _fake_blk_at(320.0, 240.0, color="black")  # type: ignore[attr-defined]
+                r_11a_bad = _make_runner(crowded_jpg)
+                self.assertIsNone(
+                    r_11a_bad._acquire_hover_target(
+                        threading.Event(), expected_color="blue", inspect_jpeg=crowded_jpg
+                    )
+                )
+                self.assertIn("colour mismatch", r_11a_bad._last_hover_acquire_error)
+            finally:
+                if had_attr:
+                    _forgis_pkg.defect = old_attr  # type: ignore[attr-defined]
+                elif hasattr(_forgis_pkg, "defect"):
+                    delattr(_forgis_pkg, "defect")
+
+        # 11b. 1-arg find_block(crop) (origin/main signature without expected_color) is called without expected_color kwarg
+        one_arg_calls = 0
+
+        def _find_one_arg(_crop):
+            nonlocal one_arg_calls
+            one_arg_calls += 1
+            return _fake_blk_at(320.0, 240.0, color="black")
+
+        mod_11b = types.ModuleType("forgis.defect")
+        mod_11b.find_block = _find_one_arg  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"forgis.defect": mod_11b}):
+            had_attr = hasattr(_forgis_pkg, "defect")
+            old_attr = getattr(_forgis_pkg, "defect", None)
+            _forgis_pkg.defect = mod_11b  # type: ignore[attr-defined]
+            try:
+                r_11b = _make_runner(crowded_jpg)
+                self.assertIsNone(
+                    r_11b._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=crowded_jpg)
+                )
+                self.assertEqual(one_arg_calls, 1)
+                self.assertIn("colour mismatch", r_11b._last_hover_acquire_error)
+            finally:
+                if had_attr:
+                    _forgis_pkg.defect = old_attr  # type: ignore[attr-defined]
+                elif hasattr(_forgis_pkg, "defect"):
+                    delattr(_forgis_pkg, "defect")
+
+        # 11c. detect_blocks fallback (forgis.defect unavailable) forwards target_color=norm_exp:
+        #      picks blue block (-0.225) over closer black neighbour (u=320), refuses missing beige!
+        with mock.patch.dict(sys.modules, {"forgis.defect": None}):
+            had_attr = hasattr(_forgis_pkg, "defect")
+            old_attr = getattr(_forgis_pkg, "defect", None)
+            if had_attr:
+                delattr(_forgis_pkg, "defect")
+            try:
+                r_11c = _make_runner(crowded_jpg)
+                hit_11c = r_11c._acquire_hover_target(
+                    threading.Event(), expected_color="blue", inspect_jpeg=crowded_jpg
+                )
+                self.assertIsNotNone(hit_11c, r_11c._last_hover_acquire_error)
+                self.assertAlmostEqual(float(hit_11c[0]), -0.225, delta=0.004)
+                self.assertEqual(r_11c._target_candidate.color, "blue")
+
+                r_11c_miss = _make_runner(crowded_jpg)
+                self.assertIsNone(
+                    r_11c_miss._acquire_hover_target(
+                        threading.Event(), expected_color="beige", inspect_jpeg=crowded_jpg
+                    )
+                )
+            finally:
+                if had_attr:
+                    _forgis_pkg.defect = old_attr  # type: ignore[attr-defined]
+
 
 class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
     """Tests for PLAN.md §5.3 (PR #27): flip-every-block gate, two-face orchestrator loop,
