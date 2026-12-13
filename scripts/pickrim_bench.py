@@ -3,6 +3,9 @@ pickable (to the nearest clear spot it can be picked from) -> hover -> forgis.de
 the target left in) -> open+intact: kit box / defect: reject box (#34 release heights) / closed side up: rim flip.
     FORGIS_REPO=~/forgis-hack python scripts/pickrim_bench.py --mode kit --colour any --rim-wall east --auto \
         --air-margin 0.010 --repeat 10
+Order (Stanley: clear whatever we can first): looks open side up (silver busbar from the survey) > unknown > looks
+closed; isolated before touching; a block found closed side up is skipped while other candidates remain and flipped
+last. A block touching another of its colour is set down on its own (same side up) before any verdict.
 Other main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
 2026-12-13 00:36: held open side up, landed closed side up).
 
@@ -568,7 +571,51 @@ def find_colour_block(bgr, colour: str):
         mod.colour_masks = orig
 
 
-def block_at_hover(cell, runner, colour: str, hit) -> dict:
+def refine_with_prior(runner, jpeg: bytes, tcp_pose, parts: list[dict], expect: dict):
+    """Blocks touching along a whole side don't fall apart by erosion at close range (live 03:04: two blue blocks end
+    to end stayed one 121 x 66 mm blob, centre between them). Keep only the close-up pixels inside the footprint the
+    survey measured for the target (its centre, long axis and size, + 6 mm) and measure those."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    c = np.asarray(expect["c"], float)
+    p = min(parts, key=lambda q: float(np.min(np.hypot(*(q["pts"] - c).T))) if len(q["pts"]) else 9.0)
+    vs, us = np.nonzero(p["mask"])
+    vs, us = vs[::2], us[::2]
+    keep_v, keep_u = [], []
+    u = np.array([math.cos(expect["long_yaw"]), math.sin(expect["long_yaw"])])
+    v = np.array([-u[1], u[0]])
+    ha, hb = expect["long"] / 2000.0 + 0.010, expect["short"] / 2000.0 + 0.010
+    nbrs = [np.asarray(n, float) for n in expect.get("nbrs", [])]
+    for uu, vv in zip(us, vs):
+        q = runner.calib.pixel_to_plane_base(float(uu), float(vv), w, h, tcp_pose, floor=runner.floor, z_offset_m=runner.h_c_m)
+        if q is None:
+            continue
+        pt = np.asarray(q, float)[:2]
+        if nbrs:  # the target's side of the line halfway to each neighbour: two touching blocks meet about there
+            ok = all(float((pt - (c + n) / 2) @ ((c - n) / max(1e-6, float(np.linalg.norm(c - n))))) >= 0.001 for n in nbrs)
+        else:  # no neighbour known: the survey's footprint, 10 mm of slack
+            rel = pt - c
+            ok = abs(rel @ u) <= ha and abs(rel @ v) <= hb
+        if ok:
+            keep_v.append(vv)
+            keep_u.append(uu)
+    if len(keep_u) < 200:
+        return None
+    sub = np.zeros_like(p["mask"])
+    sub[np.array(keep_v), np.array(keep_u)] = 1
+    sub = cv2.dilate(sub, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))) & p["mask"]
+    sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    inf = _part_info(runner, sub, w, h, tcp_pose)
+    if inf is None:
+        return None
+    vs2, us2 = np.nonzero(sub)
+    return {"colour": p["colour"], "mask": sub, "c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
+            "single": 40.0 <= inf[1] <= 80.0 and 30.0 <= inf[2] <= 62.0, "split": True, "refined": True,
+            "pts": _deproject(runner, us2[::4], vs2[::4], w, h, tcp_pose)}
+
+
+def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -> dict:
     """From the hover close-up: the <colour> block nearest the target, touching neighbours split off (find_block
     alone drops a blob of two touching blocks and took a block 74 mm away, live 02:4x)."""
     import cv2
@@ -581,6 +628,12 @@ def block_at_hover(cell, runner, colour: str, hit) -> dict:
         raise RuntimeError(f"no {colour} block in the hover photo")
     p = min(parts, key=lambda q: math.dist(q["c"], hit[:2]))
     off = math.dist(p["c"], hit[:2])
+    if expect is not None and (not p["single"] or off > 0.015):
+        r = refine_with_prior(runner, jpeg, st["tcp_pose"], parts, expect)
+        if r is not None:
+            print(f"   close-up blob {p['long']:.0f} x {p['short']:.0f} mm (touching blocks): kept the survey's footprint "
+                  f"for the target -> {r['long']:.0f} x {r['short']:.0f} mm")
+            p, off = r, math.dist(r["c"], hit[:2])
     print(f"   block {colour}: {p['long']:.0f} x {p['short']:.0f} mm, centre ({p['c'][0]:.4f}, {p['c'][1]:.4f}), "
           f"{off * 1000:.0f} mm from the target; long axis at {math.degrees(p['long_yaw']):.0f} deg"
           f"{' (split from a touching block)' if p['split'] else ''}")
@@ -786,13 +839,40 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     return best
 
 
+DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once nothing can go into a box)
+OPEN_METAL_FRAC = 0.008  # silver (V > 150, S < 70) inside a blue/black block's outline from the bin-wide view:
+                         # open side up 3.9-6.6 %, closed 0 % (02:56 photo); beige is pale itself: no hint
+
+
+def side_hint(hsv, part: dict) -> str:
+    """'open' / 'closed' / '?' from the bin-wide photo: the open side shows the busbar and screws."""
+    import cv2
+    if part["colour"] == "beige":
+        return "?"
+    cnts = cv2.findContours(part["mask"], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    fill = np.zeros_like(part["mask"])
+    cv2.drawContours(fill, cnts, -1, 1, cv2.FILLED)
+    inside = cv2.erode(fill, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+    frac = float((inside & (hsv[..., 2] > 150) & (hsv[..., 1] < 70)).sum()) / max(1, int(inside.sum()))
+    part["metal"] = frac
+    return "open" if frac >= OPEN_METAL_FRAC else ("closed" if frac == 0.0 else "?")
+
+
+def known_closed(xy) -> bool:
+    return any(math.dist(xy, d) < 0.02 for d in DEFERRED)
+
+
 def survey2(cell, runner, colour: str, ref_jpeg: bytes):
     """Our own survey from the bin-wide photo (check_pose): every <colour> block, touching ones split apart; pickable =
     one block's size and a grip whose fingers clear the walls and the neighbours. (the best part or None, all parts)."""
+    import cv2
+    hsv = cv2.cvtColor(cv2.imdecode(np.frombuffer(ref_jpeg, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2HSV)
     pose, qv = check_pose()
     parts = []
     for col in (("blue", "black", "beige") if colour == "any" else (colour,)):
         parts += colour_parts(ref_jpeg, runner, [*pose, *qv], col, min_px=300, pts_step=3)
+    for p in parts:  # same-colour blocks close by: where a close-up blob of touching blocks gets cut
+        p["nbrs"] = [q["c"] for q in parts if q is not p and q["colour"] == p["colour"] and math.dist(q["c"], p["c"]) < 0.09]
     st = cell.state()
     R = rot(st["tcp_pose"][3:7])
     yaw, w3 = math.atan2(R[1, 0], R[0, 0]), float(st["position"][5])
@@ -816,13 +896,18 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
             print(f"   {tag}: not pickable - no grip clears the {by}")
             continue
         p["why"] = ""
-        cands.append((ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
-        print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)")
-    cands.sort(key=lambda c: (c[0], c[1]))
-    annotate_survey(ref_jpeg, parts, cands[0][2] if cands else None)
-    if not cands:
-        return None, parts
-    return cands[0][2], parts
+        p["hint"] = "closed" if known_closed((x, y)) else side_hint(hsv, p)
+        # box-able first: looks open > unknown > looks closed; isolated before touching (those need setting apart
+        # before a verdict); known closed side up last
+        rank = {"open": 0, "?": 1, "closed": 2}[p["hint"]] + (0.5 if p["split"] else 0.0) + (3 if known_closed((x, y)) else 0)
+        cands.append((rank, ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
+        print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)"
+              + {"open": ", looks OPEN side up", "closed": ", looks closed side up", "?": ""}[p["hint"]]
+              + (" [inspected: closed side up, later]" if known_closed((x, y)) else ""))
+    cands.sort(key=lambda c: c[:3])
+    ranked = [c[3] for c in cands]
+    annotate_survey(ref_jpeg, parts, ranked[0] if ranked else None)
+    return ranked, parts
 
 
 def annotate_survey(jpeg: bytes, parts: list[dict], chosen) -> None:
@@ -1378,14 +1463,15 @@ GRIP_FORCE_N = 40.0  # --grip-force
 RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
 
 
-def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None) -> tuple[list[float], float, tuple]:
+def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
+                   expect: dict | None = None) -> tuple[list[float], float, tuple]:
     """After run_stage1's hover: yaw from the block itself, pre-open, approach, guarded descent, partial close-stop,
     CHECK held, lift, CHECK still held. Returns (grasp quat, TCP height above the block's underside while held).
     Raises on any failed check, with the arm left above the bin."""
     hit = runner._target_xyz
     if hit is None:
         raise RuntimeError("no target from stage 1")
-    part = part or block_at_hover(cell, runner, colour, hit)
+    part = part or block_at_hover(cell, runner, colour, hit, expect=expect)
     x, y = float(part["c"][0]), float(part["c"][1])
     st = cell.state()
     q_now = np.asarray(st["position"], float)
@@ -1523,6 +1609,55 @@ def decide(res: dict, colour: str) -> str:
     return "KIT" if intact else "REJECT"
 
 
+ISOLATE_CLEAR_M = 0.045  # an isolated block: no other block within this of its centre
+
+
+def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_underside: float, ref,
+                   empty_ref: bytes) -> bool:
+    """A block that was touching another of its colour can't be inspected reliably (their jagged ends interlock: any
+    cut leaves a damaged-looking outline, live 03:07). Set it down, same side up, in the nearest clear spot where it
+    is pickable on its own; the next cycle inspects it there."""
+    st = cell.state()
+    R = rot(st["tcp_pose"][3:7])
+    others = others_than(part["pts"])
+    sb = runner.floor.source_bin
+    grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
+            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
+    grid.sort(key=lambda d: math.dist(d, part["c"]))
+    dest = None
+    for d in grid:
+        if math.dist(d, part["c"]) < 0.03:
+            continue
+        if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < ISOLATE_CLEAR_M).sum()) >= 3:
+            continue
+        if evaluate_part(runner, dict(part, c=np.asarray(d)), colour, float(st["position"][5]),
+                         math.atan2(R[1, 0], R[0, 0]), others) is not None:
+            dest = d
+            break
+    if dest is None:
+        print("   no clear spot in the bin to set it down: putting it back where it was")
+        dest = (float(part["c"][0]), float(part["c"][1]))
+    fz = float(runner.floor.z_at(dest[0], dest[1]))
+    z_set = fz + tcp_over_underside + 0.008  # block underside 8 mm over the floor
+    transit = runner._effective_transit_z_m()
+    pre = runner.preopen_actual_mm(colour)
+    print(f"   ISOLATE: setting it down on its own at ({dest[0]:.3f}, {dest[1]:.3f}), same side up; "
+          "the next cycle inspects it there")
+    move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, label="isolate:above")
+    move_l(runner, [dest[0], dest[1], z_set + 0.03], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="down",
+           label="isolate:down")
+    move_l(runner, [dest[0], dest[1], z_set], q, stop, speed=0.01, check_walls=True, opening_mm=pre,
+           monotonic_z_dir="down", label="isolate:set")
+    runner._command_gripper_mm(pre, stop_event=stop)
+    time.sleep(0.6)
+    move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
+           label="isolate:up")
+    if not release_check(cell, runner, stop, empty_ref):
+        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
+        return False
+    return True
+
+
 def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: bytes) -> bool:
     """Carry the held block to kit_above / reject_above and drop it from #34's heights (kit: tips 85 mm over the table
     + 6 mm a drop, spread <= 15 mm; reject: 145 mm + 4 mm a drop), checking it's still held first and the jaws empty
@@ -1560,6 +1695,41 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     return True
 
 
+def inspect_at_hover(cell, runner, stop, cand: dict):
+    colour = cand["colour"]
+    print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover and inspect")
+    hover_over(cell, runner, stop, cand["c"], colour)
+    part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+    res = inspect_part(part)
+    route = decide(res, colour)
+    if route == "UNKNOWN":  # one more look
+        time.sleep(0.5)
+        part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+        res = inspect_part(part)
+        route = decide(res, colour)
+    print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
+          f"(conf {res.get('confidence')}) {res.get('defect_reason') or ''} -> {route}")
+    return route, part, colour
+
+
+def choose_and_inspect(cell, runner, stop, ranked: list):
+    """Clear what can go into a box first (Stanley): candidates in rank order (looks open side up first); one found
+    CLOSED side up is remembered and skipped while untried candidates remain; it is flipped only when nothing else
+    can go into a box. (route, measured part, colour)."""
+    untried = [c for c in ranked if not known_closed(c["c"])]
+    if not untried:  # every pickable block is known closed side up: flip the best one
+        route, part, colour = inspect_at_hover(cell, runner, stop, ranked[0])
+        return route, part, colour
+    for k, cand in enumerate(untried):
+        route, part, colour = inspect_at_hover(cell, runner, stop, cand)
+        if route == "FLIP" and k < len(untried) - 1:
+            DEFERRED.append((float(part["c"][0]), float(part["c"][1])))
+            print("   closed side up: later - first the blocks that can go into a box")
+            continue
+        return route, part, colour
+    return route, part, colour
+
+
 def kit_cycle(cell, runner, stop, args, n: int) -> bool:
     """The task: survey (touching blocks split) -> nudge if nothing is pickable -> hover -> INSPECT -> grip -> kit box
     (open, intact) / reject box (defect) / rim flip (closed side up; a later cycle inspects it open side up)."""
@@ -1569,28 +1739,21 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
     empty_ref = empty_reference(cell, runner, stop)
     route, tcp_over_underside, ref, colour = None, None, None, args.colour
     for attempt in (1, 2):
-        cand, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
-        if cand is None:
+        ranked, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
+        if not ranked:
             print(f"   no pickable {args.colour} block")
             return False
-        colour = cand["colour"]
-        print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover and inspect")
-        hover_over(cell, runner, stop, cand["c"], colour)
         try:
-            part = block_at_hover(cell, runner, colour, runner._target_xyz)
-            res = inspect_part(part)
-            route = decide(res, colour)
-            if route == "UNKNOWN":  # one more look
-                time.sleep(0.5)
-                part = block_at_hover(cell, runner, colour, runner._target_xyz)
-                res = inspect_part(part)
-                route = decide(res, colour)
-            print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
-                  f"(conf {res.get('confidence')}) {res.get('defect_reason') or ''} -> {route}")
-            if route == "UNKNOWN":
+            route, part, colour = choose_and_inspect(cell, runner, stop, ranked[:4])
+            if part.get("refined") or part.get("split"):
+                if route != "FLIP":
+                    print(f"   it touches another {colour} block: no verdict ({route}) on a cut-out outline - "
+                          "isolate it first")
+                    route = "ISOLATE"
+            elif route == "UNKNOWN":
                 print("   can't read this block: leaving it")
                 return False
-            _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
+            q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
             break
         except RuntimeError as e:
             print(f"   pick try {attempt} failed: {e}")
@@ -1600,8 +1763,11 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 GRIP = "long" if LAST_SIDE == "short" else "short"
                 print(f"   looking again for a second try, gripping the other way ({GRIP} grip)")
             empty_ref = empty_reference(cell, runner, stop)
+    if route == "ISOLATE":
+        return isolate_in_bin(cell, runner, stop, part, colour, q_grasp, tcp_over_underside, ref, empty_ref)
     if route == "FLIP":
-        print("   closed side up: rim flip, a later cycle inspects it open side up")
+        print("   closed side up and nothing else can go into a box: rim flip (a later cycle inspects it open side up)")
+        DEFERRED[:] = [d for d in DEFERRED if math.dist(d, runner._target_xyz[:2]) >= 0.02]
         return rim_flip_held(cell, runner, stop, args, colour, tcp_over_underside, ref, empty_ref)
     return place_in_box(cell, runner, stop, route, colour, ref, empty_ref)
 
@@ -1611,9 +1777,9 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
     no full survey/hover in between - staying at the same block until something is pickable. (part, ref)."""
     prefer = None
     for k in range(max_nudges + 1):
-        cand, parts = survey2(cell, runner, colour, ref)
-        if cand is not None:
-            return cand, ref
+        ranked, parts = survey2(cell, runner, colour, ref)
+        if ranked:
+            return ranked, ref
         if k == max_nudges:
             break
         todo = [p for p in parts if p.get("why") in ("blocked", "merged")]
@@ -1628,7 +1794,7 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
             break
         prefer = plan[4]
         ref = empty_reference(cell, runner, stop)
-    return None, ref
+    return [], ref
 
 
 def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
@@ -1641,14 +1807,15 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     empty_ref = empty_reference(cell, runner, stop)
     tcp_over_underside = None
     for attempt in (1, 2):
-        cand, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
-        if cand is None:
+        ranked, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
+        if not ranked:
             print(f"   no pickable {args.colour} block (try {attempt})")
             return False
+        cand = ranked[0]
         print(f"   target: {args.colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover")
         hover_over(cell, runner, stop, cand["c"], args.colour)
         try:
-            _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, args.colour)
+            _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, args.colour, expect=cand)
             break
         except RuntimeError as e:
             print(f"   pick try {attempt} failed: {e}")
