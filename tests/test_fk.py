@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -458,6 +459,58 @@ class TestOrchestratorContract(unittest.TestCase):
             fk.check_batch(rows, floor=TABLE)
         per = (time.perf_counter() - t0) / 10
         self.assertLess(per, 0.05, f"{per * 1000:.1f} ms per 45-row batch")
+
+
+class TestKeepOut(unittest.TestCase):
+    def test_off_by_default(self):
+        self.assertFalse(fk.KEEP_OUT_ENABLED)
+
+    def test_named_poses_clear(self):
+        poses = json.loads((ROOT / "config/poses.json").read_text())
+        for name, v in poses.items():
+            if isinstance(v, dict) and "joints_deg" in v:
+                gap, part, box = min(fk.keep_out_clearance(fk.link_frames(np.radians(v["joints_deg"]))))
+                self.assertGreater(gap, 0.05, f"{name}: {part} / {box}")
+
+    def test_box_round_the_forearm_refuses_only_when_on(self):
+        q = np.radians(json.loads((ROOT / "config/poses.json").read_text())["source_above"]["joints_deg"])
+        a, b = next((a, b) for n, a, b, _ in fk.keep_out_parts(fk.link_frames(q)) if n == "forearm")
+        m = (a + b) / 2
+        box = (("probe", tuple((float(v) - 0.01, float(v) + 0.01) for v in m)),)
+        with mock.patch.object(fk, "KEEP_OUT_BOXES", box):
+            self.assertTrue(fk.check_batch([q.tolist()], floor=TABLE)[0])
+            self.assertTrue(fk.check_batch([q.tolist()], floor=TABLE, keep_out=False)[0])
+            ok, reason = fk.check_batch([q.tolist()], floor=TABLE, keep_out=True)
+            self.assertFalse(ok)
+            self.assertIn("forearm", reason)
+            self.assertIn("probe keep-out box", reason)
+            with mock.patch.object(fk, "KEEP_OUT_ENABLED", True):
+                self.assertFalse(fk.check_batch([q.tolist()], floor=TABLE)[0])
+
+    def test_segment_box_distance(self):
+        box = ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0))
+        self.assertEqual(fk._segment_box_dist(np.array([-1.0, 0.5, 0.5]), np.array([2.0, 0.5, 0.5]), box), 0.0)
+        self.assertAlmostEqual(fk._segment_box_dist(np.array([-1.0, 1.3, 0.5]), np.array([2.0, 1.3, 0.5]), box), 0.3)
+        self.assertAlmostEqual(fk._segment_box_dist(np.array([1.5, 1.5, 0.5]), np.array([3.0, 3.0, 0.5]), box),
+                               math.sqrt(0.5), places=6)
+
+    def test_capsules_cover_the_arm_meshes(self):
+        import struct
+        mesh_dir = ROOT / "sim/assets/third_party/ur_description/meshes/ur10e/collision"
+        R = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])  # the URDF visuals' rpy (pi/2, 0, -pi/2)
+        q = np.radians([-130.0, -104.0, 106.0, -92.5, -92.4, -21.8])
+        f = fk.link_frames(q)
+        parts = {p[0]: p for p in fk.keep_out_parts(f)}
+        for name, frame, stl, z in (("upper arm", "upper_arm", "upperarm.stl", 0.1762),
+                                    ("forearm", "forearm", "forearm.stl", 0.0393)):
+            raw = (mesh_dir / stl).read_bytes()
+            n = struct.unpack("<I", raw[80:84])[0]
+            v = np.frombuffer(raw[84:84 + 50 * n], dtype=np.dtype([("n", "<3f4"), ("v", "<9f4"), ("a", "<u2")]))
+            P = v["v"].reshape(-1, 3).astype(float) @ R.T + [0.0, 0.0, z]
+            W = P @ f[frame][:3, :3].T + f[frame][:3, 3]
+            _, a, b, r = parts[name]
+            t = np.clip((W - a) @ (b - a) / ((b - a) @ (b - a)), 0.0, 1.0)
+            self.assertLessEqual(float(np.linalg.norm(W - (a + t[:, None] * (b - a)), axis=1).max()), r, name)
 
 
 if __name__ == "__main__":
