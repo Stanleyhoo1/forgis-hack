@@ -1432,6 +1432,7 @@ class LiveCellPolicyRunner:
                 self._safe_servo_stop()  # before joining the gripper worker (up to 1 s): stop the arm first
             gripper.close()
 
+        self._check_stop_latch()  # a STOP since the last read, then the deadline: no timeout fallback's lift
         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
             # an E-STOP latched here (the monitor's STOP latch) must not read as a plain stop the orchestrator lifts from
             return StageResult(ok=False, reason="stopped by operator",

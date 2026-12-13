@@ -727,3 +727,35 @@ def test_a_streaming_chunk_that_runs_out_of_the_hover_band_is_no_miss():
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout" and res.reason == "stage 1 timeout reached", res.reason
     assert calls == [1] and n["policy"] >= 2
+
+
+def test_a_monitor_stop_then_the_deadline_ends_estopped_not_on_the_timeout(_own_stop_latch):
+    """The STOP lands during the at-rest look after a chunk ran out of the band, and the deadline passes before the
+    loop reads the latch again: E-STOP, not the timeout the orchestrator lifts and runs scripted stage 1 from."""
+    n = {"policy": 0}
+    start = _descend(_band_start(), -0.03)
+
+    def up_then_hold(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], float)
+        end = _descend(q, 0.04) if n["policy"] == 1 else q
+        return q + np.linspace(1 / 16, 1, 16)[:, None] * (end - q), None
+
+    runner = LiveCellPolicyRunner(
+        cell=_TimedCell(start), policy_fn=up_then_hold, fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, step_s=0.05, stage1_timeout_s=1.5, stage1_handover="hover",
+        hover_check=lambda f, p: (False, "no block"), hover_max_misses=2, stage1_min_tcp_z_m=0.085,
+        stop_and_go_settle_s=0.0)
+    observe = runner._observe_for_policy
+
+    def stop_then_late(at_rest=False):
+        out = observe(at_rest=at_rest)
+        if at_rest and n["policy"] == 1:
+            _own_stop_latch.write_text(f"{time.time()}\n")
+            time.sleep(1.6)
+        return out
+
+    runner._observe_for_policy = stop_then_late
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "estopped", res.reason
+    assert runner._estop_latched.is_set()
