@@ -948,7 +948,9 @@ def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float,
         b = aligning_grasp(runner, x, y, gz, bases, long_mm, colour, float(q_now[5]), yaw_now, **kw)
         print(f"   {name} grip (across {w_mm:.1f} mm): "
               + (f"claw {b[5]:+d} deg off, pre-open {b[4]:.0f} mm" if b else "no angle clears the walls"))
-        if b is not None and (best is None or b[:2] < best[:2]):
+        # the short grip first (live: it held every time; the long one slipped out on the lift once, 02:21):
+        # the long grip only when the short one has no clear angle, or needs a bigger one
+        if b is not None and (best is None or b[0] < best[0]):
             best, grasp_w, side = b, w_mm, name
     preopen = runner.preopen_actual_mm(colour)
     grasp_z = runner.safe_grasp_z_m(x, y, width_mm=grasp_w) - GRASP_LOWER_M
