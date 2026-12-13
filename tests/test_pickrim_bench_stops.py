@@ -22,6 +22,11 @@ from cell_api.client import NoAnswer  # noqa: E402
 POSE = [0.24, 0.59, 0.30, 1.0, 0.0, 0.0, 0.0]
 
 
+@pytest.fixture(autouse=True)
+def _own_stop_latch(tmp_path, monkeypatch):
+    monkeypatch.setattr(pb, "STOP_LATCH", tmp_path / "stop_latch")
+
+
 class StubCell:
     def __init__(self):
         self.mode = "ready"
@@ -288,3 +293,55 @@ def test_a_gripper_command_is_not_resent_after_a_halt_during_reconnect(via):
     stub.state = state
     assert stub.motions == ["gripper_move"]
     _all_motion_refused(rc, stub)
+
+
+def test_a_monitor_stop_during_a_gripper_motion_halts():
+    stub = StubCell()
+    rc = pb.ResilientCell(stub, budget_s=0.0)
+    stub.fail.append(CellError("gripper_move: failed, the gripper at 61.2 mm"))  # no stop word, arm 'ready'
+    with pytest.raises(pb.RunAborted):
+        rc.gripper_move(0.05, 40.0)
+    _all_motion_refused(rc, stub)
+
+
+@pytest.mark.parametrize("mode", ["freedrive", "paused", "disabled", "error", "unknown"])
+def test_the_watch_halts_on_any_mode_but_ready(mode):
+    stub = StubCell()
+    rc = pb.ResilientCell(stub, budget_s=0.0)
+    rc.start_watch(every_s=0.01)
+    stub.mode = mode
+    t0 = time.monotonic()
+    while not rc.halted and time.monotonic() - t0 < 2.0:
+        time.sleep(0.01)
+    stub.mode = "ready"
+    _all_motion_refused(rc, stub)
+
+
+def test_an_idle_monitor_stop_is_seen_through_its_latch(tmp_path, monkeypatch):
+    from forgis.monitor import controls
+    monkeypatch.setattr(controls, "STOP_LATCH", pb.STOP_LATCH)
+    stub = StubCell()
+    rc = pb.ResilientCell(stub, budget_s=0.0)
+    assert rc.move_l(POSE) == "ok"
+    controls.stop(stub)  # the monitor's STOP with nothing moving: the arm stays 'ready'
+    _all_motion_refused(rc, stub)
+    assert stub.motions == ["move_l"]
+
+
+def test_a_stop_latch_older_than_the_run_is_ignored():
+    pb.STOP_LATCH.write_text("old")
+    time.sleep(0.01)
+    stub = StubCell()
+    rc = pb.ResilientCell(stub, budget_s=0.0)
+    assert rc.move_l(POSE) == "ok" and rc.halted is None
+
+
+def test_the_exit_stop_is_sent_once_without_waiting_for_the_cell():
+    class Lost(StubCell):
+        def stop(self):
+            raise NoAnswer("no answer from the cell in 30 s")
+
+    rc = pb.ResilientCell(Lost(), budget_s=180.0)
+    t0 = time.monotonic()
+    assert rc.stop_once().startswith("not answered")
+    assert time.monotonic() - t0 < 1.0

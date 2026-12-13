@@ -311,6 +311,11 @@ class RunAborted(BaseException):
 HALT_TOKENS = ("stop", "emergency", "estop", "e-stop", "protective", "safeguard", "fault", "violation")
 
 
+# the cell monitor (forgis/monitor/controls.py STOP_LATCH, same default) touches this on every STOP: a STOP pressed
+# while the arm is idle leaves the cell 'ready' and latched nowhere else (only when the monitor runs on this computer)
+STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis" / "stop_latch")
+
+
 def _halt_like(text) -> bool:
     t = str(text or "").lower()
     return any(k in t for k in HALT_TOKENS)
@@ -323,6 +328,8 @@ def retryable(cell, stop, e: BaseException) -> None:
     from cell_api import CellError
     from cell_api.client import NoAnswer
     why = None
+    if hasattr(cell, "check_latch"):
+        cell.check_latch()
     if stop is not None and stop.is_set():
         why = "stop requested"
     elif getattr(cell, "halted", None):
@@ -371,28 +378,50 @@ class ResilientCell:
     def __init__(self, cell, budget_s: float = 180.0):
         self._c, self._budget = cell, float(budget_s)
         self.halted: str | None = None  # once set (a stop, E-stop, protective stop, lost cell): no motion at all
+        self._t_start = time.time()  # a cell-monitor STOP latch newer than this halts the run
 
     def halt(self, why: str) -> None:
         if self.halted is None:
             self.halted = str(why)
             print(f"\n   !! HALT: {why}: no further motion this run (restart it once the cell is safe)", flush=True)
 
+    def check_latch(self) -> None:
+        try:
+            text = STOP_LATCH.read_text().strip()
+            try:
+                t = float(text)  # the monitor writes time.time() (an mtime can lag it by a clock tick)
+            except ValueError:
+                t = STOP_LATCH.stat().st_mtime
+        except OSError:
+            return
+        if t >= self._t_start:
+            self.halt("STOP pressed in the cell monitor")
+
+    def stop_once(self) -> str:
+        """One stop, no reconnect wait (main()'s exit path, also after a lost cell)."""
+        try:
+            return self._c.stop()
+        except Exception as e:  # noqa: BLE001
+            return f"not answered ({type(e).__name__}: {e})"
+
     def _guard(self, name: str) -> None:
+        self.check_latch()
         if self.halted is not None:
             raise RunAborted(f"{name} not sent: the run halted earlier ({self.halted})")
 
     def start_watch(self, every_s: float = 0.5) -> None:
-        """Polls the arm's mode in the background (cell_api: one socket per call, so it runs beside a move): an
-        E-stop or protective stop seen while nothing is moving still halts the run, even if the cell is reset before
-        the next move."""
+        """Polls the arm's mode and the monitor's STOP latch in the background (cell_api: one socket per call, so it
+        runs beside a move): anything but 'ready' (an E-stop, a protective or safeguard stop, freedrive, ...) seen
+        while nothing is moving still halts the run, even if the cell is reset before the next move."""
         def watch():
             while self.halted is None:
                 try:
                     mode = self._c.state().get("mode")
                 except Exception:  # noqa: BLE001 - the moves ride out / end on a lost connection themselves
                     mode = None
-                if mode is not None and _halt_like(mode):
+                if mode is not None and mode != "ready":  # freedrive, paused, disabled, error, a stop of any kind
                     self.halt(f"arm mode {mode!r}")
+                self.check_latch()
                 time.sleep(every_s)
         threading.Thread(target=watch, name="cell-mode-watch", daemon=True).start()
 
@@ -471,9 +500,9 @@ class ResilientCell:
             return self._retry(name, fn, a, k)  # absolute targets: sending again is the same command
         except NoAnswer:
             raise
-        except CellError as e:
-            self._halt_on(name, e)
-            raise
+        except CellError as e:  # the 2F-140 aborts a motion only on a stop, a fault or a timeout: always the end
+            self.halt(f"{name}: {e}")
+            raise RunAborted(f"{name}: {e}") from e
 
     @staticmethod
     def _reached(name: str, target, st: dict) -> bool:
@@ -1928,6 +1957,10 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     return side == 0
 
 
+STUCK_MSG = ("jaws not clear after the release (STILL STUCK after the knocks, or the tips can't be seen): the arm "
+             "stays over the bin; take the block off by hand, then rerun")
+
+
 class StuckBlock(RunAborted):
     """A block stays on a finger after the knocks: the run stops (someone takes it off by hand). A RunAborted, so no
     pick-retry handler catches it."""
@@ -2240,8 +2273,7 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
            label="isolate:up")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
-                StuckBlock)
+        end_run(cell, STUCK_MSG, StuckBlock)
     global BIN_POINTS
     BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
     return dest
@@ -2275,8 +2307,7 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     setattr(runner, attr, getattr(runner, attr, 0) + 1)
     move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, monotonic_z_dir="up", label="release lift")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
-                StuckBlock)
+        end_run(cell, STUCK_MSG, StuckBlock)
     STATS["kit" if route == "KIT" else "reject"] += 1
     print(f"   {route} done ({colour}); kit drops {getattr(runner, '_kit_drop_count', 0)}, "
           f"reject drops {getattr(runner, '_reject_drop_count', 0)}")
@@ -2602,8 +2633,7 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         move_l(runner, [tx, ty, transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
                label="putback:up")
         if not release_check(cell, runner, stop, empty_ref):
-            end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
-                    StuckBlock)
+            end_run(cell, STUCK_MSG, StuckBlock)
         SKIPPED.append((tx, ty))
         return False
     wall, along = choice
@@ -2631,8 +2661,7 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
     move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
                         label="rim:up")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
-                StuckBlock)
+        end_run(cell, STUCK_MSG, StuckBlock)
     photo_landing(cell, runner, stop, "pickrim_result")
     return True  # stays over the bin: the next cycle starts there (no trip to the old staging pad)
 
@@ -2777,14 +2806,14 @@ def main() -> int:
                 return 1
         return 0
     except KeyboardInterrupt:
-        print("\nCtrl-C: STOP:", cell.stop())
+        print("\nCtrl-C: STOP:", cell.stop_once())
         return 1
     except RunAborted as e:  # a stop / E-stop / protective stop / lost cell: nothing moves again in this run
-        print(f"\nRUN ABORTED: {e}  | stop(): {cell.stop()}\nthe arm stays where it is; restart the run once the "
+        print(f"\nRUN ABORTED: {e}  | stop(): {cell.stop_once()}\nthe arm stays where it is; restart the run once the "
               "cell is safe (jog_home.py h lifts first, then goes home)")
         return 1
     except Exception as e:  # a refused or guarded move: report, stop, stay put
-        print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop()}")
+        print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop_once()}")
         return 1
 
 

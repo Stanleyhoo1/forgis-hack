@@ -8,8 +8,10 @@ motion call.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from pathlib import Path
 
 from forgis.monitor.hub import to_jsonable
 
@@ -51,6 +53,11 @@ class _StopGuard:
         return guarded
 
 
+# touched after every STOP: a program on this computer (scripts/pickrim_bench.py) sees a STOP pressed while the arm
+# was idle, which the cell itself latches nowhere (its mode stays 'ready')
+STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis" / "stop_latch")
+
+
 def stop(control_cell) -> dict:
     results = {}
     try:
@@ -64,6 +71,11 @@ def stop(control_cell) -> dict:
             results[key] = getattr(control_cell, name)()
         except Exception as e:  # noqa: BLE001 - servo may not be active; fine
             results[key] = f"error: {e}"
+    try:
+        STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
+        STOP_LATCH.write_text(f"{time.time():.3f}\n")
+    except OSError as e:
+        results["latch"] = f"error: {e}"
     return results
 
 
