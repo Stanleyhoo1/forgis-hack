@@ -10,7 +10,8 @@ floor (x = a + s*y for the x walls, y = a + s*x for the y walls); the walls lean
 is wall_top_z_m. The tool's parts (forgis/tool.py: pink fingers, aluminium blocks, the 2F-140's inner and outer
 fingers, its body) open along tool0's x by half the live tip gap. A part's corner lower than wall_top_z_m +
 WALL_TOP_MARGIN_M (or where an edge crosses that height) must be at least WALL_CLEARANCE_M inside every wall face at
-its height, unless every part of the tool is more than WALL_BAND_M past the bin."""
+its height; below the rim, parts more than WALL_BAND_M past the bin are beside it, clear, unless others are inside
+it (the tool straddles a wall)."""
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from forgis import tool
 FLOOR_JSON = Path(__file__).resolve().parents[1] / "config" / "floor.json"
 WALL_CLEARANCE_M = 0.010     # each part's corner at least this inside a wall face (fk.BIN_WALL_PAD_M's 10 mm)
 WALL_TOP_MARGIN_M = 0.005    # corners up to this above the rim still count as among the walls
-WALL_BAND_M = 0.050          # every part of the tool this far past an inner face: past the bin, not this fence's
+WALL_BAND_M = 0.050          # a part this far past an inner face is beside the bin (unless others are inside)
 MAX_STEP_RAD = 0.01          # the path between waypoints is checked at least this finely (any joint)
 READING_AT_ZERO_M = 0.0148   # gripper reading ~ 14.8 mm + 0.88 x the actual tip gap (PLAN.md; forgis/kit_state.py)
 READING_SLOPE = 0.88
@@ -121,12 +122,17 @@ def check_frames(tool0_frames, gap_m: float, walls: dict[str, Any], clearance_m:
     tightest = None
     for i, T in enumerate(tool0_frames):
         T = np.asarray(T, dtype=float)
-        edges = tool_edges(T, gap_m)
-        if all(min(_wall_clearances(p, walls).values()) < -band_m for _, pts in edges for p in pts):
-            continue  # every part, at any tilt, is past the bin: not in it
-        for name, p in _below_gate(edges, gate):
+        low = []
+        for name, p in _below_gate(tool_edges(T, gap_m), gate):
             cl = _wall_clearances(p, walls)
             wall = min(cl, key=cl.get)
+            low.append((name, p, cl[wall], wall))
+        # below the rim, parts past the bin are clear beside it, unless others are inside it (straddling the wall)
+        inside = any(c >= clearance_m for _, _, c, _ in low)
+        for name, p, c, wall in low:
+            if c < -band_m and not inside:
+                continue
+            cl = {wall: c}
             if tightest is None or cl[wall] < tightest[0]:
                 tightest = (cl[wall], wall, name)
             if cl[wall] < clearance_m:

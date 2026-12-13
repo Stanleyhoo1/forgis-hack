@@ -283,3 +283,18 @@ def test_a_tool_leaning_over_the_wall_from_outside_is_checked():
     T = _tilted_frame(-40.0, [a + sl * y + 0.13, y, z])
     ok, why = bw.check_frames([T], 0.0, walls)
     assert not ok and "x_max" in why, why
+
+
+def test_a_tool_beside_the_bin_leaning_over_it_above_the_rim_passes():
+    walls = bw.load_walls()
+    gate = walls["top_z"] + bw.WALL_TOP_MARGIN_M
+    y, z = 0.59, walls["top_z"] - 0.03
+    a, sl = walls["lines"]["x_max"]
+    T = _tilted_frame(-40.0, [a + sl * y + 0.165, y, z])   # fingers low beside the bin, body leaning back over the wall
+    edges = bw.tool_edges(T, 0.0)
+    low = [p for p in (q for _, pts in edges for q in pts) if p[2] <= gate]
+    assert low and all(min(bw._wall_clearances(p, walls).values()) < -bw.WALL_BAND_M for p in low)
+    assert any(min(bw._wall_clearances(p, walls).values()) > -bw.WALL_BAND_M
+               for p in (q for _, pts in edges for q in pts) if p[2] > gate)
+    ok, why = bw.check_frames([T], 0.0, walls)
+    assert ok, why
