@@ -17,12 +17,12 @@
 |---|---|---|
 | Cell Gateway (`UR12e_2`) | `CELL_HOST:CELL_PORT` (from `.env`, default port `5560`) | Auth via `CELL_TOKEN` in `.env` |
 | Jetson Frame Server | `http://192.168.252.41:5570` (`/health`, `/frames`) | Read-only ROS 2 JPEG server (`~118 ms/frame`); auth = gateway token |
-| Cell Monitor Dashboard | `http://127.0.0.1:8090` | Read-only by default; writes STOP latch `~/.forgis/stop_latch` |
+| Cell Monitor Dashboard | `http://127.0.0.1:8090` | Read-only by default; writes STOP latch `~/.forgis/stop_latch` on `main` (PR #59/#60; skipped on `--fake`) |
 | Operator Console & Judge View | `http://127.0.0.1:8080/` and `http://127.0.0.1:8080/present` | `/` = operator controls; `/present` = read-only 1920×1080 projector view |
 | GR00T N1.7 Server (Stage 1) | `gpu-a:5560` (real-only `run 3b`, primary) / `gpu-a:5559` (`run 3`, fallback) | Tunnel over SSH (`-L 5560:127.0.0.1:5560`); auth via `GROOT_API_TOKEN` |
 | Bin Geometry Calibration | `config/floor.json` — `git hash-object` must be **`e29c980...`** | PR #55 (`2026-12-13 06:52 CET` re-measure after `~1 cm` west bin shift) |
-| Inspector Model | `data/inspector/model_live.json` (fallback `data/inspector/model.json`) | Overridable via `FORGIS_DEFECT_MODEL` or `--inspector-model` |
-| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Must be on the same machine** running the Cell Monitor & bench/ResilientCell (halts `pickrim_bench.py` once PR #53 is merged into `claude/pickrim-bench` — until then, use the hardware E-stop or `Ctrl-C` in the bench terminal) |
+| Inspector Model | `main`: `data/inspector/model.json` (`FORGIS_DEFECT_MODEL`); `claude/pickrim-bench`: `data/inspector/model_live.json` (fallback `model.json`) | `main` (`forgis/defect.py`) has no `model_live.json` lookup (`operator_ui.py` uses `--anomaly-model` for legacy `BlockAnomalyScorer`); `--inspector-model` + `model_live.json` live in `pickrim_bench.py` (`claude/pickrim-bench`, PR #48) |
+| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Same machine** as Cell Monitor. Written by `cell_monitor.py` on `main` (skipped on `--fake`); read by `pickrim_bench.py`'s built-in `ResilientCell` on `claude/pickrim-bench` (PR #48 + PR #53 merged) & PR #50 `forgis/resilient_cell.py` (`5121618`, not yet on `main`). Current `main` controllers do **not** read it yet |
 
 ---
 
@@ -53,7 +53,7 @@ Bring components up in this exact sequence so cameras, safety latches, and polic
 
 ### Step 1.2 — Cell Monitor (Same Machine as Bench / Orchestrator)
 
-Run the Cell Monitor on the **same operator laptop** that runs `pickrim_bench.py` or `operator_ui.py` so its **STOP** button writes the local latch file (`~/.forgis/stop_latch`, overridable via `FORGIS_STOP_LATCH`) **before** sending `cell.stop()` (PR #53: `≤ 50 ms` latch write, halting any bench/ResilientCell process between moves — **once PR #53 is merged into `claude/pickrim-bench`; until then, use the hardware E-stop or `Ctrl-C` in the bench terminal**).
+Run the Cell Monitor on the **same operator laptop** that runs `pickrim_bench.py` or `operator_ui.py` so its **STOP** button writes the local latch file (`~/.forgis/stop_latch`, overridable via `FORGIS_STOP_LATCH`, skipped on `--fake`) **before** sending `cell.stop()` (`≤ 50 ms` latch write, PR #59/#60 on `main`). On `claude/pickrim-bench` (PR #48, **PR #53 already merged**), `pickrim_bench.py`'s built-in `ResilientCell` (`budget_s=180 s`) reads this latch by default and halts between moves; `forgis/resilient_cell.py` in PR #50 (`antigravity/resilient-cell` @ `5121618`, `DEFAULT_USE_MONITOR_STOP_LATCH=True`, not yet on `main`) also reads it. **Current `main` controllers (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) do not read `~/.forgis/stop_latch` yet** — use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` to halt `main` runs cleanly.
 
 - **Recommended (read-only telemetry + STOP button only):**
   ```bash
@@ -107,12 +107,13 @@ Skip this step if running an all-scripted demo.
   # Dry-run rehearsal first (live cameras + GR00T + FK fences, ZERO arm motion):
   venv/bin/python scripts/try_learned_stage1.py --colour blue --groot-port 5560 \
     --frame-server http://192.168.252.41:5570 --dry-run
-  # Live supervised Stage-1 approach + hover:
+  # Live supervised Stage-1 approach + hover (prompts "Type 'go'" unless --yes is passed):
   venv/bin/python scripts/try_learned_stage1.py --colour blue --groot-port 5560 \
     --frame-server http://192.168.252.41:5570
   ```
 
-- **Path C — Live Bench Fallback (`scripts/pickrim_bench.py`, `claude/pickrim-bench` + PR #53 stop handling once merged):**
+- **Path C — Live Bench (`scripts/pickrim_bench.py`, on `claude/pickrim-bench` PR #48 — NOT yet on `main`):**
+  *(Already includes PR #53 STOP latch / `RunAborted` / built-in `ResilientCell` `budget_s=180 s` AND PR #58/#61/#63 `cam1` near-wall keep-out `--cam1-wall 0.07` = `7 cm` default ON at `x ≥ 0.17 m`.)*
   ```bash
   FORGIS_REPO=~/forgis-hack venv/bin/python scripts/pickrim_bench.py \
     --mode kit --colour any --rim-wall east --auto --air-margin 0.010 --repeat 10
@@ -142,15 +143,17 @@ Complete **every** item before pressing **Start** or passing `--auto`:
   ```bash
   venv/bin/python scripts/touch_off.py show | tail -n 5   # must end with: READY
   ```
-- [ ] **Robot-Side Bin Wall Clearance (Until Devin's PR #58 Wall Filter Lands on Bench):**
-  - **Do NOT place blocks within `10 cm` of the grey source bin's robot-side (`y_min`) wall** (forearm vs `cam1` bucket keep-out protection, PR #56).
+- [ ] **Robot-Side Bin Wall Clearance & PR #56 FK Keep-Out:**
+  - On `claude/pickrim-bench` (PR #48): **PR #58/#61/#63 `--cam1-wall 0.07` (`7 cm` at `x ≥ 0.17 m`) is already merged and ON by default** (skipping near-wall low moves, disabling near-wall knock-offs, and forcing east rim flips); avoid placing blocks within `7 cm` of the grey source bin's robot-side (`y_min`) wall so they stay pickable.
+  - On `main` / PR #34 checkouts without `--cam1-wall`: **do NOT place blocks within `10 cm` of the grey source bin's robot-side (`y_min`) wall** (forearm vs `cam1` stack protection).
+  - **PR #56 FK `cam1` keep-out (`forgis/fk.py`, on `main`):** **OFF by default** unless `FORGIS_FENCE_KEEP_OUT=1` is exported — per Yubo, **keep `FORGIS_FENCE_KEEP_OUT` OFF for the bench** (rely on `--cam1-wall 0.07` on `claude/pickrim-bench`).
 - [ ] **Arm State & Single-Controller Rule:**
   - Move arm cleanly to survey pose: `venv/bin/python scripts/go_home.py --pose source_above`
   - Confirm `mode == 'ready'`, freedrive OFF, gamepad jogging OFF, gripper jaws **empty** and undamaged (pink fingertips seated).
   - Confirm **only ONE process** is commanding the arm (`pgrep -af "operator_ui|pickrim_bench|jog_home|try_learned_stage1"`).
-  - Clear any stale local STOP latch only **after** confirming the cell is clear (restarting the bench creates a fresh start timestamp; a latch newer than the run start will immediately refuse motion).
+  - Clear any stale local STOP latch only **after** confirming the cell is clear (restarting `pickrim_bench.py` creates a fresh start timestamp; a latch newer than the run start immediately refuses motion).
 - [ ] **Inspector Model & Camera Health:**
-  - Verify inspector model file exists (`ls -lh data/inspector/model_live.json data/inspector/model.json`).
+  - Verify the active model file exists: on `main`, `forgis/defect.py` defaults to `data/inspector/model.json` (`FORGIS_DEFECT_MODEL` overrides; `operator_ui.py` also accepts `--anomaly-model` for legacy `BlockAnomalyScorer`); on `claude/pickrim-bench`, `pickrim_bench.py` defaults to `data/inspector/model_live.json` (fallback `model.json`, override `--inspector-model`). Check `ls -lh data/inspector/model.json data/inspector/model_live.json`.
   - Confirm both `cam1` (upright + cropped in policy view) and `cam2` (wrist) show crisp, untorn, well-exposed live frames (`TargetBrightness=72` lighting/canopy in place).
 
 ---
@@ -159,15 +162,18 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 
 | Fault / Symptom | Immediate Action | Do NOT Do | Safe Recovery Sequence |
 |---|---|---|---|
-| **Stuck / hooked block on pink fingertip (`STILL STUCK` / `StuckBlock`)** | Stop script (`Ctrl-C` or Cell Monitor STOP). Verify arm is completely motionless. | **Do NOT** auto-resume or command wide-open blindly while hooked. | 1. Confirm arm halted (`mode == 'ready'`, not moving). 2. Clear block manually (or use teach pendant / safe jog if needed). 3. Visually verify jaws empty (`width` clean). 4. `go_home.py --pose source_above`. 5. Restart script manually. |
-| **Protective stop or hardware E-STOP** | **`Ctrl-C` the running script FIRST — BEFORE resetting the robot!** | **Do NOT** reset pendant while a script or retry loop is still alive. | 1. Press `Ctrl-C` on the terminal (PR #53 latches `RunAborted` and never auto-resumes `--repeat 0`; Operator UI latches E-STOP until Reset). 2. Inspect cell and clear physical obstruction. 3. Reset E-STOP / protective stop on teach pendant (`≥ 5.5 s` cool-down). 4. Confirm `mode == 'ready'`. 5. Run `venv/bin/python scripts/go_home.py --pose source_above`. 6. Click Reset Kit (if UI) and restart manually. |
-| **Jetson frame server death / `503` / Wi-Fi hiccup** | Check `FrameServerCams` error or `GET /health` on `:5570`. | **Do NOT** keep streaming learned servo chunks on stale frames. | 1. If `503` / 0 frames: run the 1 s throwaway `record_start`/`record_stop(keep=False)` (Step 1.1) to restore dataset mode. 2. If connection refused: restart `jetson_frame_server.py` on Jetson (Step 1.1). 3. If Jetson server cannot recover: drop `--frame-server` and use `--stop-and-go` (uses `cell.image()`), or switch Stage 1 to `scripted`. Note: `ResilientCell` (PR #50) rides out brief `< 5 s` read drops automatically, fails closed on unanswered moves (`allow_unanswered_move_resume=False`) and outages `≥ 5 s`, and never retries servo streams. |
+| **Stuck / hooked block on pink fingertip (`STILL STUCK` / `StuckBlock`)** | Stop script (`Ctrl-C` or Cell Monitor STOP). Verify arm is completely motionless. | **Do NOT** auto-resume or command wide-open blindly while hooked. | 1. Confirm arm halted (`mode == 'ready'`, not moving; on `claude/pickrim-bench` PR #48, PR #53 + PR #58 immediately raise fatal `StuckBlock` with no near-wall knock-off while `--cam1-wall > 0`). 2. Clear block manually (or use teach pendant / safe jog if needed). 3. Visually verify jaws empty (`width` clean). 4. `go_home.py --pose source_above`. 5. Restart script manually. |
+| **Protective stop or hardware E-STOP** | **`Ctrl-C` the running script FIRST — BEFORE resetting the robot!** | **Do NOT** reset pendant while a script or retry loop is still alive. | 1. Press `Ctrl-C` on the terminal (on `claude/pickrim-bench` PR #48, PR #53 is already merged and latches `RunAborted`, never auto-resuming `--repeat 0`; on `main`, Operator UI latches E-STOP until Reset). 2. Inspect cell and clear physical obstruction. 3. Reset E-STOP / protective stop on teach pendant (`≥ 5.5 s` cool-down). 4. Confirm `mode == 'ready'`. 5. Run `venv/bin/python scripts/go_home.py --pose source_above`. 6. Click Reset Kit (if UI) and restart manually. |
+| **Jetson frame server death / `503` / Wi-Fi hiccup** | Check `FrameServerCams` error or `GET /health` on `:5570`. | **Do NOT** keep streaming learned servo chunks on stale frames. | 1. If `503` / 0 frames: run the 1 s throwaway `record_start`/`record_stop(keep=False)` (Step 1.1) to restore dataset mode. 2. If connection refused: restart `jetson_frame_server.py` on Jetson (Step 1.1). 3. If Jetson server cannot recover: drop `--frame-server` and use `--stop-and-go` (uses `cell.image()`), or switch Stage 1 to `scripted`. Note: `forgis/resilient_cell.py` lives in **PR #50 (`antigravity/resilient-cell` @ `5121618`, NOT yet on `main`)** (rides out `< 5 s` read drops, fails closed on unanswered moves `allow_unanswered_move_resume=False` and outages `≥ 5 s`, never retries servo streams, `DEFAULT_USE_MONITOR_STOP_LATCH=True`); `scripts/pickrim_bench.py` on `claude/pickrim-bench` (PR #48) has its own built-in `ResilientCell` (`--reconnect-s 180` / `budget_s=180 s`, reads `STOP_LATCH` by default). |
 | **Cell gateway restart** | Stop all laptop clients (`Ctrl-C`); wait for gateway service to come back. | **Do NOT** immediately send a gripper command if a block is held (re-activation cycles full open/close!). | 1. Check `venv/bin/python -c "from forgis.cell import connect; c=connect(10); print(c.state()['mode'], c.gripper_state())"`. 2. Confirm `mode == 'ready'`, sane `position` / `tcp_pose`, and check whether jaws hold a block (if holding, move over `reject_above` or clear manually before any gripper call). 3. Re-trigger dataset mode (Step 1.1) and verify `jetson_frame_server.py`. 4. Run `go_home.py --pose source_above`, then restart demo script. |
 
-### Critical Note on PR #53 STOP Latch (`~/.forgis/stop_latch`)
-- Clicking **STOP** in `scripts/cell_monitor.py` writes `time.time()` to `~/.forgis/stop_latch` (within `≤ 50 ms`) *before* sending `cell.stop()`.
-- Any `pickrim_bench.py` or `ResilientCell` run started *before* that timestamp immediately raises `RunAborted` / `StopRequested` and refuses all further arm or gripper commands — even if the STOP landed in the gap between two moves *(for `pickrim_bench.py`, **once PR #53 is merged into `claude/pickrim-bench` — until then, use the hardware E-stop or `Ctrl-C` in the bench terminal**)*.
-- Because the latch is a local file, the Cell Monitor and the active bench/orchestrator **must run on the same host** (or share `FORGIS_STOP_LATCH`).
+### Critical Note on STOP Latch (`~/.forgis/stop_latch`)
+- Clicking **STOP** in `scripts/cell_monitor.py` (on `main`, PR #59/#60) writes `time.time()` to `~/.forgis/stop_latch` (within `≤ 50 ms`, skipped on `--fake`) *before* sending `cell.stop()`.
+- **Who reads `~/.forgis/stop_latch`:**
+  - `scripts/pickrim_bench.py` on **`claude/pickrim-bench` (PR #48, PR #53 already merged)** — its built-in `ResilientCell` (`budget_s=180 s`) reads `STOP_LATCH` by default and raises `RunAborted` with zero further arm or gripper commands even if STOP landed between moves.
+  - `forgis/resilient_cell.py` on **PR #50 (`antigravity/resilient-cell` @ `5121618`, NOT yet on `main`)** — `DEFAULT_USE_MONITOR_STOP_LATCH=True`, raises `StopRequested`.
+  - **Current `main` controllers** (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) **do NOT read `~/.forgis/stop_latch` yet** — until PR #50 / orchestrator latch checking lands on `main`, use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` in the terminal.
+- Because the latch is a local file, the Cell Monitor and the active bench / `ResilientCell` **must run on the same host** (or share `FORGIS_STOP_LATCH`).
 
 ---
 
