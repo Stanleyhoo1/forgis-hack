@@ -5,7 +5,8 @@ the target left in) -> open+intact: kit box / defect: reject box (#34 release he
         --air-margin 0.010 --repeat 10
 Order (Stanley: clear whatever we can first): looks open side up (silver busbar from the survey) > unknown > looks
 closed; isolated before touching; a block found closed side up is skipped while other candidates remain and flipped
-last. A block touching another of its colour is set down on its own (same side up) before any verdict.
+last. A block touching another of its colour: KIT stands (a cut outline only looks worse); REJECT/unreadable -> set
+down on its own (same side up), inspected right there and finished in the same cycle.
 Other main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
 2026-12-13 00:36: held open side up, landed closed side up).
 
@@ -1641,8 +1642,7 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     z_set = fz + tcp_over_underside + 0.008  # block underside 8 mm over the floor
     transit = runner._effective_transit_z_m()
     pre = runner.preopen_actual_mm(colour)
-    print(f"   ISOLATE: setting it down on its own at ({dest[0]:.3f}, {dest[1]:.3f}), same side up; "
-          "the next cycle inspects it there")
+    print(f"   ISOLATE: setting it down on its own at ({dest[0]:.3f}, {dest[1]:.3f}), same side up, to look at it there")
     move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, label="isolate:above")
     move_l(runner, [dest[0], dest[1], z_set + 0.03], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="down",
            label="isolate:down")
@@ -1654,8 +1654,10 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
            label="isolate:up")
     if not release_check(cell, runner, stop, empty_ref):
         print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
-        return False
-    return True
+        return None
+    global BIN_POINTS
+    BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
+    return dest
 
 
 def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: bytes) -> bool:
@@ -1746,10 +1748,12 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
         try:
             route, part, colour = choose_and_inspect(cell, runner, stop, ranked[:4])
             if part.get("refined") or part.get("split"):
-                if route != "FLIP":
-                    print(f"   it touches another {colour} block: no verdict ({route}) on a cut-out outline - "
-                          "isolate it first")
+                if route in ("REJECT", "UNKNOWN"):
+                    print(f"   it touches another {colour} block: a cut-out outline looks damaged, so no {route} on it - "
+                          "set it down on its own and look again")
                     route = "ISOLATE"
+                elif route == "KIT":
+                    print("   it touches another block, but a cut-out outline only ever looks worse: KIT stands")
             elif route == "UNKNOWN":
                 print("   can't read this block: leaving it")
                 return False
@@ -1764,7 +1768,18 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 print(f"   looking again for a second try, gripping the other way ({GRIP} grip)")
             empty_ref = empty_reference(cell, runner, stop)
     if route == "ISOLATE":
-        return isolate_in_bin(cell, runner, stop, part, colour, q_grasp, tcp_over_underside, ref, empty_ref)
+        dest = isolate_in_bin(cell, runner, stop, part, colour, q_grasp, tcp_over_underside, ref, empty_ref)
+        if dest is None:
+            return False
+        try:  # look at it right where it now lies on its own, and finish it in this cycle
+            route, part, colour = inspect_at_hover(cell, runner, stop, dict(part, c=np.asarray(dest), nbrs=[]))
+            if route == "UNKNOWN" or part.get("refined") or part.get("split"):
+                print(f"   still no clean look ({route}): leaving it for the next cycle")
+                return True
+            q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
+        except RuntimeError as e:
+            print(f"   re-pick after setting it down failed: {e} (it's on its own now; the next cycle tries again)")
+            return True
     if route == "FLIP":
         print("   closed side up and nothing else can go into a box: rim flip (a later cycle inspects it open side up)")
         DEFERRED[:] = [d for d in DEFERRED if math.dist(d, runner._target_xyz[:2]) >= 0.02]
