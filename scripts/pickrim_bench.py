@@ -2100,9 +2100,21 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     """A block that was touching another of its colour can't be inspected reliably (their jagged ends interlock: any
     cut leaves a damaged-looking outline, live 03:07). Set it down, same side up, in the nearest clear spot where it
     is pickable on its own; the next cycle inspects it there."""
+    global BIN_POINTS
     st = cell.state()
     R = rot(st["tcp_pose"][3:7])
-    others = others_than(part["pts"])
+    # only THIS block's own footprint is left out of the obstacles - not part["pts"]: up close a touching neighbour can
+    # be in that outline, and the spot 3 cm away 'looked clear' right against it (Yubo's run 07:04: set down still
+    # touching, no clean look, twice)
+    others = BIN_POINTS
+    if len(others):
+        L = min(float(part.get("long", 60.0)), 66.0) / 2000.0 + 0.004
+        W = min(float(part.get("short", 46.5)), 52.0) / 2000.0 + 0.004
+        yaw = float(part.get("long_yaw", 0.0))
+        d = others - np.asarray(part["c"][:2], float)
+        u = d[:, 0] * math.cos(yaw) + d[:, 1] * math.sin(yaw)
+        v = -d[:, 0] * math.sin(yaw) + d[:, 1] * math.cos(yaw)
+        others = others[(np.abs(u) > L) | (np.abs(v) > W)]
     sb = runner.floor.source_bin
     grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
             for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
@@ -2114,7 +2126,13 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
         if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < ISOLATE_CLEAR_M).sum()) >= 3:
             continue
         if evaluate_part(runner, dict(part, c=np.asarray(d)), colour, float(st["position"][5]),
-                         math.atan2(R[1, 0], R[0, 0]), others) is not None:
+                         math.atan2(R[1, 0], R[0, 0]), others) is None:
+            continue
+        # the set-down itself goes at the angle the block is HELD at: that must clear the walls there too (mock after
+        # the 06:52 re-measure: a spot 8 cm from the east wall passed for a fresh grip, the held angle was refused)
+        zd = float(runner.floor.z_at(d[0], d[1])) + tcp_over_underside + 0.008
+        prd = runner.preopen_actual_mm(colour)
+        if all(runner.check_bin_wall_clearance(d[0], d[1], z, opening_mm=prd, quat=q)[0] for z in (zd, zd + 0.03)):
             dest = d
             break
     if dest is None:
@@ -2136,7 +2154,6 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
            label="isolate:up")
     if not release_check(cell, runner, stop, empty_ref):
         raise StuckBlock("block still stuck on a finger after 2 knocks")
-    global BIN_POINTS
     BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
     return dest
 
