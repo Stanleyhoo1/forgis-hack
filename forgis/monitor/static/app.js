@@ -51,7 +51,10 @@ function stop(trigger) {
       clearTimeout(slow);
       const ms = Math.round(performance.now() - t0);
       clog('info', 'STOP round trip ' + ms + ' ms');
-      if (r.ok && j.ok) say('STOP sent: ' + j.results.stop, false);
+      if (r.ok && j.ok && j.results.latch) {
+        clog('error', 'STOP latch failed: ' + j.results.latch);
+        say('STOP sent: ' + j.results.stop + ' - but a bench on this computer did NOT get it (' + j.results.latch + '): Ctrl-C it', true);
+      } else if (r.ok && j.ok) say('STOP sent: ' + j.results.stop, false);
       else say('STOP FAILED: ' + JSON.stringify(j.results || j.error) + ': use the emergency stop', true);
     }))
     .catch(e => { clearTimeout(slow); say('STOP FAILED (' + e + '): use the emergency stop', true); })

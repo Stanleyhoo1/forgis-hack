@@ -416,12 +416,19 @@ class CellHub:
         if reason == "button":
             ms = (time.monotonic() - t_start) * 1000 if t_start else None
             fd = f" (freedrive_off -> {results.get('freedrive_off')!r})" if freedrive_off else ""
+            latch_note = f" [LATCH FAILED: {results['latch']}]" if results.get("latch") else ""
             who = f" from tab {str(tab)[:6]}" + (f" [{ip}]" if ip else "") if tab else ""
-            lvl = "error" if str(results.get("stop", "")).startswith("error") else "info"
+            lvl = ("error" if str(results.get("stop", "")).startswith("error") or results.get("latch")
+                   else "info")
             try:
                 self.logs.add(lvl, "stop",
-                              f"STOP ({trigger or 'unknown'}){who}: stop -> {results.get('stop')!r}{fd}"
+                              f"STOP ({trigger or 'unknown'}){who}: stop -> {results.get('stop')!r}{fd}{latch_note}"
                               + (f" in {ms:.1f} ms" if ms is not None else ""))
+            except ValueError:
+                pass
+        elif results.get("latch"):
+            try:
+                self.logs.add("error", "stop", f"STOP ({reason}) latch failed: {results['latch']}")
             except ValueError:
                 pass
         return results

@@ -1,15 +1,18 @@
 """STOP and the (allow_motion-gated) motion actions.
 
-stop(): the FIRST statement calls control_cell.stop() — no lock, no queue, no
-waiting on anything — then (optionally) freedrive(False), then
-servo_stop()/gripper_stop()/stop() best effort. Motion actions run in a worker
-thread; the busy lock covers only the flag, never a motion call.
+stop(): touches STOP_LATCH (a local file, in a thread, waiting 50 ms at most),
+then calls control_cell.stop() — no lock, no queue, no waiting on anything —
+then (optionally) freedrive(False), then servo_stop()/gripper_stop()/stop()
+best effort. Motion actions run in a worker thread; the busy lock covers only
+the flag, never a motion call.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from pathlib import Path
 
 from forgis.monitor.hub import to_jsonable
 
@@ -51,8 +54,41 @@ class _StopGuard:
         return guarded
 
 
+# touched before every real-cell STOP: a program on this computer (scripts/pickrim_bench.py / ResilientCell) sees a
+# STOP pressed while the arm was idle, which the cell itself latches nowhere (its mode stays 'ready')
+STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis" / "stop_latch")
+_INITIAL_STOP_LATCH = STOP_LATCH
+
+
+def _stop_latch_path() -> Path:
+    if STOP_LATCH != _INITIAL_STOP_LATCH:
+        return STOP_LATCH
+    env = os.environ.get("FORGIS_STOP_LATCH")
+    return Path(env) if env else STOP_LATCH
+
+
 def stop(control_cell, freedrive_off: bool = False) -> dict:
     results = {}
+    latch, latch_err = None, []
+    if not getattr(control_cell, "is_fake", False):  # a simulator's STOP must not end a live bench run
+        latch_path = _stop_latch_path()
+
+        def touch():
+            try:
+                latch_path.parent.mkdir(parents=True, exist_ok=True)
+                latch_path.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
+            except OSError as e:
+                latch_err.append(str(e))
+
+        # written before the stop (a bench between two moves sees it before its next one: a local write takes well
+        # under a ms), in a thread so a stalled disk holds the stop back 50 ms at most
+        try:
+            latch = threading.Thread(target=touch, name="stop-latch", daemon=True)
+            latch.start()
+            latch.join(0.05)
+        except Exception as e:  # noqa: BLE001 - no thread: the stop goes out anyway
+            latch = None
+            results["latch"] = f"error: {e}"
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001
@@ -70,6 +106,10 @@ def stop(control_cell, freedrive_off: bool = False) -> dict:
             results[key] = getattr(control_cell, name)()
         except Exception as e:  # noqa: BLE001 - servo may not be active; fine
             results[key] = f"error: {e}"
+    if latch is not None:
+        latch.join(0.5)
+        if latch_err or latch.is_alive():
+            results["latch"] = f"error: {latch_err[0] if latch_err else 'not written within 0.5 s'}"
     return results
 
 

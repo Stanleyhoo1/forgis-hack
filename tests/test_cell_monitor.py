@@ -5,15 +5,26 @@
 
 from __future__ import annotations
 
+import atexit
 import glob
 import http.client as http_client
 import json
 import math
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
 from pathlib import Path
+
+# Isolate monitor latch/status files away from real ~/.forgis/* during tests
+_TEST_STATE_DIR = Path(tempfile.mkdtemp(prefix="forgis_monitor_test_"))
+atexit.register(lambda: shutil.rmtree(_TEST_STATE_DIR, ignore_errors=True))
+os.environ.setdefault("FORGIS_STOP_LATCH", str(_TEST_STATE_DIR / "stop_latch"))
+os.environ.setdefault("FORGIS_PAUSE_LATCH", str(_TEST_STATE_DIR / "pause_after_cycle"))
+os.environ.setdefault("FORGIS_RUN_STATUS", str(_TEST_STATE_DIR / "run_status.json"))
 
 from forgis.monitor.fake_cell import FakeCell, Unreachable
 from forgis.monitor.hub import CellHub
@@ -1121,6 +1132,124 @@ console.log(JSON.stringify(out));
                 ]
                 for g, e_, name in checks:
                     self.assertLess(np.abs(e_ - g).max(), 1e-3, f"{tag} {name} pose{qi}")
+
+
+class TestStopLatch(unittest.TestCase):
+    """PR #53 STOP-latch-first semantics preserved cleanly on top of yubo/monitor-wip."""
+
+    def test_real_cell_touches_latch_before_stop_and_writes_exact_timestamp(self):
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "stop_latch"
+            events = []
+            t_before = time.time()
+
+            class RealLikeCell:
+                is_fake = False
+
+                def stop(self):
+                    events.append(("stop", latch.is_file()))
+                    return "stopped"
+
+                def servo_stop(self):
+                    return "ok"
+
+                def gripper_stop(self):
+                    return "ok"
+
+                def freedrive(self, on):
+                    events.append(("freedrive", on))
+                    return f"freedrive({on})"
+
+            with unittest.mock.patch.object(controls, "STOP_LATCH", latch):
+                res = controls.stop(RealLikeCell(), freedrive_off=True)
+
+            self.assertEqual(res["stop"], "stopped")
+            self.assertEqual(res["freedrive_off"], "freedrive(False)")
+            self.assertNotIn("latch", res)
+            self.assertEqual(events[0], ("stop", True), "STOP_LATCH must land before control_cell.stop()")
+            self.assertTrue(latch.is_file())
+            ts = float(latch.read_text().strip())
+            self.assertGreaterEqual(ts, t_before - 0.05)
+
+    def test_fake_cell_never_touches_stop_latch(self):
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "stop_latch"
+            fake = FakeCell()
+            self.assertTrue(getattr(fake, "is_fake", False))
+            with unittest.mock.patch.object(controls, "STOP_LATCH", latch):
+                res = controls.stop(fake)
+            self.assertEqual(res["stop"], "stopped")
+            self.assertNotIn("latch", res)
+            self.assertFalse(latch.exists(), "FakeCell STOP must never touch bench STOP_LATCH")
+
+    def test_latch_error_never_blocks_stop_and_surfaces_warning_and_log(self):
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            # Make parent a regular file so mkdir/write fails with OSError
+            blocker = Path(td) / "not_a_dir"
+            blocker.write_text("x")
+            bad_latch = blocker / "stop_latch"
+
+            class RealLikeCell(FakeCell):
+                is_fake = False
+
+            cell = RealLikeCell()
+            with unittest.mock.patch.object(controls, "STOP_LATCH", bad_latch):
+                f = ServerFixture(fake=cell, allow_motion=False)
+                try:
+                    code, body = post(f.port, "/api/stop", {"trigger": "button"})
+                    self.assertEqual(code, 200)
+                    j = json.loads(body)
+                    self.assertTrue(j["ok"])
+                    self.assertEqual(j["results"]["stop"], "stopped")
+                    self.assertIn("latch", j["results"])
+                    self.assertTrue(j["results"]["latch"].startswith("error:"))
+                    stop_logs = [e for e in f.hub.logs.all() if e["source"] == "stop" and e["level"] == "error"]
+                    self.assertTrue(any("LATCH FAILED" in e["msg"] for e in stop_logs), stop_logs)
+                finally:
+                    f.close()
+        app_js = (ROOT / "forgis/monitor/static/app.js").read_text()
+        self.assertIn("j.results.latch", app_js)
+        self.assertIn("did NOT get it", app_js)
+
+    def test_stalled_latch_disk_holds_stop_at_most_50ms(self):
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "stop_latch"
+            orig_write = Path.write_text
+
+            def slow_write(self_p, *a, **kw):
+                if self_p == latch:
+                    time.sleep(0.25)
+                return orig_write(self_p, *a, **kw)
+
+            t_stop_called = []
+
+            class RealLikeCell:
+                is_fake = False
+
+                def stop(self):
+                    t_stop_called.append(time.monotonic())
+                    return "stopped"
+
+                def servo_stop(self):
+                    return "ok"
+
+                def gripper_stop(self):
+                    return "ok"
+
+            with unittest.mock.patch.object(controls, "STOP_LATCH", latch), \
+                    unittest.mock.patch.object(Path, "write_text", slow_write):
+                t0 = time.monotonic()
+                res = controls.stop(RealLikeCell())
+            self.assertEqual(res["stop"], "stopped")
+            self.assertLess(t_stop_called[0] - t0, 0.15, "stalled latch must hold stop() <= ~50 ms")
 
 
 if __name__ == "__main__":
