@@ -659,7 +659,14 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
     return p
 
 
-SINGLE_MAX_MM = (75.0, 58.0)  # a blob longer/wider than this is several blocks touching: split it
+SINGLE_MAX_MM = (70.0, 58.0)  # a blob longer/wider than this is several blocks touching: split it (RS PRO measures
+                              # 60-66 x 46-55; a 75 x 49 'block' was a black + a touching beige, live 05:31)
+
+
+def is_single(colour: str, long_mm: float, short_mm: float) -> bool:
+    if colour == "beige":
+        return 32.0 <= long_mm <= 55.0 and 28.0 <= short_mm <= 55.0
+    return 45.0 <= long_mm <= 70.0 and 35.0 <= short_mm <= 58.0
 
 
 def _rect_on_plane(runner, rect, w, h, tcp_pose, top_z):
@@ -784,7 +791,7 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
         inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
         if inf is None:
             continue
-        single = 40.0 <= inf[1] <= 85.0 and 28.0 <= inf[2] <= 65.0
+        single = is_single(col, inf[1], inf[2])
         err = abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col))
         cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": single, "err": err, "px": a})
     cands.sort(key=lambda c: (not c["single"], c["err"]))
@@ -806,7 +813,7 @@ def _split_rec(runner, mask, w, h, tcp_pose, depth: int = 0) -> list:
     info = _part_info(runner, mask, w, h, tcp_pose)
     if info is None:
         return []
-    if depth >= 4 or (info[1] <= SINGLE_MAX_MM[0] and info[2] <= SINGLE_MAX_MM[1]):
+    if depth >= 4 or (info[1] <= SINGLE_MAX_MM[0] and info[2] <= SINGLE_MAX_MM[1]):  # (beige: smaller, same rule)
         return [(mask, info)]
     pieces = _split(mask)
     if len(pieces) == 1:
@@ -870,14 +877,28 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
             if c["colour"] != colour:
                 continue
             pieces = [(c["mask"], c["info"])]
-            if not c["single"]:  # FastSAM sometimes keeps two touching blocks as one outline: split by block size
-                pieces = _split_rec(runner, c["mask"], w, h, tcp_pose) or pieces
+            if not c["single"]:
+                # a different-colour neighbour inside the outline (black + touching beige, live 05:31): keep this colour
+                cmk = _main_defect().colour_masks(img)
+                own = (cmk[colour] & ~cmk["blue"]) if colour == "black" else cmk[colour]
+                sub = ((c["mask"] > 0) & own).astype(np.uint8)
+                k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                sub = cv2.morphologyEx(cv2.morphologyEx(sub, cv2.MORPH_CLOSE, k7), cv2.MORPH_OPEN, k7)
+                ncc_, lab_, st_, _ = cv2.connectedComponentsWithStats(sub)
+                if ncc_ > 1:
+                    big = 1 + int(np.argmax(st_[1:, cv2.CC_STAT_AREA]))
+                    sub = (lab_ == big).astype(np.uint8)
+                    sinf = _part_info(runner, sub, w, h, tcp_pose)
+                    if sinf is not None and is_single(colour, sinf[1], sinf[2]):
+                        pieces = [(sub, sinf)]
+            if not is_single(colour, pieces[0][1][1], pieces[0][1][2]):  # touching same-colour blocks: split by size
+                pieces = _split_rec(runner, pieces[0][0], w, h, tcp_pose) or pieces
             for pm, inf in pieces:
                 if any(math.dist(q["c"], inf[0]) < 0.015 for q in parts):  # the same block from another outline
                     continue
                 vs, us = np.nonzero(pm)
                 parts.append({"colour": colour, "mask": pm, "c": inf[0], "long": inf[1], "short": inf[2],
-                              "long_yaw": inf[3], "single": 40.0 <= inf[1] <= 85.0 and 28.0 <= inf[2] <= 65.0,
+                              "long_yaw": inf[3], "single": is_single(colour, inf[1], inf[2]),
                               "split": c["touching"] or len(pieces) > 1, "sam": True,
                               "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
         _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
@@ -898,7 +919,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
                 continue
             vs, us = np.nonzero(pc)
             parts.append({"colour": colour, "mask": pc, "c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
-                          "single": 40.0 <= inf[1] <= 80.0 and 30.0 <= inf[2] <= 62.0, "split": len(pieces) > 1,
+                          "single": is_single(colour, inf[1], inf[2]), "split": len(pieces) > 1,
                           "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
     _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
     return parts
@@ -996,7 +1017,7 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     if GRIP in ("long", "auto") and long_nom > short_w + 5:
         options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
                         {"grip_mm": long_nom, "other_mm": short_w}))
-    if GRIP in ("short", "auto"):
+    if GRIP in ("short", "auto") or square or long_nom <= short_w + 5:  # beige (WTN 4, square): either way
         options.append(("short", short_w, yaws, {}))
     best = None
     for name, w_mm, bases, kw in options:
@@ -1451,6 +1472,15 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     sb_ = sam_blocks(jpeg, runner, tcp_pose, 200, 15000)
     for c in (sb_ or []):  # FastSAM: every block-coloured object of a block's size or a cluster's
         blk[c["mask"] > 0] = 1
+    if sb_ is not None:  # ... and every block-SIZED outline whatever its colour: under bright light beige blocks fail
+        for mk in (fastsam_masks(jpeg) if fastsam_masks(jpeg) is not None else []):  # the colour test (live 05:31: a
+            mk = (mk > 0) & (keep > 0)                                                # fingertip landed on one)
+            a = int(mk.sum())
+            if not 400 <= a <= 12000:
+                continue
+            inf = _part_info(runner, mk.astype(np.uint8), w, h, tcp_pose)
+            if inf is not None and 35.0 <= inf[1] <= 90.0 and 25.0 <= inf[2] <= 65.0:
+                blk[mk] = 1
     for col in (() if sb_ is not None else ("blue", "black", "beige")):
         mc = ((m[col] & ~m["blue"]) if col == "black" else m[col]).astype(np.uint8) * keep
         mc = cv2.morphologyEx(mc, cv2.MORPH_OPEN, k5)
@@ -1737,7 +1767,7 @@ def open_gripper_mm(runner, actual_mm: float, stop=None) -> None:
 
 def open_to_release(runner, stop) -> None:
     open_gripper_mm(runner, LAST_GRIP_MM + RELEASE_EXTRA_MM, stop)
-GRIP = "auto"  # --grip: close across the block's short side (46.5 mm), its long side (60 mm), or whichever fits
+GRIP = "long"  # --grip: close across the block's short side (46.5 mm), its long side (60 mm), or whichever fits
 SQUEEZE_MM = 20.0  # --squeeze: close target this far INSIDE the block's width (our soft tips give way: 7 mm held nothing)
 GRIP_FORCE_N = 50.0  # --grip-force (long grip)
 SQUEEZE_SHORT_MM = 28.0  # (unused since closing fully at a force limit)
@@ -1764,8 +1794,11 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
         # the block's own footprint in the bin-wide photo isn't quite where the close-up puts it: without this its own
         # pixels count as a neighbour right at its fingers (live 04:48: 'pickable' in the survey, refused up close)
         sp = np.asarray(part["survey_pts"])[::3]
+        op = np.asarray(part["pts"])[::3]
         d = np.min(np.hypot(others[:, None, 0] - sp[None, :, 0], others[:, None, 1] - sp[None, :, 1]), axis=1)
-        others = others[d > 0.008]
+        near_own = np.min(np.hypot(others[:, None, 0] - op[None, :, 0], others[:, None, 1] - op[None, :, 1]), axis=1)
+        # only where the close-up also sees this block: a neighbour merged into the survey outline stays an obstacle
+        others = others[(d > 0.008) | (near_own > 0.015)]
     ev = evaluate_part(runner, part, colour, float(q_now[5]), yaw_now, others, verbose=True)
     best, grasp_w, side = (ev[2], ev[1], ev[0]) if ev else (None, runner.grasp_width_mm_for_color(colour), "")
     preopen = runner.preopen_actual_mm(colour)
@@ -2022,16 +2055,15 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
         return False
     open_to_release(runner, stop)
     time.sleep(0.8)
-    if route == "KIT":
-        runner._kit_drop_count += 1
-    else:
-        runner._reject_drop_count += 1
+    attr = "_kit_drop_count" if route == "KIT" else "_reject_drop_count"
+    setattr(runner, attr, getattr(runner, attr, 0) + 1)
     move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, monotonic_z_dir="up", label="release lift")
     if not release_check(cell, runner, stop, empty_ref):
         print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
         return False
     STATS["kit" if route == "KIT" else "reject"] += 1
-    print(f"   {route} done ({colour}); kit drops {runner._kit_drop_count}, reject drops {runner._reject_drop_count}")
+    print(f"   {route} done ({colour}); kit drops {getattr(runner, '_kit_drop_count', 0)}, "
+          f"reject drops {getattr(runner, '_reject_drop_count', 0)}")
     return True
 
 
@@ -2331,8 +2363,10 @@ def main() -> int:
     ap.add_argument("--repeat", type=int, default=1, help="cycles; kit mode: 0 = until the bin is empty")
     ap.add_argument("--grasp-lower", type=float, default=None, help="tips this much (m) under #34's mid-block grasp "
                     "height (default 0.001)")
-    ap.add_argument("--grip", choices=("auto", "short", "long"), default="auto",
-                    help="close across the block's short side (46.5 mm), long side (60 mm) or whichever fits the walls")
+    ap.add_argument("--grip", choices=("auto", "short", "long"), default="long",
+                    help="long (default): fingers on the block's ends only, a block where that can't fit is nudged; "
+                    "the short grip (fingers on the notched long sides) slipped out every time live (05:00-05:33, 6/6). "
+                    "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
     ap.add_argument("--squeeze-short", type=float, default=28.0, help="short grip: close this many mm inside the block")
@@ -2363,6 +2397,10 @@ def main() -> int:
     rkw = _kw_ok(FallbackPolicyRunner.__init__, dict(flip_tilt_deg=args.tilt, staging_pad_height_m=0.0,
                                                      pad_overhang_clear=False, move_l_speed=args.speed))
     runner = FallbackPolicyRunner(cell=cell, dry_run_motions=False, **rkw)
+    if args.mode in ("kit", "capture", "pickrim") and not hasattr(runner, "safe_release_z_m"):
+        print(f"not moving: {WT} is an old checkout (no #34 release / safety code). Run from wt_pick: "
+              "cd .../scratchpad/wt_pick && FLIP_WT=$PWD ...")
+        return 1
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     global SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N
