@@ -70,7 +70,7 @@ class StageResult:
     last_gripper_width_m: float | None = None
     steps: int = 0
     elapsed_s: float = 0.0
-    error_kind: str = ""  # "", "timeout", "protective_stop", "gripper_fault", "empty_survey", "fk_violation", "stopped"
+    error_kind: str = ""  # "", "timeout", "protective_stop", "gripper_fault", "empty_survey", "fk_violation", "wall_violation", "stopped"
 
 
 @dataclass
@@ -549,6 +549,7 @@ class LiveCellPolicyRunner:
         stop_and_go_wall_s: float | None = None,
         stop_and_go_still_tol_rad: float = 0.002,
         frame_source: Any | None = None,
+        wall_checker: Callable[..., tuple[bool, str]] | None = None,
     ) -> None:
         if stage1_handover not in STAGE1_HANDOVERS:
             raise ValueError(f"stage1_handover must be one of {STAGE1_HANDOVERS}")
@@ -570,6 +571,10 @@ class LiveCellPolicyRunner:
         self.require_forgis_fk = bool(require_forgis_fk)
         self.fk_checker = fk_checker if fk_checker is not None else _load_forgis_fk_checker()
         self._builtin_fk = _builtin_fk_checker()
+        # forgis/bin_walls.py: the source bin's walls, which forgis/fk.py's floor/table fence doesn't know about
+        if wall_checker is None:
+            from forgis.bin_walls import check_batch as wall_checker
+        self.wall_checker = wall_checker
         self._estop_latched = threading.Event()
         self._soft_stopped = threading.Event()
         self.max_servo_speed_rad_s = float(max_servo_speed_rad_s)
@@ -1033,6 +1038,22 @@ class LiveCellPolicyRunner:
                             ok=False,
                             reason=f"forgis.fk safety violation: {fk_reason}",
                             error_kind="fk_violation",
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    # the gripper's widest of now and what this chunk asks for: it may open while the chunk runs
+                    asked_w = None if grip_act is None else self._width_from_action(grip_act)
+                    wall_w = None if width_m is None else max(width_m, asked_w if asked_w is not None else width_m)
+                    wall_ok, wall_reason = self.wall_checker(positions, current=q_send, width_m=wall_w)
+                    if not wall_ok:
+                        # like a refused waypoint, not an E-STOP: end this servo, the orchestrator lifts straight up
+                        self._safe_servo_stop()
+                        return StageResult(
+                            ok=False,
+                            reason=f"bin wall fence: {wall_reason}",
+                            error_kind="wall_violation",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
