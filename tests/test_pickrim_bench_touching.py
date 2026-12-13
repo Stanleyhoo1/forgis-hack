@@ -60,3 +60,18 @@ def test_a_wall_or_shadow_segment_is_not_a_neighbour():
 def test_two_merged_touching_blocks_still_count():
     pair = _rect(322, 200, 560, 290)  # 238 x 90 px: ~2x the block
     assert pb.touching_neighbours(OWN, [OWN, pair]) == (1, 0)
+
+
+def test_a_merged_three_block_pile_still_counts():
+    """Yubo's review: a 3-block pile is ~3x; at 4.0 it stays a neighbour (black 2's walls were 4.75-9.33x)."""
+    pile = _rect(322, 200, 640, 300)  # 318 x 100 px: ~2.9x the block
+    assert pb.touching_neighbours(OWN, [OWN, pile]) == (1, 0)
+
+
+def test_a_beige_next_to_a_merged_pair_still_counts():
+    """A merged RS PRO pair next to a (smaller) beige is ~3.3-4.1x the beige: still a neighbour for beige."""
+    pair = _rect(322, 190, 640, 300)  # ~3.2x OWN
+    big4 = _rect(322, 150, 640, 330)  # ~5.3x OWN: over 4.0, under 4.0 x 1.68
+    assert pb.touching_neighbours(OWN, [OWN, pair], "beige") == (1, 0)
+    assert pb.touching_neighbours(OWN, [OWN, big4], "beige") == (1, 0)
+    assert pb.touching_neighbours(OWN, [OWN, big4], "blue") == (0, 1)

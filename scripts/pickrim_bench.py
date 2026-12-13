@@ -921,7 +921,7 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
         p["others_mask"] = others
         # touching ANY other block (Yubo's run 09:15: a black one against a good blue - painted out, it cut the blue's
         # outline straight: 'outline 2.41' -> REJECT; only same-colour neighbours counted as touching)
-        big, small = touching_neighbours(own, [c["mask"] > 0 for c in allb])
+        big, small = touching_neighbours(own, [c["mask"] > 0 for c in allb], colour)
         if big:
             p["touching_any"] = True
             print("   it touches another block in the close-up")
@@ -932,12 +932,16 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
 
 
 TOUCH_MIN_FRAC = 0.4  # a touching segment counts as a neighbouring BLOCK only at >= this share of the block's area
-TOUCH_MAX_FRAC = 3.0  # ... and at most this many times it: bigger is the bin's wall / its shadow, not a block (antigravity's
+TOUCH_MAX_FRAC = 4.0  # ... and at most this many times it: bigger is the bin's wall / its shadow, not a block (antigravity's
                       # replay, 12-13: black 2's 'neighbour' in 4/4 close-ups was a dark wall/shadow segment of 4.75-9.33x
                       # the block's area; two touching blocks merged into one segment are ~2x)
 
 
-def touching_neighbours(own, masks) -> tuple[int, int]:
+TOUCH_BEIGE_SCALE = (60.0 * 46.5) / (40.7 * 40.9)  # Yubo's review: a beige is ~1.68x smaller than an RS PRO block, so
+                                                   # its ratio to a merged RS PRO pair is 1.68x higher
+
+
+def touching_neighbours(own, masks, colour: str | None = None) -> tuple[int, int]:
     """Segments touching the block (within 6 px, >= 40 px of contact) that aren't the block itself (< 50 % inside it):
     (block-sized ones, smaller ones). Staged run 6 (12-13): black 2 (broken outline) was 'touching' in 3 of 4
     close-ups with no block within 8 cm - a small dark piece next to it (its shadow or a broken-off bit) - so its
@@ -952,7 +956,7 @@ def touching_neighbours(own, masks) -> tuple[int, int]:
             continue
         if int((grown & cm_ & ~own).sum()) < 40:
             continue
-        if n > TOUCH_MAX_FRAC * area:
+        if n > TOUCH_MAX_FRAC * (TOUCH_BEIGE_SCALE if colour == "beige" else 1.0) * area:
             small += 1  # a wall / shadow segment: logged with the small ones, never a neighbour
         elif n >= TOUCH_MIN_FRAC * area:
             big += 1
