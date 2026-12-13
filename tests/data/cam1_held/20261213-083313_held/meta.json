@@ -1,0 +1,54 @@
+{
+ "source": "data/cam1_present/20261213-083313_held (scripts/cam1_present_test.py, live, 2026-12-13)",
+ "note": "blue block, 0.25 m",
+ "step": "held",
+ "distance_m": 0.25,
+ "state_at_target": {
+  "position": [
+   -2.1825383345233362,
+   -1.1565343302539368,
+   1.5321572462665003,
+   -0.374935583477356,
+   -2.1661036650287073,
+   -1.5747903029071253
+  ],
+  "position_deg": [
+   -125.05,
+   -66.265,
+   87.786,
+   -21.482,
+   -124.109,
+   -90.229
+  ]
+ },
+ "gripper_at_capture": {
+  "reading_m": 0.06643137254901961,
+  "opening_mm": 44.0
+ },
+ "captures_cam1": [
+  {
+   "file": "cam1_0.jpg",
+   "latency_s": 0.126,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_1.jpg",
+   "latency_s": 2.839,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_2.jpg",
+   "latency_s": 0.106,
+   "size": [
+    1024,
+    768
+   ]
+  }
+ ]
+}

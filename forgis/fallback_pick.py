@@ -27,7 +27,9 @@ import json
 import math
 import threading
 import time
+import warnings
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -35,9 +37,20 @@ import cv2
 import numpy as np
 
 from forgis import tool as _tool
+from forgis.ik_move import _R_to_quat_xyzw, move_l_with_ik_fallback
 from forgis.inspector import detect_torn_rows, repair_torn_rows
-from forgis.kit_state import InspectionVerdict, RouteDecision
-from forgis.orchestrator import RobotTelemetry, StageResult, _flip_jpeg_180, _StopGuardedCell
+from forgis.kit_state import (
+    InspectionVerdict,
+    RouteDecision,
+    check_grasp_width as _legacy_check_grasp_width,
+)
+from forgis.orchestrator import (
+    CORRUPT_FLOOR_FALLBACK_Z_M,
+    RobotTelemetry,
+    StageResult,
+    _flip_jpeg_180,
+    _StopGuardedCell,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
@@ -52,6 +65,189 @@ DEFAULT_LINEAR_ACCEL = 0.8   # m/s^2
 DEFAULT_JOINT_ACCEL = 1.2    # rad/s^2
 DEFAULT_SETTLE_S = 0.4
 
+# PLAN.md §5.3 flip modes & Rim Ledge Flip defaults (Stanley's 23:08 cell-verified default flip method)
+VALID_FLIP_MODES: tuple[str, ...] = ("rim", "tilt")
+DEFAULT_FLIP_MODE = "rim"
+VALID_RIM_WALLS: tuple[str, ...] = ("near", "east", "west")
+DEFAULT_RIM_WALL = "near"
+DEFAULT_RIM_FLIP_X_M = 0.24                   # nominal X along source_bin near wall (clamped >= 6 cm from corners)
+RIM_FLIP_NEAR_CANDIDATE_XS_M: tuple[float, ...] = (0.24, 0.20, 0.28)
+RIM_FLIP_SIDE_CANDIDATE_YS_M: tuple[float, ...] = (0.590, 0.555, 0.625)
+RIM_FLIP_CORNER_MARGIN_M = 0.06               # stay >= 6 cm inside bin corners along the rim
+DEFAULT_RIM_INNER_EDGE_OFFSET_M = 0.0015      # inner near-rim edge offset (-y) from floor.json wall_lines['y_min']
+DEFAULT_RIM_FLIP_INSET_M = 0.008              # release block COM 8 mm inside the rim inner edge
+DEFAULT_RIM_FLIP_CLEARANCE_M = 0.005          # held block underside / fingertips 5 mm above wall_top_z
+RIM_FLIP_PRE_DESCEND_OFFSET_M = 0.030         # slow final 3 cm descent above rim release height
+RIM_FLIP_APPROACH_SPEED_M_S = 0.06            # approach speed down to release_tcp_z + 3 cm (m/s)
+RIM_FLIP_FINAL_SPEED_M_S = 0.01               # final 3 cm descent speed (10 mm/s)
+RIM_FLIP_TRANSIT_CLEARANCE_M = 0.12           # minimum transit clearance above wall_top_z (m)
+RIM_FLIP_RELEASE_SETTLE_S = 0.5               # settle pause after opening so block tips cleanly over rim into bin
+RIM_FLIP_OCCUPANCY_HALF_ALONG_M = 0.05        # +/- 5 cm along wall for landing-zone occupancy check
+RIM_FLIP_NEAR_OCCUPANCY_DEPTH_M = 0.08        # 8 cm inward from near-wall inner edge for occupancy check
+RIM_FLIP_SIDE_OCCUPANCY_DEPTH_M = 0.12        # 12 cm inward from east/west rim for occupancy check
+RIM_FLIP_NEAR_LANDING_INWARD_M = 0.035        # nominal near-wall flipped block landing center inward from y_inner
+RIM_FLIP_SIDE_LANDING_INWARD_M = 0.070        # nominal east/west flipped block landing center inward from x_max/x_min
+RIM_FLIP_PREFER_RADIUS_M = 0.10               # radius around _last_rim_flip_xy boosted on next survey
+
+# PLAN.md §5.3 staging-pad tilt-release flip defaults & hard bounds (opt-in flip_mode="tilt")
+FLIP_TILT_MIN_DEG = 85.0
+FLIP_TILT_MAX_DEG = 125.0
+DEFAULT_FLIP_TILT_DEG = 105.0  # flat orange staging pad default (85-125 deg supported; 115 deg opt-in for raised pad)
+DEFAULT_FLIP_RELEASE_HEIGHT_M = 0.015  # 1.5 cm above staging pad (within 1-2 cm spec)
+DEFAULT_REAL_STAGING_ABOVE_XY_M = (0.5389, 0.3398)  # PR #30 config/poses.json staging_above TCP XY
+DEFAULT_REAL_STAGING_PAD_XY_M = (0.561, 0.343)      # Measured staging pad centre (m, base frame)
+DEFAULT_REJECT_BOX_XY_M = (0.5433, 0.5781)          # Blue reject box / reject_above TCP XY (tilt away from this!)
+
+# Standing-block push-over defaults & hard safety bounds (PR #47 / Stanley 22:17 flat-pad flip + push-over)
+DEFAULT_PUSH_OVER_HEIGHT_M = 0.030     # 3.0 cm above pad: topples 40.7 mm WTN 4 & 46.5 mm RS PRO, clears 6 mm flat by 24 mm
+MAX_PUSH_OVER_SPEED_M_S = 0.02         # <= 2 cm/s contact-safe linear push speed
+STAGING_PAD_PUSH_HALF_M = 0.09         # half-width of actual 16.6 cm orange staging pad (rejects north bounce toward reject box)
+PUSH_OVER_REJECT_CLEARANCE_M = 0.18    # hard min XY clearance from reject_box centre for both start & end of push
+PUSH_OVER_BACK_M = 0.045               # push start offset behind standing block along -u
+PUSH_OVER_FORWARD_M = 0.025            # push end offset past standing block along +u
+PUSH_OVER_CLOSE_SETTLE_S = 0.4         # settle time after closing tips before approaching standing block
+
+# Raised staging platform geometry & safety clearance constants (Stanley's 22-24 cm raised-platform FLIP PLAN)
+RAISED_PLATFORM_MIN_HEIGHT_M = 0.02                 # > 2 cm above table activates raised-platform 3D keep-out & hover
+DEFAULT_STAGING_PAD_FAR_EDGE_M = 0.08               # <= 8 cm past pad_xy away from base so 2F-140 body overhangs cleanly
+DEFAULT_STAGING_PAD_NEAR_EXTENT_M = 0.14            # >= 12 cm toward base to catch the tumbling block on top
+DEFAULT_STAGING_PAD_HALF_WIDTH_M = 0.12             # lateral half-width around pad_xy (m)
+MIN_RAISED_PAD_TRANSIT_TIPS_CLEARANCE_M = 0.08      # min fingertip clearance above pad_top_z on sideways transits
+MIN_RAISED_PAD_STAGING_TIPS_CLEARANCE_M = 0.10      # min fingertip clearance above pad_top_z at staging_above (~0.33-0.35 m for H=0.22-0.24 m)
+PLATFORM_KEEPOUT_MARGIN_M = 0.015                   # 3D keep-out box margin for upper arm / body / camera on transits
+PLATFORM_OVERHANG_WALL_MARGIN_M = 0.005             # side-wall margin outside solid footprint for overhanging links in flip
+
+# Rigid TCP-frame upper hardware offsets matching forgis/fk.py (protecting cam2, wrist_3/flange, and wrist_2
+# even when plan_tilt_release_flip is invoked without 6-DOF joint state).
+_DEFAULT_CAM2_IN_TCP_M = (0.00089, -0.05381, -0.16355)  # config/calibration/cam2.json tcp_T_camera[:3, 3]
+_GRIPPER_BODY_ALONG_TOOL_Z_FROM_TCP_M = 0.126 - _tool.TCP_FROM_TOOL0_M  # -0.114 m (forgis.fk.GRIPPER_BODY_FROM_TOOL0_M)
+_GRIPPER_BODY_RADIUS_M = 0.0475                                         # forgis.fk.GRIPPER_BODY_RADIUS_M
+_WRIST3_ALONG_TOOL_Z_FROM_TCP_M = -_tool.TCP_FROM_TOOL0_M           # -0.240 m from TCP to flange/wrist_3
+_WRIST2_ALONG_TOOL_Z_FROM_TCP_M = -(_tool.TCP_FROM_TOOL0_M + 0.1156)  # -0.3556 m from TCP to wrist_2 on UR12e_2
+_ARM_LINK_RADIUS_M = 0.060
+_ARM_EXTRA_FLOOR_MARGIN_M = 0.015     # +0.005 min_floor_clearance_m => 0.020 m (forgis.fk.ARM_FLOOR_MARGIN_M)
+_CAMERA_RADIUS_M = 0.035
+_CAMERA_EXTRA_FLOOR_MARGIN_M = 0.010  # +0.005 min_floor_clearance_m => 0.015 m (forgis.fk.CAMERA_FLOOR_MARGIN_M)
+_BODY_EXTRA_FLOOR_MARGIN_M = 0.015    # +0.005 min_floor_clearance_m => 0.020 m (forgis.fk.GRIPPER_BODY_FLOOR_MARGIN_M)
+
+# Flat-lying terminal block widths (mm, measured on real RS PRO 878-7496 & Wieland WTN 4 blocks).
+FLAT_GRASP_WIDTH_RS_PRO_MM = 46.5   # RS PRO 878-7496 (blue, black; 5.1 mm flat thickness)
+FLAT_GRASP_WIDTH_WTN4_MM = 40.9     # Wieland WTN 4 (beige, grey, gray; 6.1 mm flat thickness)
+DEFAULT_FLAT_GRASP_WIDTH_MM = FLAT_GRASP_WIDTH_RS_PRO_MM  # safe default for unknown / None
+MAX_CALIBRATED_RULER_GAP_MM = 67.0  # widest calibrated ruler gap in config/gripper.json (0.090 m command)
+
+# 2F-140 flat-block kinematic-arc grasp parameters (calibrated via config/gripper.json delta_w_m).
+DEFAULT_MID_BLOCK_CONTACT_Z_M = 0.0025        # +2.5 mm above bin floor (mid-height of 5.1 mm RS PRO & 6.1 mm WTN 4)
+CLOSE_STOP_BELOW_BLOCK_MM = 7.0               # force-limited partial close stops 7 mm narrower than w_block
+MIN_CLOSE_STOP_ACTUAL_MM = 20.0               # lower bound on partial-close stop width (mm)
+MIN_CLOSE_STOP_FLOOR_CLEARANCE_M = 0.001      # hard invariant: tips at close-stop stay >= +1.0 mm over floor on miss
+MIN_PREOPEN_DESCENT_FLOOR_CLEARANCE_M = 0.005 # hard invariant: open tips at preopen stay >= +5.0 mm over floor on descent
+
+# wrist_3 cable-wrap protection (cam2 + 2F-140 cables; matches scripts/jog_home.py unwind_wrist3).
+DEFAULT_HOME_WRIST3_DEG = -44.93    # fallback when config/poses.json is unavailable
+MAX_WRIST3_GRASP_FROM_HOME_DEG = 180.0
+MAX_WRIST3_FROM_HOME_DEG = 200.0
+
+
+def _load_home_wrist3_deg() -> float:
+    """Return home pose's wrist_3 angle (deg) from config/poses.json (fallback -44.93 deg)."""
+    try:
+        from forgis.cell import load_pose
+
+        joints = load_pose("home")
+        if len(joints) >= 6 and math.isfinite(float(joints[5])):
+            return float(joints[5])
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_HOME_WRIST3_DEG
+
+FLAT_GRASP_WIDTH_BY_COLOR_MM: dict[str, float] = {
+    "blue": FLAT_GRASP_WIDTH_RS_PRO_MM,
+    "black": FLAT_GRASP_WIDTH_RS_PRO_MM,
+    "beige": FLAT_GRASP_WIDTH_WTN4_MM,
+    "grey": FLAT_GRASP_WIDTH_WTN4_MM,
+    "gray": FLAT_GRASP_WIDTH_WTN4_MM,
+}
+
+
+def flat_grasp_width_mm(color: str | None = None) -> float:
+    """Expected flat-lying block grasp width (mm): RS PRO (blue/black) 46.5, WTN 4 (beige/grey/gray) 40.9, unknown 46.5."""
+    if not color:
+        return DEFAULT_FLAT_GRASP_WIDTH_MM
+    return FLAT_GRASP_WIDTH_BY_COLOR_MM.get(str(color).strip().lower(), DEFAULT_FLAT_GRASP_WIDTH_MM)
+
+_TZ_OFFSETS_H: dict[str, int] = {
+    "UTC": 0, "GMT": 0, "WET": 0, "Z": 0,
+    "BST": 1, "WEST": 1, "CET": 1,
+    "CEST": 2, "EET": 2,
+    "EEST": 3,
+    "EST": -5, "EDT": -4,
+    "CST": -6, "CDT": -5,
+    "MST": -7, "MDT": -6,
+    "PST": -8, "PDT": -7,
+}
+
+
+def _finite_float(val: Any, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} is not finite: {val!r}")
+    return f
+
+
+def _parse_measured_timestamp(raw: str | None) -> tuple[datetime, str | None] | None:
+    """Parse a floor.json 'measured' timestamp (e.g. '2026-12-12 13:51:59 GMT', '2026-12-12 18:10:02 CET',
+    or ISO-8601) into (utc_or_naive_datetime, unknown_tz_tag). Returns None for non-timestamp strings."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    iso_s = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc), None
+        return dt, None
+    except ValueError:
+        pass
+    parts = s.rsplit(" ", 1)
+    if len(parts) == 2:
+        dt_part, tz_part = parts[0].strip(), parts[1].strip()
+        try:
+            naive = datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+        tz_upper = tz_part.upper()
+        if tz_upper in _TZ_OFFSETS_H:
+            tz = timezone(timedelta(hours=_TZ_OFFSETS_H[tz_upper]))
+            return naive.replace(tzinfo=tz).astimezone(timezone.utc), None
+        try:
+            dt_z = datetime.strptime(f"{dt_part} {tz_part.replace(':', '')}", "%Y-%m-%d %H:%M:%S %z")
+            return dt_z.astimezone(timezone.utc), None
+        except ValueError:
+            return naive, tz_upper
+    return None
+
+
+def _compare_measured_timestamps(a: str | None, b: str | None) -> int | None:
+    """Compare two 'measured' timestamps: -1 if a < b, 0 if equal, +1 if a > b, None if incomparable."""
+    pa = _parse_measured_timestamp(a)
+    pb = _parse_measured_timestamp(b)
+    if pa is None or pb is None:
+        return None
+    dta, tza = pa
+    dtb, tzb = pb
+    if (dta.tzinfo is None) != (dtb.tzinfo is None):
+        return None
+    if dta.tzinfo is None and tza != tzb:
+        return None
+    if dta < dtb:
+        return -1
+    if dta > dtb:
+        return 1
+    return 0
+
 
 @dataclass(frozen=True)
 class BinFootprint:
@@ -65,6 +261,69 @@ class BinFootprint:
     has_wall_top_z: bool = False
     fingertip_from_tool0_m: float | None = None  # the fingertip length touch_off.py rim converted its touches with
                                                  # (None: older file, TCP heights); live mode needs forgis.tool's
+    measured: str | None = None                  # timestamp string written by scripts/touch_off.py rim
+    bin_floor_measured: str | None = None        # bin_floor.measured snapshot recorded when rim ran
+    wall_y_min_line: tuple[float, float] | None = None  # wall_lines['y_min'] = (a, s): y(x) = a + s*x
+    wall_x_min_line: tuple[float, float] | None = None  # wall_lines['x_min'] = (a, s): x(y) = a + s*y
+    wall_x_max_line: tuple[float, float] | None = None  # wall_lines['x_max'] = (a, s): x(y) = a + s*y
+    wall_y_max_line: tuple[float, float] | None = None  # wall_lines['y_max'] = (a, s): y(x) = a + s*x
+
+    def near_wall_inner_edge_y(
+        self,
+        x: float,
+        *,
+        inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M,
+    ) -> float:
+        """Near-wall (y_min) inner rim edge Y (m) at base X: wall_lines['y_min'](x) - inner_edge_offset_m
+        (falls back to y_min - inner_edge_offset_m when wall_lines is absent)."""
+        if self.wall_y_min_line is not None:
+            a, s = self.wall_y_min_line
+            return float(a) + float(s) * float(x) - float(inner_edge_offset_m)
+        return float(self.y_min) - float(inner_edge_offset_m)
+
+    def near_wall_angle_rad(self) -> float:
+        """Near-wall (y_min) angle in base XY plane: atan(dy/dx) from wall_lines['y_min'] (0.0 if axis-aligned)."""
+        if self.wall_y_min_line is not None:
+            return math.atan2(float(self.wall_y_min_line[1]), 1.0)
+        return 0.0
+
+    def east_wall_inner_edge_x(
+        self,
+        y: float,
+        *,
+        inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M,
+    ) -> float:
+        """East-wall (x_max) inner rim edge X (m) at base Y: wall_lines['x_max'](y) + inner_edge_offset_m
+        (falls back to x_max + inner_edge_offset_m when wall_lines is absent)."""
+        if self.wall_x_max_line is not None:
+            a, s = self.wall_x_max_line
+            return float(a) + float(s) * float(y) + float(inner_edge_offset_m)
+        return float(self.x_max) + float(inner_edge_offset_m)
+
+    def west_wall_inner_edge_x(
+        self,
+        y: float,
+        *,
+        inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M,
+    ) -> float:
+        """West-wall (x_min) inner rim edge X (m) at base Y: wall_lines['x_min'](y) - inner_edge_offset_m
+        (falls back to x_min - inner_edge_offset_m when wall_lines is absent)."""
+        if self.wall_x_min_line is not None:
+            a, s = self.wall_x_min_line
+            return float(a) + float(s) * float(y) - float(inner_edge_offset_m)
+        return float(self.x_min) - float(inner_edge_offset_m)
+
+    def east_wall_angle_rad(self) -> float:
+        """East-wall (x_max) tangent angle in base XY plane along +Y (pi/2 if axis-aligned)."""
+        if self.wall_x_max_line is not None:
+            return math.atan2(1.0, float(self.wall_x_max_line[1]))
+        return math.pi / 2.0
+
+    def west_wall_angle_rad(self) -> float:
+        """West-wall (x_min) tangent angle in base XY plane along +Y (pi/2 if axis-aligned)."""
+        if self.wall_x_min_line is not None:
+            return math.atan2(1.0, float(self.wall_x_min_line[1]))
+        return math.pi / 2.0
 
     def contains(self, x: float, y: float) -> bool:
         return self.x_min <= float(x) <= self.x_max and self.y_min <= float(y) <= self.y_max
@@ -84,6 +343,210 @@ class BinFootprint:
 
 
 @dataclass(frozen=True)
+class StagingPlatform:
+    """Raised staging flip platform modeled as a 3D oriented box anchored at `center_xy_m`.
+
+    Local horizontal frame in UR12e base XY:
+      - `u_rad`: unit vector along base -> `center_xy_m` (away from base, toward the far overhang edge)
+      - `u_lat`: `(-u_rad[1], +u_rad[0])` (lateral axis)
+    Solid box spans:
+      - `s in [-near_extent_m, +far_edge_m]` along `u_rad`
+      - `t in [-half_width_m, +half_width_m]` along `u_lat`
+      - `z in [table_z_m, table_z_m + height_m]`
+    """
+
+    center_xy_m: tuple[float, float] = DEFAULT_REAL_STAGING_PAD_XY_M
+    height_m: float = 0.0
+    far_edge_m: float = DEFAULT_STAGING_PAD_FAR_EDGE_M
+    near_extent_m: float = DEFAULT_STAGING_PAD_NEAR_EXTENT_M
+    half_width_m: float = DEFAULT_STAGING_PAD_HALF_WIDTH_M
+    overhang_clear: bool = False
+    flip_tilt_deg: float | None = None
+    measured: str | None = None
+    source: str = "default"
+
+    @property
+    def is_raised(self) -> bool:
+        return self.height_m > RAISED_PLATFORM_MIN_HEIGHT_M
+
+    def axes_xy(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        cx, cy = float(self.center_xy_m[0]), float(self.center_xy_m[1])
+        n = math.hypot(cx, cy)
+        if n > 1e-6:
+            ux, uy = cx / n, cy / n
+        else:
+            ux, uy = 1.0, 0.0
+        return (ux, uy), (-uy, ux)
+
+    def local_st(self, x: float, y: float) -> tuple[float, float]:
+        (ux, uy), (lx, ly) = self.axes_xy()
+        dx = float(x) - float(self.center_xy_m[0])
+        dy = float(y) - float(self.center_xy_m[1])
+        return dx * ux + dy * uy, dx * lx + dy * ly
+
+    def top_z_m(self, table_z_m: float) -> float:
+        return float(table_z_m) + float(self.height_m)
+
+    def footprint_distance_m(self, x: float, y: float) -> float:
+        """Signed 2D distance (m) to the platform top rectangle (> 0 outside, <= 0 inside)."""
+        s, t = self.local_st(x, y)
+        ds = max(-self.near_extent_m - s, s - self.far_edge_m, 0.0)
+        dt = max(-self.half_width_m - t, t - self.half_width_m, 0.0)
+        if ds > 0.0 or dt > 0.0:
+            return math.hypot(ds, dt)
+        return -min(s + self.near_extent_m, self.far_edge_m - s, t + self.half_width_m, self.half_width_m - t)
+
+    def contains_xy(self, x: float, y: float, margin_m: float = 0.0) -> bool:
+        """Return True if (x, y) lies inside the platform footprint shrunk by `margin_m` (negative expands)."""
+        return self.footprint_distance_m(x, y) <= -float(margin_m) + 1e-9
+
+    def box_distance_3d_m(self, xyz: Sequence[float], table_z_m: float) -> float:
+        """Signed 3D distance (m) from `xyz` to the solid platform box (> 0 outside, <= 0 inside)."""
+        x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        s, t = self.local_st(x, y)
+        z_lo = float(table_z_m)
+        z_hi = z_lo + float(self.height_m)
+        ds = max(-self.near_extent_m - s, s - self.far_edge_m, 0.0)
+        dt = max(-self.half_width_m - t, t - self.half_width_m, 0.0)
+        dz = max(z_lo - z, z - z_hi, 0.0)
+        if ds > 0.0 or dt > 0.0 or dz > 0.0:
+            return math.sqrt(ds * ds + dt * dt + dz * dz)
+        return -min(
+            s + self.near_extent_m,
+            self.far_edge_m - s,
+            t + self.half_width_m,
+            self.half_width_m - t,
+            z - z_lo,
+            z_hi - z,
+        )
+
+    def check_link_points_clear(
+        self,
+        pts: dict[str, np.ndarray],
+        table_z_m: float,
+        *,
+        min_clearance_m: float = PLATFORM_KEEPOUT_MARGIN_M,
+        tip_clearance_m: float = 0.0045,
+        tip_rise_m: float = 0.0,
+        overhang_flip_mode: bool = False,
+        overhang_wall_margin_m: float = PLATFORM_OVERHANG_WALL_MARGIN_M,
+    ) -> tuple[bool, float, str]:
+        """Verify robot link points clear the 3D platform keep-out box (transits) or vertical side walls (overhang flip)."""
+        if not self.is_raised:
+            return True, float("inf"), "platform not raised"
+        top_z = self.top_z_m(table_z_m)
+        rise_m = min(0.013, max(0.0, float(tip_rise_m)))
+        upper_radii: tuple[tuple[str, float], ...] = (
+            ("elbow", _ARM_LINK_RADIUS_M),
+            ("wrist_1", _ARM_LINK_RADIUS_M),
+            ("wrist_2", _ARM_LINK_RADIUS_M),
+            ("wrist_3", _ARM_LINK_RADIUS_M),
+            ("gripper_body", _GRIPPER_BODY_RADIUS_M),
+            ("camera", _CAMERA_RADIUS_M),
+        )
+        worst_clr = float("inf")
+        worst_detail = "clear"
+
+        if overhang_flip_mode:
+            # Any upper link whose bottom dips below pad_top_z + min_clearance_m MUST sit strictly outside the solid
+            # footprint (beyond far edge + link radius) so nothing clips the platform's vertical wall!
+            for lname, rad in upper_radii:
+                p = pts.get(lname)
+                if p is None:
+                    continue
+                pz = float(p[2])
+                if pz - rad < top_z + min_clearance_m:
+                    wclr = self.footprint_distance_m(float(p[0]), float(p[1])) - rad
+                    if wclr < worst_clr:
+                        worst_clr = wclr
+                        worst_detail = (
+                            f"{lname} side-wall clearance {wclr * 1000:+.1f} mm "
+                            f"(z_bot={pz - rad:.3f} m < pad_top+{min_clearance_m * 1000:.0f} mm)"
+                        )
+                    if wclr < overhang_wall_margin_m - 1e-6:
+                        return False, wclr, (
+                            f"{lname} clips raised platform side wall "
+                            f"(clearance {wclr * 1000:+.1f} mm < {overhang_wall_margin_m * 1000:.1f} mm)"
+                        )
+            return True, worst_clr, worst_detail
+
+        # General non-flip transit / motion keep-out: EVERY link clears the 3D solid platform box.
+        for lname, rad in upper_radii:
+            p = pts.get(lname)
+            if p is None:
+                continue
+            clr = self.box_distance_3d_m(p, table_z_m) - rad
+            if clr < worst_clr:
+                worst_clr = clr
+                worst_detail = f"{lname} clearance {clr * 1000:+.1f} mm"
+            if clr < min_clearance_m - 1e-6:
+                return False, clr, (
+                    f"{lname} intersects raised platform keep-out box "
+                    f"(clearance {clr * 1000:+.1f} mm < {min_clearance_m * 1000:.1f} mm)"
+                )
+        for tip_key in ("fingertips", "tcp", "finger_block_a", "finger_block_b"):
+            p = pts.get(tip_key)
+            if p is None:
+                continue
+            # Credit calibrated 2F-140 kinematic-arc tip rise ONLY to fingertips (ZERO credit to tcp/finger_blocks!).
+            if tip_key == "fingertips" and rise_m > 0.0:
+                p_chk = (float(p[0]), float(p[1]), float(p[2]) + rise_m)
+                req_clr = tip_clearance_m
+            else:
+                p_chk = p
+                req_clr = 0.0045
+            clr = self.box_distance_3d_m(p_chk, table_z_m)
+            if clr < worst_clr:
+                worst_clr = clr
+                worst_detail = f"{tip_key} clearance {clr * 1000:+.1f} mm"
+            if clr < req_clr - 1e-6:
+                return False, clr, (
+                    f"{tip_key} intersects raised platform keep-out box "
+                    f"(clearance {clr * 1000:+.1f} mm < {req_clr * 1000:.1f} mm)"
+                )
+        return True, worst_clr, worst_detail
+
+    def check_rigid_tcp_clear(
+        self,
+        xyz: Sequence[float],
+        R: np.ndarray,
+        table_z_m: float,
+        *,
+        tcp_T_camera: np.ndarray | None = None,
+        min_clearance_m: float = PLATFORM_KEEPOUT_MARGIN_M,
+        tip_clearance_m: float = 0.0045,
+        tip_rise_m: float = 0.0,
+        overhang_flip_mode: bool = False,
+        overhang_wall_margin_m: float = PLATFORM_OVERHANG_WALL_MARGIN_M,
+    ) -> tuple[bool, float, str]:
+        """Rigid TCP-frame platform check (when 6-DOF joints are unavailable, e.g. dry-run / pure Cartesian)."""
+        p_tcp = np.asarray([float(xyz[0]), float(xyz[1]), float(xyz[2])], dtype=np.float64)
+        tool_z = R[:, 2]
+        cos_tilt = max(0.0, -float(tool_z[2]))
+        if tcp_T_camera is not None and np.asarray(tcp_T_camera).shape == (4, 4):
+            p_cam_local = np.asarray(tcp_T_camera[:3, 3], dtype=np.float64)
+        else:
+            p_cam_local = np.asarray(_DEFAULT_CAM2_IN_TCP_M, dtype=np.float64)
+        pts = {
+            "tcp": p_tcp,
+            "fingertips": p_tcp + FINGERTIP_BELOW_TCP_M * tool_z,
+            "gripper_body": p_tcp + _GRIPPER_BODY_ALONG_TOOL_Z_FROM_TCP_M * tool_z,
+            "camera": p_tcp + R @ p_cam_local,
+            "wrist_3": p_tcp + _WRIST3_ALONG_TOOL_Z_FROM_TCP_M * tool_z,
+            "wrist_2": p_tcp + _WRIST2_ALONG_TOOL_Z_FROM_TCP_M * tool_z,
+        }
+        return self.check_link_points_clear(
+            pts,
+            table_z_m,
+            min_clearance_m=min_clearance_m,
+            tip_clearance_m=tip_clearance_m,
+            tip_rise_m=min(0.013, max(0.0, float(tip_rise_m))) * cos_tilt,
+            overhang_flip_mode=overhang_flip_mode,
+            overhang_wall_margin_m=overhang_wall_margin_m,
+        )
+
+
+@dataclass(frozen=True)
 class FloorConfig:
     """Bin-floor plane in UR12e base frame: z(x, y) = a*x + b*y + c (from config/floor.json)."""
 
@@ -99,6 +562,10 @@ class FloorConfig:
     table_points: tuple[tuple[float, float, float], ...] = ()
     bin_points: tuple[tuple[float, float, float], ...] = ()
     workspace_bounds: tuple[float, float, float, float, float, float] | None = None
+    table_measured: str | None = None
+    bin_floor_measured: str | None = None
+    table_plane_abc: tuple[float, float, float] | None = None
+    staging_platform: StagingPlatform | None = None
 
     @property
     def bin_floor_z_m(self) -> float:
@@ -110,32 +577,94 @@ class FloorConfig:
         a, b, c = self.plane_abc
         return a * float(x) + b * float(y) + c
 
+    def to_fk_floor_dict(self) -> dict[str, Any]:
+        """Build a fail-closed floor dict matching `forgis.fk.load_floor` (empty dict refuses when uncalibrated)."""
+        if self.source.startswith("corrupt:"):
+            return {}
+        if self.table_plane_abc is not None:
+            table_abc = [float(v) for v in self.table_plane_abc]
+        elif self.has_table_z:
+            table_abc = [0.0, 0.0, float(self.table_z_m)]
+        else:
+            return {}
+        out: dict[str, Any] = {
+            "table_plane_abc": table_abc,
+            "table_z_m": float(self.table_z_m),
+        }
+        if self.table_points:
+            out["table"] = {"points": [list(pt) for pt in self.table_points]}
+        if self.has_bin_floor:
+            out["plane_abc"] = [float(v) for v in self.plane_abc]
+            if self.bin_points:
+                out["bin_floor"] = {"points": [list(pt) for pt in self.bin_points]}
+        if self.source_bin is not None:
+            sb = self.source_bin
+            out["source_bin"] = {
+                "x_min": float(sb.x_min),
+                "x_max": float(sb.x_max),
+                "y_min": float(sb.y_min),
+                "y_max": float(sb.y_max),
+            }
+        return out
+
     @classmethod
     def load(cls, path: Path | str = FLOOR_CONFIG_PATH) -> "FloorConfig":
         p = Path(path)
         if not p.is_file():
             return cls()
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
+            return cls._from_dict(data, p)
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.warn(
+                f"corrupt/unreadable floor config {p}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return cls(source=f"corrupt:{p}: {exc}")
+
+    @classmethod
+    def _from_dict(cls, data: dict[str, Any], p: Path) -> "FloorConfig":
         has_table_z = data.get("table_z_m") is not None
-        table_z = float(data["table_z_m"]) if has_table_z else DEFAULT_TABLE_Z_M
+        table_z = _finite_float(data["table_z_m"], "table_z_m") if has_table_z else DEFAULT_TABLE_Z_M
+        table_plane_abc: tuple[float, float, float] | None = None
+        if data.get("table_plane_abc") is not None:
+            raw_tp = data["table_plane_abc"]
+            if not isinstance(raw_tp, (list, tuple)) or len(raw_tp) != 3:
+                raise ValueError("table_plane_abc must be a 3-element list")
+            table_plane_abc = tuple(_finite_float(v, "table_plane_abc") for v in raw_tp)  # type: ignore[assignment]
 
         def _extract_pts(key: str) -> tuple[tuple[float, float, float], ...]:
             rec = data.get(key)
             if isinstance(rec, dict) and isinstance(rec.get("points"), list):
                 return tuple(
-                    (float(pt[0]), float(pt[1]), float(pt[2]))
+                    (
+                        _finite_float(pt[0], f"{key}.points[0]"),
+                        _finite_float(pt[1], f"{key}.points[1]"),
+                        _finite_float(pt[2], f"{key}.points[2]"),
+                    )
                     for pt in rec["points"]
                     if isinstance(pt, (list, tuple)) and len(pt) >= 3
                 )
             return ()
 
+        def _extract_measured(key: str) -> str | None:
+            rec = data.get(key)
+            if isinstance(rec, dict) and isinstance(rec.get("measured"), str) and rec["measured"].strip():
+                return rec["measured"].strip()
+            return None
+
         table_pts = _extract_pts("table")
         bin_pts = _extract_pts("bin_floor")
+        table_measured = _extract_measured("table")
+        bin_floor_measured = _extract_measured("bin_floor") or _extract_measured("bin")
 
         has_bin_floor_z = False
         mean_bin_z: float | None = None
         if data.get("bin_floor_z_m") is not None:
-            mean_bin_z = float(data["bin_floor_z_m"])
+            mean_bin_z = _finite_float(data["bin_floor_z_m"], "bin_floor_z_m")
             has_bin_floor_z = True
         elif bin_pts:
             mean_bin_z = float(np.mean([pt[2] for pt in bin_pts]))
@@ -145,31 +674,126 @@ class FloorConfig:
         ws = data.get("workspace")
         if isinstance(ws, dict) and all(k in ws for k in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")):
             ws_bounds = (
-                float(ws["x_min"]),
-                float(ws["x_max"]),
-                float(ws["y_min"]),
-                float(ws["y_max"]),
-                float(ws["z_min"]),
-                float(ws["z_max"]),
+                _finite_float(ws["x_min"], "workspace.x_min"),
+                _finite_float(ws["x_max"], "workspace.x_max"),
+                _finite_float(ws["y_min"], "workspace.y_min"),
+                _finite_float(ws["y_max"], "workspace.y_max"),
+                _finite_float(ws["z_min"], "workspace.z_min"),
+                _finite_float(ws["z_max"], "workspace.z_max"),
             )
 
         src_bin: BinFootprint | None = None
         sb = data.get("source_bin")
+        if sb is not None and not isinstance(sb, dict):
+            raise ValueError(f"source_bin must be a JSON object, got {type(sb).__name__}")
         if isinstance(sb, dict) and all(k in sb for k in ("x_min", "x_max", "y_min", "y_max")):
             has_wall = sb.get("wall_top_z_m") is not None
+            raw_sb_measured = sb.get("measured")
+            raw_sb_bf_measured = sb.get("bin_floor_measured")
+            raw_wl = sb.get("wall_lines")
+            parsed_wl: dict[str, tuple[float, float]] = {}
+            if raw_wl is not None:
+                if not isinstance(raw_wl, dict):
+                    raise ValueError(f"source_bin.wall_lines must be a JSON object, got {type(raw_wl).__name__}")
+                for wk in ("x_min", "x_max", "y_min", "y_max"):
+                    if wk in raw_wl and raw_wl[wk] is not None:
+                        pair = raw_wl[wk]
+                        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                            raise ValueError(f"source_bin.wall_lines.{wk} must be a 2-element list, got {pair!r}")
+                        parsed_wl[wk] = (
+                            _finite_float(pair[0], f"source_bin.wall_lines.{wk}[0]"),
+                            _finite_float(pair[1], f"source_bin.wall_lines.{wk}[1]"),
+                        )
             src_bin = BinFootprint(
-                x_min=float(sb["x_min"]),
-                x_max=float(sb["x_max"]),
-                y_min=float(sb["y_min"]),
-                y_max=float(sb["y_max"]),
-                wall_top_z_m=float(sb["wall_top_z_m"]) if has_wall else (table_z + 0.125),
+                x_min=_finite_float(sb["x_min"], "source_bin.x_min"),
+                x_max=_finite_float(sb["x_max"], "source_bin.x_max"),
+                y_min=_finite_float(sb["y_min"], "source_bin.y_min"),
+                y_max=_finite_float(sb["y_max"], "source_bin.y_max"),
+                wall_top_z_m=_finite_float(sb["wall_top_z_m"], "source_bin.wall_top_z_m") if has_wall else (table_z + 0.125),
                 has_wall_top_z=has_wall,
-                fingertip_from_tool0_m=(float(sb["fingertip_from_tool0_m"])
-                                        if isinstance(sb.get("fingertip_from_tool0_m"), (int, float)) else None),
+                fingertip_from_tool0_m=(
+                    _finite_float(sb["fingertip_from_tool0_m"], "source_bin.fingertip_from_tool0_m")
+                    if isinstance(sb.get("fingertip_from_tool0_m"), (int, float))
+                    else None
+                ),
+                measured=raw_sb_measured.strip() if isinstance(raw_sb_measured, str) and raw_sb_measured.strip() else None,
+                bin_floor_measured=(
+                    raw_sb_bf_measured.strip()
+                    if isinstance(raw_sb_bf_measured, str) and raw_sb_bf_measured.strip()
+                    else None
+                ),
+                wall_y_min_line=parsed_wl.get("y_min"),
+                wall_x_min_line=parsed_wl.get("x_min"),
+                wall_x_max_line=parsed_wl.get("x_max"),
+                wall_y_max_line=parsed_wl.get("y_max"),
+            )
+
+        staging_plat: StagingPlatform | None = None
+        raw_sp = data.get("staging_platform")
+        if raw_sp is not None:
+            if not isinstance(raw_sp, dict):
+                raise ValueError(f"staging_platform must be a JSON object, got {type(raw_sp).__name__}")
+            if "height_m" not in raw_sp or raw_sp["height_m"] is None:
+                raise ValueError("staging_platform.height_m is required")
+            sp_h = _finite_float(raw_sp["height_m"], "staging_platform.height_m")
+            if sp_h < 0.0:
+                raise ValueError(f"staging_platform.height_m must be >= 0, got {sp_h!r}")
+            raw_xy = raw_sp.get("center_xy_m", raw_sp.get("xy_m", raw_sp.get("pad_xy_m")))
+            if raw_xy is not None:
+                if not isinstance(raw_xy, (list, tuple)) or len(raw_xy) != 2:
+                    raise ValueError(f"staging_platform.center_xy_m must be [x, y], got {raw_xy!r}")
+                sp_xy = (
+                    _finite_float(raw_xy[0], "staging_platform.center_xy_m[0]"),
+                    _finite_float(raw_xy[1], "staging_platform.center_xy_m[1]"),
+                )
+            else:
+                sp_xy = DEFAULT_REAL_STAGING_PAD_XY_M
+            sp_far = (
+                _finite_float(raw_sp["far_edge_m"], "staging_platform.far_edge_m")
+                if raw_sp.get("far_edge_m") is not None
+                else DEFAULT_STAGING_PAD_FAR_EDGE_M
+            )
+            sp_near = (
+                _finite_float(raw_sp["near_extent_m"], "staging_platform.near_extent_m")
+                if raw_sp.get("near_extent_m") is not None
+                else DEFAULT_STAGING_PAD_NEAR_EXTENT_M
+            )
+            sp_hw = (
+                _finite_float(raw_sp["half_width_m"], "staging_platform.half_width_m")
+                if raw_sp.get("half_width_m") is not None
+                else DEFAULT_STAGING_PAD_HALF_WIDTH_M
+            )
+            if sp_far <= 0.0 or sp_near <= 0.0 or sp_hw <= 0.0:
+                raise ValueError(
+                    f"staging_platform extents must be > 0 (far_edge_m={sp_far}, near_extent_m={sp_near}, half_width_m={sp_hw})"
+                )
+            raw_ov = raw_sp.get("overhang_clear", raw_sp.get("pad_overhang_clear"))
+            if raw_ov is not None and not isinstance(raw_ov, bool):
+                raise ValueError(f"staging_platform.overhang_clear must be bool, got {raw_ov!r}")
+            sp_ov = bool(raw_ov) if raw_ov is not None else False
+            sp_tilt: float | None = None
+            if raw_sp.get("flip_tilt_deg") is not None:
+                sp_tilt = _finite_float(raw_sp["flip_tilt_deg"], "staging_platform.flip_tilt_deg")
+                if not (FLIP_TILT_MIN_DEG <= sp_tilt <= FLIP_TILT_MAX_DEG):
+                    raise ValueError(
+                        f"staging_platform.flip_tilt_deg must be in [{FLIP_TILT_MIN_DEG:g}, {FLIP_TILT_MAX_DEG:g}], got {sp_tilt!r}"
+                    )
+            raw_sp_m = raw_sp.get("measured")
+            sp_measured = raw_sp_m.strip() if isinstance(raw_sp_m, str) and raw_sp_m.strip() else None
+            staging_plat = StagingPlatform(
+                center_xy_m=sp_xy,
+                height_m=sp_h,
+                far_edge_m=sp_far,
+                near_extent_m=sp_near,
+                half_width_m=sp_hw,
+                overhang_clear=sp_ov,
+                flip_tilt_deg=sp_tilt,
+                measured=sp_measured,
+                source=str(p),
             )
 
         if "plane_abc" in data and len(data["plane_abc"]) == 3:
-            a, b, c = (float(v) for v in data["plane_abc"])
+            a, b, c = (_finite_float(v, "plane_abc") for v in data["plane_abc"])
             return cls(
                 plane_abc=(a, b, c),
                 table_z_m=table_z,
@@ -183,12 +807,20 @@ class FloorConfig:
                 table_points=table_pts,
                 bin_points=bin_pts,
                 workspace_bounds=ws_bounds,
+                table_measured=table_measured,
+                bin_floor_measured=bin_floor_measured,
+                table_plane_abc=table_plane_abc,
+                staging_platform=staging_plat,
             )
         if isinstance(data.get("plane"), dict):
             pl = data["plane"]
             if all(k in pl for k in ("a", "b", "c")):
                 return cls(
-                    plane_abc=(float(pl["a"]), float(pl["b"]), float(pl["c"])),
+                    plane_abc=(
+                        _finite_float(pl["a"], "plane.a"),
+                        _finite_float(pl["b"], "plane.b"),
+                        _finite_float(pl["c"], "plane.c"),
+                    ),
                     table_z_m=table_z,
                     source_bin=src_bin,
                     source=str(p),
@@ -200,9 +832,13 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
+                    staging_platform=staging_plat,
                 )
             if "z_m" in pl:
-                z_val = float(pl["z_m"])
+                z_val = _finite_float(pl["z_m"], "plane.z_m")
                 return cls(
                     plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
@@ -216,10 +852,14 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
+                    staging_platform=staging_plat,
                 )
         for key in ("bin_floor_z_m", "source_bin_floor_z_m", "floor_z_m", "z_m"):
             if key in data and data[key] is not None:
-                z_val = float(data[key])
+                z_val = _finite_float(data[key], key)
                 return cls(
                     plane_abc=(0.0, 0.0, z_val),
                     table_z_m=table_z,
@@ -233,6 +873,10 @@ class FloorConfig:
                     table_points=table_pts,
                     bin_points=bin_pts,
                     workspace_bounds=ws_bounds,
+                    table_measured=table_measured,
+                    bin_floor_measured=bin_floor_measured,
+                    table_plane_abc=table_plane_abc,
+                    staging_platform=staging_plat,
                 )
         # table_only floor.json (e.g. touch_off.py table ran, but touch_off.py bin has not run yet)
         return cls(
@@ -248,6 +892,10 @@ class FloorConfig:
             table_points=table_pts,
             bin_points=bin_pts,
             workspace_bounds=ws_bounds,
+            table_measured=table_measured,
+            bin_floor_measured=bin_floor_measured,
+            table_plane_abc=table_plane_abc,
+            staging_platform=staging_plat,
         )
 
 
@@ -279,18 +927,43 @@ class GripperCalibration:
     fingertip_drop_on_close_m: float = 0.023
     source: str = "default"
 
-    def actual_mm_to_command_m(self, actual_mm: float) -> float:
-        """Map desired physical opening (actual mm) to cell gripper_move() command units (m)."""
+    @property
+    def has_width_map(self) -> bool:
+        """True when piecewise-linear width calibration points were loaded from config/gripper.json."""
+        return len(self.width_table) >= 2 or len(self.reading_table) >= 2
+
+    @property
+    def max_calibrated_actual_mm(self) -> float | None:
+        """Widest ruler gap (mm) in the loaded width map, or None if uncalibrated."""
+        table = self.width_table if len(self.width_table) >= 2 else self.reading_table
+        if len(table) >= 2:
+            return float(table[-1][0])
+        return None
+
+    def command_m_for_actual_mm(self, actual_mm: float) -> float:
+        """Piecewise-linear lookup: physical ruler gap (actual_mm) -> gripper_move() command_m (clamped safely)."""
         w = max(0.0, float(actual_mm))
         if len(self.width_table) >= 2:
             xs = [pt[0] for pt in self.width_table]
             ys = [pt[1] for pt in self.width_table]
-            return float(np.interp(w, xs, ys))
-        # PLAN.md §4: reading ≈ 14.8 mm + 0.88 * actual_mm
-        return min(self.open_width_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)
+            lo_cmd = min(ys)
+            hi_cmd = min(max(self.open_width_m, max(ys)), 0.140)
+            return float(min(hi_cmd, max(lo_cmd, float(np.interp(w, xs, ys)))))
+        # PLAN.md §4 fallback: reading ≈ 14.8 mm + 0.88 * actual_mm
+        return float(min(self.open_width_m, max(self.empty_close_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)))
 
-    def reading_m_to_actual_mm(self, reading_m: float) -> float:
-        """Inverse map from cell gripper_state()['width'] (m) to physical opening (actual mm)."""
+    def reading_m_for_actual_mm(self, actual_mm: float) -> float:
+        """Piecewise-linear lookup: physical ruler gap (actual_mm) -> expected gripper_state()['width'] (m)."""
+        w = max(0.0, float(actual_mm))
+        table = self.reading_table if len(self.reading_table) >= 2 else self.width_table
+        if len(table) >= 2:
+            xs = [pt[0] for pt in table]
+            ys = [pt[1] for pt in table]
+            return float(np.interp(w, xs, ys))
+        return float(min(self.open_width_m, max(self.empty_close_m, self.empty_close_m + (self.reading_slope * w) / 1000.0)))
+
+    def actual_mm_for_reading_m(self, reading_m: float) -> float:
+        """Inverse piecewise-linear lookup: gripper_state()['width'] (m) -> physical ruler gap (actual_mm)."""
         r = float(reading_m)
         table = self.reading_table if len(self.reading_table) >= 2 else self.width_table
         if len(table) >= 2:
@@ -299,6 +972,14 @@ class GripperCalibration:
             order = np.argsort(xs)
             return float(np.interp(r, [xs[i] for i in order], [ys[i] for i in order]))
         return max(0.0, (r - self.empty_close_m) * 1000.0 / max(1e-6, self.reading_slope))
+
+    def actual_mm_to_command_m(self, actual_mm: float) -> float:
+        """Map desired physical opening (actual mm) to cell gripper_move() command units (m)."""
+        return self.command_m_for_actual_mm(actual_mm)
+
+    def reading_m_to_actual_mm(self, reading_m: float) -> float:
+        """Inverse map from cell gripper_state()['width'] (m) to physical opening (actual mm)."""
+        return self.actual_mm_for_reading_m(reading_m)
 
     def delta_m(self, actual_mm: float) -> float:
         """Fingertip rise Δ(w) in metres at physical opening `actual_mm` (0 when closed, up to ~23 mm when open)."""
@@ -390,6 +1071,103 @@ class GripperCalibration:
         )
 
 
+def check_grasp_width(
+    width_m: float | None,
+    grasp_type: str = "any",
+    *,
+    gripper_calib: GripperCalibration | None = None,
+    color: str | None = None,
+    tolerance_mm: float = 4.5,
+    empty_margin_m: float = 0.003,
+) -> tuple[bool, str]:
+    """Calibrated held-width grasp verification using `GripperCalibration` width_map (falls back to legacy bands).
+
+    When `gripper_calib` carries a loaded `width_map` (e.g. real `config/gripper.json`):
+      - Empty readings (< ~19 mm) fail as `empty grasp`.
+      - Flat RS PRO (46.5 mm -> ~69.2 mm reading) and Wieland WTN 4 (40.9 mm -> ~63.0 mm reading) pass as
+        `ok/single_flat`.
+      - On-edge pinches (6..10 mm -> ~24.5..30.2 mm reading) pass as `ok/single_edge`.
+      - Readings wider than `flat_max` fail as `double grasp`.
+
+    When `gripper_calib` is None or has no `width_map`, delegates directly to `forgis.kit_state.check_grasp_width`
+    so legacy callers and tests remain unchanged.
+    """
+    if gripper_calib is None or not gripper_calib.has_width_map:
+        return _legacy_check_grasp_width(width_m, grasp_type=grasp_type)
+
+    if width_m is None:
+        return False, "no gripper width reading"
+    w_m = float(width_m)
+    if not math.isfinite(w_m):
+        return False, f"non-finite gripper width ({width_m!r})"
+    mm = w_m * 1000.0
+
+    empty_cut_m = max(
+        float(gripper_calib.empty_close_m) + float(empty_margin_m),
+        gripper_calib.reading_m_for_actual_mm(2.0),
+    )
+    if w_m < empty_cut_m:
+        return False, f"empty grasp ({mm:.1f} mm < {empty_cut_m * 1000:.1f} mm)"
+
+    tol = max(0.5, float(tolerance_mm))
+    edge_lo_m = max(empty_cut_m, gripper_calib.reading_m_for_actual_mm(3.5))
+    edge_hi_m = gripper_calib.reading_m_for_actual_mm(12.5)
+    rs_lo_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_RS_PRO_MM - tol)
+    rs_hi_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_RS_PRO_MM + tol)
+    wtn_lo_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_WTN4_MM - tol)
+    wtn_hi_m = gripper_calib.reading_m_for_actual_mm(FLAT_GRASP_WIDTH_WTN4_MM + tol)
+
+    ckey = (color or "").strip().lower()
+    if ckey in ("blue", "black"):
+        flat_lo_m, flat_hi_m = rs_lo_m, rs_hi_m
+    elif ckey in ("beige", "grey", "gray"):
+        flat_lo_m, flat_hi_m = wtn_lo_m, wtn_hi_m
+    else:
+        # Unknown colour: accept either WTN 4 (~63 mm) or RS PRO (~69 mm).
+        flat_lo_m, flat_hi_m = min(wtn_lo_m, rs_lo_m), max(wtn_hi_m, rs_hi_m)
+
+    gtype = (grasp_type or "any").strip().lower()
+    if gtype in ("pinch", "edge"):
+        if edge_lo_m <= w_m <= edge_hi_m:
+            return True, f"ok/single_edge ({mm:.1f} mm)"
+        if w_m > edge_hi_m:
+            return False, f"double/wide edge grasp ({mm:.1f} mm > {edge_hi_m * 1000:.1f} mm)"
+        return False, f"edge grasp mismatch ({mm:.1f} mm outside {edge_lo_m * 1000:.1f}..{edge_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat_rs":
+        if rs_lo_m <= w_m <= rs_hi_m:
+            return True, f"ok/single_flat rs_pro ({mm:.1f} mm)"
+        if w_m > rs_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {rs_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat_rs width mismatch ({mm:.1f} mm outside {rs_lo_m * 1000:.1f}..{rs_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat_wtn":
+        if wtn_lo_m <= w_m <= wtn_hi_m:
+            return True, f"ok/single_flat wtn4 ({mm:.1f} mm)"
+        if w_m > wtn_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {wtn_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat_wtn width mismatch ({mm:.1f} mm outside {wtn_lo_m * 1000:.1f}..{wtn_hi_m * 1000:.1f} mm)"
+
+    if gtype == "flat":
+        if flat_lo_m <= w_m <= flat_hi_m:
+            return True, f"ok/single_flat ({mm:.1f} mm)"
+        if w_m > flat_hi_m:
+            return False, f"double grasp ({mm:.1f} mm > {flat_hi_m * 1000:.1f} mm flat_max)"
+        return False, f"flat width mismatch ({mm:.1f} mm outside {flat_lo_m * 1000:.1f}..{flat_hi_m * 1000:.1f} mm)"
+
+    # Default grasp_type == "any": accept calibrated flat or edge single grasp, reject double (> flat_max).
+    if w_m > flat_hi_m:
+        return False, f"double grasp ({mm:.1f} mm > {flat_hi_m * 1000:.1f} mm flat_max)"
+    if flat_lo_m <= w_m <= flat_hi_m:
+        return True, f"ok/single_flat ({mm:.1f} mm)"
+    if edge_lo_m <= w_m <= edge_hi_m:
+        return True, f"ok/single_edge ({mm:.1f} mm)"
+    return False, (
+        f"grasp width mismatch ({mm:.1f} mm outside edge {edge_lo_m * 1000:.1f}..{edge_hi_m * 1000:.1f} mm "
+        f"and flat {flat_lo_m * 1000:.1f}..{flat_hi_m * 1000:.1f} mm)"
+    )
+
+
 def quat_xyzw_to_rotmat(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
     n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     if n < 1e-12:
@@ -403,6 +1181,260 @@ def quat_xyzw_to_rotmat(qx: float, qy: float, qz: float, qw: float) -> np.ndarra
         ],
         dtype=np.float64,
     )
+
+
+def rotmat_to_quat_xyzw(R: np.ndarray) -> list[float]:
+    """Convert a 3x3 rotation matrix to unit quaternion [qx, qy, qz, qw] (Shepperd's method)."""
+    m = np.asarray(R, dtype=np.float64)
+    q = _R_to_quat_xyzw(m)
+    if not np.all(np.isfinite(q)) or float(np.linalg.norm(q)) < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    return [float(q[0]), float(q[1]), float(q[2]), float(q[3])]
+
+
+def _min_pad_contact_z_offset_from_tcp(R: np.ndarray) -> float:
+    """Lowest z offset relative to TCP across parts directly over the pad (TCP, pink fingertips, aluminium blocks)."""
+    tool_x = R[:, 0]
+    tool_y = R[:, 1]
+    tool_z = R[:, 2]
+    tips_z_off = FINGERTIP_BELOW_TCP_M * float(tool_z[2])
+    tip_side_drop = (
+        (_tool.PINK_DEPTH_M / 2.0) * abs(float(tool_y[2]))
+        + _tool.PINK_TIP_OUTER_M * abs(float(tool_x[2]))
+    )
+    block_along_z = _tool.FINGER_BLOCK_BOTTOM_FROM_TOOL0_M - _tool.TCP_FROM_TOOL0_M
+    block_z_off = block_along_z * float(tool_z[2])
+    block_drop = (
+        _tool.FINGERS_HALF_WIDTH_M * abs(float(tool_y[2]))
+        + _tool.FINGER_BLOCK_OUTER_M * abs(float(tool_x[2]))
+    )
+    return min(0.0, tips_z_off, tips_z_off - tip_side_drop, block_z_off - block_drop)
+
+
+def _min_tool_z_offset_from_tcp(
+    R: np.ndarray,
+    *,
+    check_gripper_body: bool = True,
+    include_wrist_and_camera: bool = True,
+    tcp_T_camera: np.ndarray | None = None,
+) -> float:
+    """Lowest z offset relative to TCP across pink fingertips and (when check_gripper_body) upper gripper/wrist hardware.
+
+    When `check_gripper_body=True` and `include_wrist_and_camera=True` (defaults), accounts for:
+      - pink fingertips & aluminium finger blocks
+      - 2F-140 gripper body (+ extra margin to match forgis.fk.GRIPPER_BODY_FLOOR_MARGIN_M = 20 mm)
+      - cam2 wrist camera in rigid TCP frame (+ extra margin to match forgis.fk.CAMERA_FLOOR_MARGIN_M = 15 mm)
+      - flange / wrist_3 and wrist_2 housings along -tool_z (+ extra margin to match forgis.fk.ARM_FLOOR_MARGIN_M = 20 mm)
+    """
+    tool_x = R[:, 0]
+    tool_y = R[:, 1]
+    tool_z = R[:, 2]
+    tips_z_off = FINGERTIP_BELOW_TCP_M * float(tool_z[2])
+    tip_side_drop = (
+        (_tool.PINK_DEPTH_M / 2.0) * abs(float(tool_y[2]))
+        + _tool.PINK_TIP_OUTER_M * abs(float(tool_x[2]))
+    )
+    lowest = min(0.0, tips_z_off, tips_z_off - tip_side_drop)
+    if check_gripper_body:
+        lowest = min(lowest, _min_pad_contact_z_offset_from_tcp(R))
+
+        body_bottom_from_tool0 = _tool.FINGERTIP_FROM_TOOL0_M - _tool.TOOL_PARTS[-1][0]
+        body_radius = _tool.TOOL_PARTS[-1][1]
+        body_along_z = body_bottom_from_tool0 - _tool.TCP_FROM_TOOL0_M
+        body_z_off = body_along_z * float(tool_z[2])
+        body_ring_drop = body_radius * math.hypot(float(tool_x[2]), float(tool_y[2]))
+        lowest = min(lowest, body_z_off - body_ring_drop - _BODY_EXTRA_FLOOR_MARGIN_M)
+
+        if include_wrist_and_camera:
+            if tcp_T_camera is not None and np.asarray(tcp_T_camera).shape == (4, 4):
+                p_cam = np.asarray(tcp_T_camera[:3, 3], dtype=np.float64)
+            else:
+                p_cam = np.asarray(_DEFAULT_CAM2_IN_TCP_M, dtype=np.float64)
+            cam_z_off = float((R @ p_cam)[2]) - _CAMERA_RADIUS_M - _CAMERA_EXTRA_FLOOR_MARGIN_M
+            w3_z_off = _WRIST3_ALONG_TOOL_Z_FROM_TCP_M * float(tool_z[2]) - _ARM_LINK_RADIUS_M - _ARM_EXTRA_FLOOR_MARGIN_M
+            w2_z_off = _WRIST2_ALONG_TOOL_Z_FROM_TCP_M * float(tool_z[2]) - _ARM_LINK_RADIUS_M - _ARM_EXTRA_FLOOR_MARGIN_M
+            lowest = min(lowest, cam_z_off, w3_z_off, w2_z_off)
+    return lowest
+
+
+@dataclass(frozen=True)
+class TiltFlipWaypoint:
+    """One validated Cartesian waypoint in a staging-pad 85-125 deg tilt-release flip."""
+
+    name: str
+    xyz: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    tips_xyz: tuple[float, float, float]
+    tilt_deg: float
+    tips_above_pad_m: float
+    tcp_above_pad_m: float
+    gripper_action: str | None = None
+
+
+@dataclass(frozen=True)
+class RimFlipConfig:
+    """Configuration for source-bin Rim Ledge Flip (`rim_wall`: 'near' | 'east' | 'west')."""
+
+    rim_wall: str = DEFAULT_RIM_WALL
+    wall_inward_m: float = DEFAULT_RIM_FLIP_INSET_M
+    rim_clearance_m: float = DEFAULT_RIM_FLIP_CLEARANCE_M
+    inner_edge_offset_m: float = DEFAULT_RIM_INNER_EDGE_OFFSET_M
+    pre_descend_offset_m: float = RIM_FLIP_PRE_DESCEND_OFFSET_M
+    settle_s: float = RIM_FLIP_RELEASE_SETTLE_S
+
+    def __post_init__(self) -> None:
+        if self.rim_wall not in VALID_RIM_WALLS:
+            raise ValueError(f"rim_wall must be in {VALID_RIM_WALLS}, got {self.rim_wall!r}")
+        _finite_float(self.wall_inward_m, "wall_inward_m")
+        if _finite_float(self.rim_clearance_m, "rim_clearance_m") < 0.005:
+            raise ValueError(f"rim_clearance_m must be >= 0.005 m, got {self.rim_clearance_m!r}")
+        _finite_float(self.inner_edge_offset_m, "inner_edge_offset_m")
+        if _finite_float(self.pre_descend_offset_m, "pre_descend_offset_m") <= 0.0:
+            raise ValueError(f"pre_descend_offset_m must be > 0, got {self.pre_descend_offset_m!r}")
+        if _finite_float(self.settle_s, "settle_s") < 0.0:
+            raise ValueError(f"settle_s must be >= 0, got {self.settle_s!r}")
+
+
+@dataclass(frozen=True)
+class RimFlipWaypoint:
+    """One validated pure-vertical (0 deg tilt) waypoint in a source-bin Rim Ledge Flip."""
+
+    name: str
+    xyz: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    speed_m_s: float
+    monotonic_z_dir: str | None = None
+    gripper_action: str | None = None
+
+
+@dataclass(frozen=True)
+class RimLedgeFlipPlan:
+    """Validated pure-vertical (0 deg tilt) Rim Ledge Flip plan over a source_bin rim wall."""
+
+    rim_wall: str
+    x_m: float
+    y_m: float
+    edge_coord_m: float
+    y_inner_edge_m: float | None
+    theta_wall_rad: float
+    wall_top_z_m: float
+    transit_z_m: float
+    pre_descend_z_m: float
+    release_tcp_z_m: float
+    quat: tuple[float, float, float, float]
+    tilt_deg: float
+    w_block_mm: float
+    preopen_mm: float
+    held_tips_above_rim_m: float
+    open_tips_above_rim_m: float
+    landing_xy: tuple[float, float]
+    landing_patch_occupied: int
+    wrist3_deg: float | None
+    fk_verified: bool
+    min_tip_floor_clearance_m: float
+    min_body_floor_clearance_m: float
+    min_camera_floor_clearance_m: float
+    min_arm_floor_clearance_m: float
+    max_cartesian_drift_m: float
+    waypoints: tuple[RimFlipWaypoint, ...]
+    used_measured_grasp_offset: bool = False
+
+
+def _decode_jpeg_safe(raw: bytes | None) -> np.ndarray | None:
+    """Decode JPEG bytes to BGR image safely (returns None on empty or corrupt bytes instead of raising cv2.error)."""
+    if not raw:
+        return None
+    try:
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return None
+        return bgr
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pad_colour_masks(bgr: np.ndarray) -> dict[str, np.ndarray]:
+    """Use forgis.defect.colour_masks when available on this branch, else aligned HSV masks."""
+    try:
+        from forgis import defect
+
+        return defect.colour_masks(bgr)
+    except Exception:  # noqa: BLE001
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        glare = (v > 248) & (s < 25)
+        return {
+            "blue": (h >= 92) & (h <= 138) & (s >= 55) & (v >= 35) & ~glare,
+            "black": (v <= 68) & (s <= 120) & ~glare,
+            "beige": (h >= 8) & (h <= 40) & (s >= 22) & (s <= 140) & (v >= 115) & (v <= 250) & ~glare,
+        }
+
+
+def classify_pad_drop_bgr(
+    bgr: np.ndarray | None,
+    calib: "FisheyeCalibration",
+    tcp_pose: Sequence[float],
+    pad_z_m: float,
+    pad_xy: Sequence[float],
+    *,
+    ref_bgr: np.ndarray | None = None,
+    pad_half_m: float = STAGING_PAD_PUSH_HALF_M,
+    source_bin: BinFootprint | None = None,
+) -> tuple[str, tuple[float, float] | None, dict[str, Any]]:
+    """Classify a post-drop staging-pad image into ('flat' | 'standing' | 'none', xy_or_None, meta).
+
+    A block lying flat shows its broad face (aspect < 2.2, area >= 500 px); standing on its end it shows a narrow
+    sliver (aspect >= 3.0, area <= 1500 px). Only blobs whose projected base-frame XY lies within `pad_half_m`
+    (<= 0.09 m) of `pad_xy` (and outside `source_bin`) count, so nearby objects or north bounces toward the blue
+    reject box never trigger an unsafe push.
+    """
+    if bgr is None or bgr.size == 0 or len(tcp_pose) < 7:
+        return "none", None, {"reason": "empty_or_invalid_frame"}
+    h, w = bgr.shape[:2]
+    px, py = float(pad_xy[0]), float(pad_xy[1])
+    masks = _pad_colour_masks(bgr)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    if ref_bgr is not None and ref_bgr.shape == bgr.shape:
+        diff = cv2.absdiff(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)) > 30
+        diff = cv2.dilate(diff.astype(np.uint8), k, iterations=2) > 0
+        masks = {c: m & diff for c, m in masks.items()}
+
+    best: tuple[str, tuple[float, float], float, float, str] | None = None
+    for color_name, m in masks.items():
+        mu = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, k), cv2.MORPH_OPEN, k)
+        contours, _ = cv2.findContours(mu, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if not (60.0 <= area <= 5000.0):
+                continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            if bx <= 1 or by <= 1 or bx + bw >= w - 1 or by + bh >= h - 1 or by + bh > 0.62 * h:
+                continue
+            (cx, cy), (rw, rh), _ = cv2.minAreaRect(cnt)
+            aspect = max(rw, rh) / max(1.0, min(rw, rh))
+            xyz = calib.pixel_to_plane_base(cx, cy, w, h, tcp_pose, plane_z_m=float(pad_z_m) + 0.03)
+            if xyz is None:
+                continue
+            ux, uy = float(xyz[0]), float(xyz[1])
+            if max(abs(ux - px), abs(uy - py)) > float(pad_half_m) + 1e-9:
+                continue
+            if source_bin is not None and source_bin.contains(ux, uy):
+                continue
+            if aspect < 2.2 and area >= 500.0:
+                kind = "flat"
+            elif aspect >= 3.0 and area <= 1500.0:
+                kind = "standing"
+            else:
+                continue
+            if best is None or area > best[2]:
+                best = (kind, (ux, uy), area, aspect, color_name)
+
+    if best is None:
+        return "none", None, {}
+    return best[0], best[1], {"area_px": best[2], "aspect": round(best[3], 2), "color": best[4]}
 
 
 def pose_to_matrix(tcp_pose: list[float] | np.ndarray) -> np.ndarray:
@@ -499,21 +1531,53 @@ class BlockDetection:
     bbox: tuple[int, int, int, int]  # (x, y, w, h)
     newly_appeared: bool = False
     face_hint: str = "unknown"  # "open" | "closed" | "unknown"
+    box_corners_px: tuple[tuple[float, float], ...] = ()  # 4 ordered minAreaRect corners in full-image (u, v)
+
+
+DEFAULT_MAX_BLOCK_AREA_PX_1024X768: float = 12000.0
+MAX_BLOB_ASPECT: float = 2.2           # reject elongated bin-wall shadows (real blocks are <= 1.3:1)
+MIN_BLOB_SOLIDITY_SOLID: float = 0.78  # blue/black RS PRO (real 0.80..0.89); rejects L-shaped merged pairs
+MIN_BLOB_SOLIDITY_BEIGE: float = 0.45  # beige WTN 4 open/glared face (real 0.53..0.81)
+BLACK_SHADOW_MAX_P20_V: float = 52.0   # real black blocks have dark core p20(V) <= 39; soft floor shadows > 52
+BLACK_MIN_EDGE_GRAD: float = 55.0      # real black blocks have crisp edges (80..93); soft/external shadows < 40
+BLACK_MIN_RING_CONTRAST_V: float = 35.0  # real black blocks contrast >= 51 V vs surrounding ring; shaded walls < 35
+BLACK_SMOOTH_SHADOW_P20_V: float = 40.0  # shaded side walls with p20(V) > 40 lack internal plastic texture
+BLACK_SMOOTH_MIN_INTERIOR_GRAD: float = 14.0  # real closed black blocks have interior grad >= 17; flat shaded walls <= 11
+PREOPEN_VERIFY_TOL_MM: float = 3.0     # max allowed shortfall (mm) between commanded pre-open and live gripper width
+MAX_SINGLE_BLOCK_LONG_M: float = 0.075  # 60 mm RS PRO (real max 66.2 mm); rejects merged multi-block clusters
+MAX_SINGLE_BLOCK_SHORT_M: float = 0.058  # 46.5 mm RS PRO (real max 54.7 mm)
+KIT_RELEASE_XY_OFFSETS_M: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (0.015, 0.0),
+    (-0.015, 0.0),
+    (0.0, 0.015),
+    (0.0, -0.015),
+    (0.012, 0.012),
+    (-0.012, -0.012),
+    (0.012, -0.012),
+    (-0.012, 0.012),
+)
+RELEASE_XY_OFFSETS_M: tuple[tuple[float, float], ...] = KIT_RELEASE_XY_OFFSETS_M
 
 
 def detect_blocks(
     bgr: np.ndarray,
-    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.55),
+    roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.60),
     min_area_frac: float = 0.0012,
     max_area_frac: float = 0.09,
     calib: FisheyeCalibration | None = None,
     empty_bin_bgr: np.ndarray | None = None,
     bg_diff_thresh: float = 22.0,
+    max_area_px: float | None = None,
 ) -> list[BlockDetection]:
     """Detect blue / black / beige terminal block blobs inside a normalized image ROI (x0, y0, x1, y1).
 
-    Default ROI excludes the bottom 45% of cam2 (y <= 0.55) where the dark Robotiq 2F-140 fingers sit.
-    When `empty_bin_bgr` is provided, static background/finger pixels differing by < bg_diff_thresh are masked out.
+    Default ROI excludes the bottom 40% of cam2 (y <= 0.60) where the dark Robotiq 2F-140 fingers sit while
+    avoiding clipping centred hover blocks. Rejects bin-wall shadows (aspect > 2.2, left/right/top ROI-edge
+    blobs, soft low-contrast bluish-grey floor shadows with p20(V) > 52), uses a tight 3x3 CLOSE after 5x5 OPEN
+    for blue/black so adjacent blocks < 6 mm apart never bridge (retaining 5x5 CLOSE-before-OPEN for thin-walled
+    beige WTN 4), and enforces contour solidity so merged multi-block clusters are rejected. Stores exact
+    full-image `cv2.boxPoints` corners on each `BlockDetection` for 3D base-frame axis deprojection.
     """
     if bgr is None or bgr.size == 0:
         return []
@@ -524,11 +1588,12 @@ def detect_blocks(
         return []
 
     crop = bgr[y0:y1, x0:x1]
+    crop_h, crop_w = crop.shape[:2]
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    glare = (cv_ > 248) & (cs < 25)
+    glare = (cv_ > 250) & (cs < 25)
 
-    fg_mask = np.ones((y1 - y0, x1 - x0), dtype=bool)
+    fg_mask = np.ones((crop_h, crop_w), dtype=bool)
     if empty_bin_bgr is not None and empty_bin_bgr.shape[:2] == bgr.shape[:2]:
         bg_crop = empty_bin_bgr[y0:y1, x0:x1]
         diff = np.mean(np.abs(crop.astype(np.float32) - bg_crop.astype(np.float32)), axis=2)
@@ -537,30 +1602,87 @@ def detect_blocks(
     masks = {
         "blue": ((ch >= 92) & (ch <= 138) & (cs >= 55) & (cv_ >= 35) & ~glare & fg_mask),
         "black": ((cv_ <= 68) & (cs <= 120) & ~glare & fg_mask),
-        "beige": ((ch >= 10) & (ch <= 38) & (cs >= 22) & (cs <= 135) & (cv_ >= 115) & (cv_ <= 246) & ~glare & fg_mask),
+        "beige": ((ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 90) & (cv_ <= 250) & ~glare & fg_mask),
     }
 
     total_px = float(w * h)
     min_area = max(30.0, min_area_frac * total_px)
-    max_area = max_area_frac * total_px
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    if max_area_px is None:
+        cap_px = DEFAULT_MAX_BLOCK_AREA_PX_1024X768 * (total_px / (1024.0 * 768.0))
+    else:
+        cap_px = float(max_area_px)
+    max_area = min(max_area_frac * total_px, cap_px)
+    kernel5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    kernel9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    crop_grad: np.ndarray | None = None
     detections: list[BlockDetection] = []
 
     for color, m in masks.items():
         bin_mask = m.astype(np.uint8) * 255
-        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel)
-        bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel)
+        if color == "beige":
+            # CLOSE before OPEN so thin open-face WTN 4 walls bridge before speckle removal.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel5)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
+        else:
+            # OPEN then tight 3x3 CLOSE so adjacent solid blue/black blocks < 6 mm apart never bridge.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel3)
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if color == "black" and contours and crop_grad is None:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            crop_grad = cv2.magnitude(gx, gy)
+        min_sol = MIN_BLOB_SOLIDITY_BEIGE if color == "beige" else MIN_BLOB_SOLIDITY_SOLID
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
             if not (min_area <= area <= max_area):
                 continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            # Reject wall shadows / external structures touching the left, right, or top ROI border.
+            if bx <= 1 or by <= 1 or bx + bw >= crop_w - 1:
+                continue
             rect = cv2.minAreaRect(cnt)
             (cx, cy), (rw, rh), angle = rect
+            short_px, long_px = sorted((float(rw), float(rh)))
+            if short_px < 1e-3 or (long_px / max(1.0, short_px)) > MAX_BLOB_ASPECT:
+                continue
+            hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+            solidity = area / hull_area if hull_area > 0.0 else 0.0
+            if solidity < min_sol:
+                continue
+            if color == "black":
+                # Reject floor shadows & shaded box walls (e.g. p20(V) = 42 smooth shaded reject-box side):
+                # real black RS PRO blocks have dark core (p20(V) <= 39), crisp boundary gradient (>= 80),
+                # strong ring V contrast (>= 51 vs surrounding floor), and moulded interior texture (>= 17).
+                cnt_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+                cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
+                v_vals = cv_[cnt_mask > 0]
+                if v_vals.size == 0:
+                    continue
+                p20_v = float(np.percentile(v_vals, 20))
+                if p20_v > BLACK_SHADOW_MAX_P20_V:
+                    continue
+                assert crop_grad is not None
+                eroded = cv2.erode(cnt_mask, kernel5)
+                edge_band = cv2.subtract(cnt_mask, eroded)
+                edge_grad = float(np.mean(crop_grad[edge_band > 0])) if np.any(edge_band > 0) else 0.0
+                if edge_grad < BLACK_MIN_EDGE_GRAD:
+                    continue
+                ring_band = cv2.subtract(cv2.dilate(cnt_mask, kernel9), cv2.dilate(cnt_mask, kernel3))
+                if np.any(ring_band > 0):
+                    ring_dv = float(np.median(cv_[ring_band > 0]) - np.median(v_vals))
+                    if ring_dv < BLACK_MIN_RING_CONTRAST_V:
+                        continue
+                interior_grad = float(np.mean(crop_grad[eroded > 0])) if np.any(eroded > 0) else 0.0
+                if p20_v > BLACK_SMOOTH_SHADOW_P20_V and interior_grad < BLACK_SMOOTH_MIN_INTERIOR_GRAD:
+                    continue
             u, v = float(cx + x0), float(cy + y0)
             if calib is not None and not calib.within_valid_radius(u, v, w, h):
                 continue
-            bx, by, bw, bh = cv2.boundingRect(cnt)
+            raw_corners = cv2.boxPoints(rect)
+            corners_full = tuple((float(pt[0] + x0), float(pt[1] + y0)) for pt in raw_corners)
             detections.append(
                 BlockDetection(
                     color=color,
@@ -569,6 +1691,7 @@ def detect_blocks(
                     area_px=area,
                     angle_deg=float(angle if rw >= rh else angle + 90.0),
                     bbox=(bx + x0, by + y0, bw, bh),
+                    box_corners_px=corners_full,
                 )
             )
 
@@ -613,6 +1736,7 @@ def rank_candidates(
             bbox=d.bbox,
             newly_appeared=is_new,
             face_hint=d.face_hint,
+            box_corners_px=d.box_corners_px,
         )
         # Nearest-neighbour spacing inside this frame (larger = more isolated)
         others = [math.hypot(d.u - o.u, d.v - o.v) for j, o in enumerate(detections) if j != i]
@@ -672,7 +1796,7 @@ class FallbackPolicyRunner:
         bin_floor_z_m: float | None = None,
         h_c_m: float = 0.0012,
         min_floor_clearance_m: float = 0.005,   # closed tips over the floor: the tip length's +-3 mm + 2 mm
-        block_grasp_width_mm: float = 6.0,
+        block_grasp_width_mm: float = DEFAULT_FLAT_GRASP_WIDTH_MM,
         preopen_margin_mm: float = 14.0,
         finger_pad_margin_m: float = 0.020,
         inspect_height_m: float = 0.14,     # TCP over the block's floor point for cam2's hover (a camera distance;
@@ -695,6 +1819,25 @@ class FallbackPolicyRunner:
         max_hover_redetect_jump_m: float = 0.030,
         dry_run_motions: bool = False,
         allow_uncalibrated_floor: bool = False,
+        release_tips_above_table_m: float = 0.085,
+        reject_release_tips_above_table_m: float = 0.085,
+        flip_tilt_deg: float | None = None,
+        flip_release_height_m: float = DEFAULT_FLIP_RELEASE_HEIGHT_M,
+        staging_pad_height_m: float | None = None,
+        flip_check_gripper_body: bool = True,
+        staging_pad_xy: Sequence[float] | None = None,
+        staging_pad_overhang_clear: bool | None = None,
+        pad_overhang_clear: bool | None = None,
+        staging_pad_far_edge_m: float | None = None,
+        staging_pad_near_extent_m: float | None = None,
+        staging_pad_half_width_m: float | None = None,
+        require_raised_platform: bool = False,
+        flip_avoid_xy: Sequence[float] | None = None,
+        push_over_standing: bool = True,
+        push_over_height_m: float = DEFAULT_PUSH_OVER_HEIGHT_M,
+        flip_mode: str = DEFAULT_FLIP_MODE,
+        rim_wall: str | None = None,
+        rim_flip_config: RimFlipConfig | None = None,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -741,8 +1884,164 @@ class FallbackPolicyRunner:
         self.max_hover_redetect_jump_m = float(max_hover_redetect_jump_m)
         self.dry_run_motions = bool(dry_run_motions)
         self.allow_uncalibrated_floor = bool(allow_uncalibrated_floor)
+        self.release_tips_above_table_m = float(release_tips_above_table_m)
+        self.reject_release_tips_above_table_m = float(reject_release_tips_above_table_m)
+
+        sp_cfg = self.floor.staging_platform
+        # Resolve flip_tilt_deg: explicit kwarg > floor.json staging_platform > default 105.0 deg (flat orange pad)
+        raw_tilt = (
+            flip_tilt_deg
+            if flip_tilt_deg is not None
+            else (sp_cfg.flip_tilt_deg if sp_cfg is not None and sp_cfg.flip_tilt_deg is not None else DEFAULT_FLIP_TILT_DEG)
+        )
+        ft = float(raw_tilt)
+        if not (math.isfinite(ft) and FLIP_TILT_MIN_DEG <= ft <= FLIP_TILT_MAX_DEG):
+            raise ValueError(
+                f"flip_tilt_deg must be in [{FLIP_TILT_MIN_DEG:g}, {FLIP_TILT_MAX_DEG:g}] deg, got {raw_tilt!r}"
+            )
+        self.flip_tilt_deg = ft
+        self.flip_release_height_m = float(flip_release_height_m)
+
+        # Resolve staging_pad_height_m: explicit kwarg > floor.json staging_platform > 0.0
+        if staging_pad_height_m is not None:
+            pad_h = _finite_float(staging_pad_height_m, "staging_pad_height_m")
+            if pad_h < 0.0:
+                raise ValueError(f"staging_pad_height_m must be >= 0, got {staging_pad_height_m!r}")
+            self._staging_platform_calibrated = pad_h > RAISED_PLATFORM_MIN_HEIGHT_M
+        elif sp_cfg is not None:
+            pad_h = float(sp_cfg.height_m)
+            self._staging_platform_calibrated = pad_h > RAISED_PLATFORM_MIN_HEIGHT_M
+        else:
+            pad_h = 0.0
+            self._staging_platform_calibrated = False
+        self.staging_pad_height_m = max(0.0, pad_h)
+        self.flip_check_gripper_body = bool(flip_check_gripper_body)
+
+        # Resolve staging_pad_xy: explicit kwarg > floor.json staging_platform > None (auto-resolves near real pose)
+        if staging_pad_xy is not None:
+            pxy = tuple(float(v) for v in staging_pad_xy)
+            if len(pxy) != 2 or not all(math.isfinite(v) for v in pxy):
+                raise ValueError(f"staging_pad_xy must be 2 finite coordinates (x, y), got {staging_pad_xy!r}")
+            self.staging_pad_xy: tuple[float, float] | None = pxy
+        elif sp_cfg is not None:
+            self.staging_pad_xy = sp_cfg.center_xy_m
+        else:
+            self.staging_pad_xy = None
+
+        # Resolve overhang_clear (support both pad_overhang_clear and staging_pad_overhang_clear aliases)
+        if pad_overhang_clear is not None and staging_pad_overhang_clear is not None:
+            if bool(pad_overhang_clear) != bool(staging_pad_overhang_clear):
+                raise ValueError(
+                    f"conflicting pad_overhang_clear={pad_overhang_clear!r} and "
+                    f"staging_pad_overhang_clear={staging_pad_overhang_clear!r}"
+                )
+        if pad_overhang_clear is not None:
+            ov_clear = bool(pad_overhang_clear)
+        elif staging_pad_overhang_clear is not None:
+            ov_clear = bool(staging_pad_overhang_clear)
+        elif sp_cfg is not None:
+            ov_clear = bool(sp_cfg.overhang_clear)
+        else:
+            ov_clear = False
+        self.staging_pad_overhang_clear = ov_clear
+        self.pad_overhang_clear = ov_clear
+        self.require_raised_platform = bool(require_raised_platform)
+
+        # Resolve optional 3D platform footprint geometry
+        far_edge = (
+            _finite_float(staging_pad_far_edge_m, "staging_pad_far_edge_m")
+            if staging_pad_far_edge_m is not None
+            else (sp_cfg.far_edge_m if sp_cfg is not None else DEFAULT_STAGING_PAD_FAR_EDGE_M)
+        )
+        near_extent = (
+            _finite_float(staging_pad_near_extent_m, "staging_pad_near_extent_m")
+            if staging_pad_near_extent_m is not None
+            else (sp_cfg.near_extent_m if sp_cfg is not None else DEFAULT_STAGING_PAD_NEAR_EXTENT_M)
+        )
+        half_width = (
+            _finite_float(staging_pad_half_width_m, "staging_pad_half_width_m")
+            if staging_pad_half_width_m is not None
+            else (sp_cfg.half_width_m if sp_cfg is not None else DEFAULT_STAGING_PAD_HALF_WIDTH_M)
+        )
+        if far_edge <= 0.0 or near_extent <= 0.0 or half_width <= 0.0:
+            raise ValueError(
+                f"staging platform extents must be > 0 (far_edge={far_edge}, near_extent={near_extent}, half_width={half_width})"
+            )
+        self.staging_pad_far_edge_m = far_edge
+        self.staging_pad_near_extent_m = near_extent
+        self.staging_pad_half_width_m = half_width
+
+        if self.staging_pad_height_m > RAISED_PLATFORM_MIN_HEIGHT_M or sp_cfg is not None:
+            plat_xy = self.staging_pad_xy if self.staging_pad_xy is not None else DEFAULT_REAL_STAGING_PAD_XY_M
+            self.staging_platform: StagingPlatform | None = StagingPlatform(
+                center_xy_m=plat_xy,
+                height_m=self.staging_pad_height_m,
+                far_edge_m=far_edge,
+                near_extent_m=near_extent,
+                half_width_m=half_width,
+                overhang_clear=ov_clear,
+                flip_tilt_deg=self.flip_tilt_deg,
+                measured=sp_cfg.measured if sp_cfg is not None else None,
+                source="override" if staging_pad_height_m is not None else (sp_cfg.source if sp_cfg is not None else "default"),
+            )
+        else:
+            self.staging_platform = None
+
+        if flip_avoid_xy is not None:
+            axy = tuple(float(v) for v in flip_avoid_xy)
+            if len(axy) != 2 or not all(math.isfinite(v) for v in axy):
+                raise ValueError(f"flip_avoid_xy must be 2 finite coordinates (x, y), got {flip_avoid_xy!r}")
+            self.flip_avoid_xy: tuple[float, float] | None = axy
+        else:
+            self.flip_avoid_xy = None
+        self.push_over_standing = bool(push_over_standing)
+        ph = _finite_float(push_over_height_m, "push_over_height_m")
+        if ph < self.min_floor_clearance_m or ph > 0.08:
+            raise ValueError(
+                f"push_over_height_m must be in [{self.min_floor_clearance_m}, 0.08] m, got {push_over_height_m!r}"
+            )
+        self.push_over_height_m = ph
+        if flip_mode not in VALID_FLIP_MODES:
+            raise ValueError(f"flip_mode must be in {VALID_FLIP_MODES}, got {flip_mode!r}")
+        self.flip_mode: str = str(flip_mode)
+        if rim_flip_config is not None:
+            if not isinstance(rim_flip_config, RimFlipConfig):
+                raise TypeError(f"rim_flip_config must be RimFlipConfig, got {type(rim_flip_config).__name__}")
+            eff_wall = rim_flip_config.rim_wall if rim_wall is None else str(rim_wall)
+            if eff_wall not in VALID_RIM_WALLS:
+                raise ValueError(f"rim_wall must be in {VALID_RIM_WALLS}, got {eff_wall!r}")
+            self.rim_flip_config: RimFlipConfig = (
+                rim_flip_config
+                if eff_wall == rim_flip_config.rim_wall
+                else RimFlipConfig(
+                    rim_wall=eff_wall,
+                    wall_inward_m=rim_flip_config.wall_inward_m,
+                    rim_clearance_m=rim_flip_config.rim_clearance_m,
+                    inner_edge_offset_m=rim_flip_config.inner_edge_offset_m,
+                    pre_descend_offset_m=rim_flip_config.pre_descend_offset_m,
+                    settle_s=rim_flip_config.settle_s,
+                )
+            )
+        else:
+            eff_wall = DEFAULT_RIM_WALL if rim_wall is None else str(rim_wall)
+            self.rim_flip_config = RimFlipConfig(rim_wall=eff_wall)
+        self.rim_wall: str = self.rim_flip_config.rim_wall
         self._target_xyz: np.ndarray | None = None
+        self._staging_target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
+        self._target_short_yaw_rad: float | None = None
+        self._kit_drop_count: int = 0
+        self._reject_drop_count: int = 0
+        self._last_grasp_hit_xy: tuple[float, float] | None = None
+        self._last_grasp_tcp_z_m: float | None = None
+        self._last_grasp_floor_z_m: float | None = None
+        self._last_grasp_checkpoints: tuple[str, str, float | None, float | None] | None = None
+        self._last_flip_plan_info: dict[str, Any] = {}
+        self._last_flip_waypoints: list[TiltFlipWaypoint] = []
+        self._last_flip_pad_kind: str | None = None
+        self._last_rim_flip_plan: RimLedgeFlipPlan | None = None
+        self._last_rim_flip_xy: tuple[float, float] | None = None
+        self._last_survey_blocks: list[tuple[float, float]] = []
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
         self._estop_latched = threading.Event()
@@ -789,7 +2088,25 @@ class FallbackPolicyRunner:
 
     def clear_target(self) -> None:
         self._target_xyz = None
+        self._staging_target_xyz = None
         self._target_candidate = None
+        self._target_short_yaw_rad = None
+
+    def reset_drop_counts(self) -> None:
+        self._kit_drop_count = 0
+        self._reject_drop_count = 0
+
+    def reset_flip_state(self) -> None:
+        """Clear persisted rim-flip landing preference & survey occupancy (called on run reset/start)."""
+        self._last_rim_flip_xy = None
+        self._last_rim_flip_plan = None
+        self._last_survey_blocks = []
+        self._last_grasp_hit_xy = None
+        self._last_grasp_tcp_z_m = None
+        self._last_grasp_floor_z_m = None
+        self._last_flip_waypoints = []
+        self._last_flip_plan_info = {}
+        self._last_flip_pad_kind = None
 
     def _check_not_stopped(self, stop_event: threading.Event | None = None) -> None:
         if self._estop_latched.is_set():
@@ -797,15 +2114,51 @@ class FallbackPolicyRunner:
         if self._soft_stopped.is_set() or (stop_event is not None and stop_event.is_set()):
             raise RuntimeError("stopped by operator")
 
+    def _has_raised_platform(self) -> bool:
+        return self.staging_platform is not None and self.staging_platform.is_raised
+
+    def _is_over_raised_platform(self, x: float, y: float, margin_m: float = 0.010) -> bool:
+        """Return True if (x, y) lies over (or within `margin_m` of) a raised staging platform footprint."""
+        if not self._has_raised_platform():
+            return False
+        assert self.staging_platform is not None
+        return self.staging_platform.footprint_distance_m(float(x), float(y)) <= float(margin_m) + 1e-9
+
+    def _require_staging_platform_calibration(self) -> str | None:
+        """Fail closed in live mode if raised-platform flip/re-grasp is requested without calibrated height."""
+        if self.dry_run_motions:
+            return None
+        if (self.require_raised_platform or self.staging_pad_overhang_clear) and not self._staging_platform_calibrated:
+            return (
+                "refused live raised-platform flip/re-grasp: staging_platform height missing/uncalibrated "
+                "(add 'staging_platform' with height_m > 0.02 to config/floor.json or pass measured --staging-pad-height-m)"
+            )
+        return None
+
     def _effective_transit_z_m(self) -> float:
-        """TCP z for sideways moves: the fingertips (32 mm under the TCP) 0.25 m over the table and 0.12 m over the
-        source bin's rim (forgis.tool.transit_tcp_z_m), never under safe_transit_z_m / 0.25 (TCP heights)."""
+        """TCP z for sideways moves: clears table (+0.25 m tips), source bin rim (+0.12 m tips), safe_transit_z_m,
+        and — when a raised staging platform (> 2 cm) is configured — pad_top_z + FINGERTIP_BELOW_TCP_M + 0.10 m
+        (strictly >= pad_top_z + FINGERTIP_BELOW_TCP_M + 0.08 m, clamped safely within workspace ceiling)."""
         sb = self.floor.source_bin
-        return _tool.transit_tcp_z_m(self.floor.table_z_m, sb.wall_top_z_m if sb is not None else None,
-                                     at_least_m=max(self.safe_transit_z_m, 0.25))
+        min_floor_z = CORRUPT_FLOOR_FALLBACK_Z_M if self.floor.source.startswith("corrupt:") else 0.25
+        base_transit = _tool.transit_tcp_z_m(
+            self.floor.table_z_m,
+            sb.wall_top_z_m if sb is not None else None,
+            at_least_m=max(self.safe_transit_z_m, min_floor_z),
+        )
+        if self._has_raised_platform():
+            pad_tips_clr = max(MIN_RAISED_PAD_TRANSIT_TIPS_CLEARANCE_M, MIN_RAISED_PAD_STAGING_TIPS_CLEARANCE_M)
+            pad_transit = self.staging_pad_z_m() + FINGERTIP_BELOW_TCP_M + pad_tips_clr
+            ceil_z = float(self.workspace.z_max) - 0.02
+            return max(base_transit, min(pad_transit, ceil_z))
+        return base_transit
 
     def _require_live_calibration(self) -> str | None:
-        if self.dry_run_motions or self.allow_uncalibrated_floor:
+        if self.dry_run_motions:
+            return None
+        if self.floor.source.startswith("corrupt:"):
+            return f"refused live fallback: config/floor.json is corrupt ({self.floor.source})"
+        if self.allow_uncalibrated_floor:
             return None
         if self.floor.source == "default":
             return "refused live fallback: config/floor.json not loaded (run scripts/board_plane.py table & bin)"
@@ -826,25 +2179,102 @@ class FallbackPolicyRunner:
                     + ("with TCP heights (no fingertip_from_tool0_m)" if made is None else
                        f"with fingertips {made} m from the flange, forgis/tool.py says {_tool.FINGERTIP_FROM_TOOL0_M}")
                     + ": run scripts/touch_off.py rim again")
+        sb = self.floor.source_bin
+        if (
+            sb.bin_floor_measured is not None
+            and self.floor.bin_floor_measured is not None
+            and sb.bin_floor_measured != self.floor.bin_floor_measured
+        ):
+            return (
+                f"refused live fallback: floor.json source_bin is stale (made with bin floor "
+                f"{sb.bin_floor_measured!r}, latest bin floor is {self.floor.bin_floor_measured!r}): "
+                "run scripts/touch_off.py rim again"
+            )
+        if sb.measured is not None and self.floor.bin_floor_measured is not None:
+            cmp_ts = _compare_measured_timestamps(sb.measured, self.floor.bin_floor_measured)
+            if cmp_ts is not None and cmp_ts < 0:
+                return (
+                    f"refused live fallback: floor.json source_bin is stale (measured {sb.measured!r} "
+                    f"is older than bin floor {self.floor.bin_floor_measured!r}): "
+                    "run scripts/touch_off.py rim again"
+                )
         if self.gripper_calib.source == "default":
             return "refused live fallback: config/gripper.json not loaded (run scripts/touch_off.py gripper)"
         return None
 
+    def grasp_width_mm_for_color(self, color: str | None = None) -> float:
+        """Flat-lying block grasp width (mm) for `color` (respects explicit custom `block_grasp_width_mm` overrides)."""
+        if abs(self.block_grasp_width_mm - DEFAULT_FLAT_GRASP_WIDTH_MM) > 1e-6:
+            return self.block_grasp_width_mm
+        return flat_grasp_width_mm(color)
+
+    def preopen_actual_mm(self, color: str | None = None) -> float:
+        """Desired physical pre-open ruler gap (mm) for `color`, clamped to max calibrated ruler gap when available."""
+        raw = self.grasp_width_mm_for_color(color) + self.preopen_margin_mm
+        max_gap = self.gripper_calib.max_calibrated_actual_mm
+        if max_gap is not None:
+            return min(raw, max_gap)
+        return min(raw, 140.0)
+
+    def preopen_command_m(self, color: str | None = None) -> float:
+        """Calibrated `gripper_move` command width (m) for pre-opening over a flat block of `color`."""
+        return self.gripper_calib.command_m_for_actual_mm(self.preopen_actual_mm(color))
+
+    def close_stop_actual_mm(self, color: str | None = None, *, width_mm: float | None = None) -> float:
+        """Force-limited partial-close stop width (actual mm): max(w_block - 7.0, 20.0) (never wider than w_block)."""
+        w_blk = self.grasp_width_mm_for_color(color) if width_mm is None else float(width_mm)
+        stop_mm = max(w_blk - CLOSE_STOP_BELOW_BLOCK_MM, MIN_CLOSE_STOP_ACTUAL_MM)
+        return min(w_blk, stop_mm)
+
+    def close_stop_command_m(self, color: str | None = None, *, width_mm: float | None = None) -> float:
+        """Calibrated `gripper_move` command width (m) for partial close; falls back to `empty_close_m` if uncalibrated."""
+        if not self.gripper_calib.has_width_map:
+            return float(self.gripper_calib.empty_close_m)
+        return self.gripper_calib.command_m_for_actual_mm(self.close_stop_actual_mm(color, width_mm=width_mm))
+
+    def check_grasp_width(
+        self,
+        width_m: float | None,
+        *,
+        color: str | None = None,
+        grasp_type: str = "any",
+    ) -> tuple[bool, str]:
+        """Verify held gripper width against this runner's `gripper_calib` width map."""
+        return check_grasp_width(width_m, grasp_type=grasp_type, gripper_calib=self.gripper_calib, color=color)
+
+    def _fk_floor_arg(self) -> dict[str, Any]:
+        """Floor calibration dict passed to `forgis.ik_move` -> `forgis.fk.check_batch` (fail-closed)."""
+        return self.floor.to_fk_floor_dict()
+
+    def _stop_predicate(
+        self,
+        stop_event: threading.Event | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> Callable[[], bool]:
+        return lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+            or (should_stop is not None and bool(should_stop()))
+        )
+
     def gripper_wall_clearance_m(self, opening_mm: float | None = None,
-                                 below_rim_m: float | None = None) -> tuple[float, float]:
+                                 below_rim_m: float | None = None,
+                                 *, color: str | None = None) -> tuple[float, float]:
         """(along the fingers' closing direction, across it): how far the open gripper reaches from its axis over the
         parts of it that are below the rim (below_rim_m: the rim's height above the fingertips + 5 mm; None: the whole
         tool) plus finger_pad_margin_m of air. The pink fingertips reach 5-22 mm out (tapered), the aluminium blocks
         44 mm (an upper bound) from 65 mm above the tips, the 2F-140's outer fingers 64 mm from 80 mm above them
         (forgis.tool.reach_below_m), each plus half the opening along the closing direction."""
-        open_mm = (self.block_grasp_width_mm + self.preopen_margin_mm) if opening_mm is None else float(opening_mm)
+        open_mm = self.preopen_actual_mm(color) if opening_mm is None else float(opening_mm)
         h = 1.0 if below_rim_m is None else float(below_rim_m)
         along, across, _ = _tool.reach_below_m(h)
         return (0.5 * (open_mm / 1000.0) + along + self.finger_pad_margin_m,
                 across + self.finger_pad_margin_m)
 
     def check_bin_wall_clearance(self, x: float, y: float, z: float, opening_mm: float | None = None,
-                                 quat: Sequence[float] | None = None) -> tuple[bool, str]:
+                                 quat: Sequence[float] | None = None,
+                                 *, color: str | None = None) -> tuple[bool, str]:
         """Verify the open fingers (and the 2F-140 above them) will not clip the source bin walls at TCP z: the
         fingertips are 32 mm under it; every part of the gripper below the rim keeps its reach + finger_pad_margin_m
         from the walls. quat (the tool's, [qx qy qz qw]) gives the closing direction and the tilt; without it the
@@ -862,7 +2292,7 @@ class FallbackPolicyRunner:
         if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
             return True, "fingertips above bin wall top"
         below_rim = sb.wall_top_z_m + 0.005 - tips_z
-        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim)
+        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
         if R is None:
             mx = my = max(along, across)
         else:
@@ -880,30 +2310,2120 @@ class FallbackPolicyRunner:
                                # dip under the rim; above ~13 deg accepted poses put the 2F-140's outer fingers
                                # past the wall (final safety check of d7dade1). touch_off.py pose saves <= 10 deg.
 
-    def safe_grasp_z_m(self, x: float = 0.0, y: float = 0.0, width_mm: float | None = None) -> float:
-        """PLAN.md §6 grasp height: TCP z = floor_plane(x, y) + h_c - Δ(w_block) + 0.032, guarded against floor contact.
+    def _wall_clearance_margin_m(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        opening_mm: float | None = None,
+        quat: Sequence[float] | None = None,
+        color: str | None = None,
+    ) -> tuple[bool, float, str]:
+        """Return (ok, min_wall_margin_m, reason) using the exact `check_bin_wall_clearance` geometry."""
+        ok, reason = self.check_bin_wall_clearance(x, y, z, opening_mm=opening_mm, quat=quat, color=color)
+        sb = self.floor.source_bin
+        if not ok or sb is None:
+            return ok, (-1.0 if not ok else float("inf")), reason
+        if quat is not None:
+            R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
+            tips_z = float(z) + FINGERTIP_BELOW_TCP_M * float(R[2, 2])
+        else:
+            R, tips_z = None, float(z) - FINGERTIP_BELOW_TCP_M
+        if tips_z >= sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M:
+            return True, float("inf"), reason
+        below_rim = sb.wall_top_z_m + 0.005 - tips_z
+        along, across = self.gripper_wall_clearance_m(opening_mm, below_rim_m=below_rim, color=color)
+        if R is None:
+            mx = my = max(along, across)
+        else:
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2])))))
+            side = max(FINGERTIP_BELOW_TCP_M, below_rim - FINGERTIP_BELOW_TCP_M) * math.sin(math.radians(tilt))
+            mx = along * abs(float(R[0, 0])) + across * abs(float(R[0, 1])) + side
+            my = along * abs(float(R[1, 0])) + across * abs(float(R[1, 1])) + side
+        margin = min(
+            float(x) - (sb.x_min + mx),
+            (sb.x_max - mx) - float(x),
+            float(y) - (sb.y_min + my),
+            (sb.y_max - my) - float(y),
+        )
+        return True, margin, reason
 
-        The fingertips' ends are FINGERTIP_BELOW_TCP_M (32 mm) under the TCP; the closed fingertips (which sit lower
-        than open ones by Δ(w_open)) stay min_floor_clearance_m over the floor. The pink tips' length is known to
-        +-3 mm, so the guarded descent's force check is what catches a floor touch.
+    def check_wrist3_cable_guard(
+        self,
+        state_or_joints: dict | Sequence[float] | float | None,
+        *,
+        max_offset_deg: float = MAX_WRIST3_FROM_HOME_DEG,
+        home_wrist3_deg: float | None = None,
+    ) -> str | None:
+        """Refuse if current wrist_3 is > `max_offset_deg` (default 200 deg) from home's wrist_3 (cable wrap guard)."""
+        w3_rad: float | None = None
+        if isinstance(state_or_joints, dict):
+            pos = state_or_joints.get("position")
+            if isinstance(pos, (list, tuple, np.ndarray)) and len(pos) >= 6:
+                w3_rad = float(pos[5])
+        elif isinstance(state_or_joints, (int, float)) and not isinstance(state_or_joints, bool):
+            w3_rad = float(state_or_joints)
+        elif isinstance(state_or_joints, (list, tuple, np.ndarray)) and len(state_or_joints) >= 6:
+            w3_rad = float(state_or_joints[5])
+        if w3_rad is None or not math.isfinite(w3_rad):
+            return None
+        home_deg = _load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)
+        w3_deg = math.degrees(w3_rad)
+        offset_deg = abs(w3_deg - home_deg)
+        if offset_deg > float(max_offset_deg):
+            return (
+                f"refused: wrist_3={w3_deg:+.1f} deg is {offset_deg:.1f} deg from home "
+                f"({home_deg:+.1f} deg, max {float(max_offset_deg):g} deg): unwind wrist_3 first"
+            )
+        return None
+
+    def _block_axes_base_xy(
+        self,
+        det: BlockDetection,
+        img_w: int,
+        img_h: int,
+        tcp_pose: Sequence[float],
+    ) -> tuple[float, float, float, bool] | None:
+        """Deproject all 4 `det.box_corners_px` onto the block-top plane in UR12e base XY.
+
+        Returns `(short_axis_yaw_rad, long_m, short_m, footprint_ok)` where `short_axis_yaw_rad` is the exact
+        base-XY azimuth perpendicular to the block's longer 3D side (closing axis across the 46.5 mm RS PRO
+        width, zero camera-roll / OpenCV angle ambiguity), and `footprint_ok` rejects merged multi-block blobs
+        (`long_m > 75 mm` or `short_m > 58 mm`). Returns `None` if `det.box_corners_px` has != 4 projectable corners.
         """
-        w_mm = self.block_grasp_width_mm if width_mm is None else float(width_mm)
-        floor_z = self.floor.z_at(x, y)
-        # TCP z formula from §6 (if Δ(w) is measured relative to closed=0, open tips are higher by Δ(w), so
-        # closing drops tips by Δ(w_preopen) - Δ(w_block); keep closed tips >= floor_z + min_floor_clearance_m).
+        if len(det.box_corners_px) != 4:
+            return None
+        z_off = 0.0061 if det.color in ("beige", "grey", "gray") else 0.0051
+        pts: list[np.ndarray] = []
+        for cu, cv_ in det.box_corners_px:
+            pt = self.calib.pixel_to_plane_base(
+                float(cu), float(cv_), img_w, img_h, tcp_pose, floor=self.floor, z_offset_m=z_off
+            )
+            if pt is None:
+                return None
+            pts.append(pt)
+        # cv2.boxPoints corners walk the perimeter (p0->p1->p2->p3): average opposite parallel edges.
+        e0 = 0.5 * ((pts[1][:2] - pts[0][:2]) + (pts[2][:2] - pts[3][:2]))
+        e1 = 0.5 * ((pts[2][:2] - pts[1][:2]) + (pts[3][:2] - pts[0][:2]))
+        len0 = float(np.linalg.norm(e0))
+        len1 = float(np.linalg.norm(e1))
+        if len0 < 1e-4 or len1 < 1e-4:
+            return None
+        if len0 >= len1:
+            long_vec, long_m, short_m = e0, len0, len1
+        else:
+            long_vec, long_m, short_m = e1, len1, len0
+        # Short-axis closing vector (-long_y, +long_x) is strictly perpendicular to the long side in base XY.
+        short_yaw_rad = math.atan2(float(long_vec[0]), float(-long_vec[1]))
+        footprint_ok = (long_m <= MAX_SINGLE_BLOCK_LONG_M) and (short_m <= MAX_SINGLE_BLOCK_SHORT_M)
+        return short_yaw_rad, long_m, short_m, footprint_ok
+
+    def select_grasp_quat(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        base_quat: Sequence[float],
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+        block_angle_deg: float | None = None,
+        block_short_yaw_rad: float | None = None,
+        current_wrist3_rad: float | None = None,
+        home_wrist3_deg: float | None = None,
+    ) -> tuple[list[float], bool, str]:
+        """Choose a pure level straight-down (`tilt = 0 deg`) grasp quaternion with safe wall clearance & wrist_3.
+
+        Fail-closed tilt guard: refuses immediately if input `base_quat` is tilted > `MAX_WALL_TILT_DEG` (10 deg).
+        When `base_quat` is within <= 10 deg, ALL candidate grasp quaternions are constructed from pure level
+        straight-down orientation `R_level(yaw)` (`tool_z = (0, 0, -1)`, `tilt = 0 deg`), never inheriting residual
+        tilt from `source_above` or a learned Stage-1 hover pose.
+
+        When `block_short_yaw_rad` (from 3D 4-corner base-XY deprojection) is supplied:
+          - For RS PRO (`blue`, `black`, or unknown; 60 x 46.5 mm): restricts closing axis (`tool_x`) STRICTLY to
+            `{short_yaw, short_yaw + pi}` (falling back only to `+-8 deg` wall-relief snap if needed, STILL across
+            the 46.5 mm short axis). NEVER falls back to a block-agnostic yaw — fails closed if no block-aligned
+            yaw clears the bin walls and `|wrist_3 - home_wrist3| <= 180 deg` cable limit.
+          - For square WTN 4 (`beige`, `grey`, `gray`; 44 x 40.9 mm): evaluates all 4 block-aligned cardinal axes
+            `{short_yaw, short_yaw + pi, short_yaw + pi/2, short_yaw - pi/2}` (still strictly block-aligned).
+        """
+        q_base_arr = np.asarray([float(v) for v in base_quat], dtype=float)
+        q_norm = float(np.linalg.norm(q_base_arr))
+        if q_norm > 1e-12:
+            q_base_arr = q_base_arr / q_norm
+        R_base = quat_xyzw_to_rotmat(*[float(v) for v in q_base_arr])
+
+        base_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_base[2, 2])))))
+        if base_tilt_deg > self.MAX_WALL_TILT_DEG:
+            return (
+                [float(v) for v in q_base_arr],
+                False,
+                f"tool tilted {base_tilt_deg:.1f} deg from straight down (max {self.MAX_WALL_TILT_DEG:g} deg)",
+            )
+
+        def _wrap_pi(rad: float) -> float:
+            return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+        def _level_rot_from_yaw(yaw_rad: float) -> np.ndarray:
+            cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+            return np.array([[cy, sy, 0.0], [sy, -cy, 0.0], [0.0, 0.0, -1.0]], dtype=float)
+
+        base_yaw = math.atan2(float(R_base[1, 0]), float(R_base[0, 0]))
+        use_home = current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad))
+        home_deg = (_load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)) if use_home else 0.0
+        cur_w3_deg = math.degrees(float(current_wrist3_rad)) if use_home else 0.0
+        cur_dist_home = abs(cur_w3_deg - home_deg) if use_home else 0.0
+
+        def _pick_best_from_yaws(
+            yaws: Sequence[float],
+            *,
+            prefer_primary_count: int | None = None,
+        ) -> tuple[list[float] | None, str]:
+            best_q: list[float] | None = None
+            best_margin = -float("inf")
+            best_tie = float("inf")
+            best_abs_d = float("inf")
+            best_primary = 1
+            best_rsn = ""
+            first_rsn = ""
+
+            for idx, target_yaw in enumerate(yaws):
+                # Since tool_z = -base_z, R_level(target_yaw) rotates tool_x by delta_w3 = base_yaw - target_yaw.
+                delta_w3 = _wrap_pi(base_yaw - float(target_yaw))
+                if use_home:
+                    pred_w3_deg = cur_w3_deg + math.degrees(delta_w3)
+                    dist_home = abs(pred_w3_deg - home_deg)
+                    if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
+                        if not first_rsn:
+                            first_rsn = (
+                                f"wrist_3 {pred_w3_deg:+.1f} deg exceeds ±{MAX_WRIST3_GRASP_FROM_HOME_DEG:g} deg "
+                                f"from home ({home_deg:+.1f} deg)"
+                            )
+                        continue
+                    tie_metric = dist_home
+                else:
+                    tie_metric = abs(delta_w3)
+
+                R_c = _level_rot_from_yaw(float(target_yaw))
+                q_c = _R_to_quat_xyzw(R_c)
+                if float(np.dot(q_c, q_base_arr)) < 0.0:
+                    q_c = -q_c
+                q_list = [float(v) for v in q_c]
+                ok, margin, reason = self._wall_clearance_margin_m(
+                    x, y, z, opening_mm=opening_mm, quat=q_list, color=color
+                )
+                if not first_rsn:
+                    first_rsn = reason
+                if not ok:
+                    continue
+                abs_d = abs(delta_w3)
+                is_prim = 0 if (prefer_primary_count is not None and idx < prefer_primary_count) else 1
+                if (
+                    best_q is None
+                    or margin > best_margin + 1e-3
+                    or (
+                        abs(margin - best_margin) <= 1e-3
+                        and (
+                            (is_prim, tie_metric, abs_d) < (best_primary, best_tie - 1e-3, best_abs_d)
+                            or (
+                                is_prim == best_primary
+                                and abs(tie_metric - best_tie) <= 1e-3
+                                and abs_d < best_abs_d
+                            )
+                        )
+                    )
+                ):
+                    best_q = q_list
+                    best_margin = margin
+                    best_tie = tie_metric
+                    best_abs_d = abs_d
+                    best_primary = is_prim
+                    best_rsn = reason
+            return best_q, (best_rsn if best_q is not None else first_rsn)
+
+        if block_short_yaw_rad is not None and math.isfinite(float(block_short_yaw_rad)):
+            syaw = _wrap_pi(float(block_short_yaw_rad))
+            is_square = (color or "").strip().lower() in ("beige", "grey", "gray")
+            if is_square:
+                square_yaws = [
+                    syaw,
+                    _wrap_pi(syaw + math.pi),
+                    _wrap_pi(syaw + math.pi / 2.0),
+                    _wrap_pi(syaw - math.pi / 2.0),
+                ]
+                q_sq, rsn_sq = _pick_best_from_yaws(square_yaws, prefer_primary_count=2)
+                if q_sq is not None:
+                    return q_sq, True, rsn_sq
+                return [float(v) for v in q_base_arr], False, f"block-aligned grasp refused: {rsn_sq}"
+            # RS PRO (60 x 46.5 mm): exact short-axis closing ONLY (with progressive <= 9 deg wall-relief snap fallback).
+            primary_yaws = [syaw, _wrap_pi(syaw + math.pi)]
+            q_prim, rsn_prim = _pick_best_from_yaws(primary_yaws)
+            if q_prim is not None:
+                return q_prim, True, rsn_prim
+            rsn_rel = ""
+            for snap_deg in (3.0, 6.0, 9.0):
+                snap_rad = math.radians(snap_deg)
+                relief_yaws = [
+                    _wrap_pi(syaw + snap_rad),
+                    _wrap_pi(syaw - snap_rad),
+                    _wrap_pi(syaw + math.pi + snap_rad),
+                    _wrap_pi(syaw + math.pi - snap_rad),
+                ]
+                q_rel, rsn_rel = _pick_best_from_yaws(relief_yaws)
+                if q_rel is not None:
+                    return q_rel, True, rsn_rel
+            return [float(v) for v in q_base_arr], False, f"block-aligned short-axis grasp refused: {rsn_prim or rsn_rel}"
+
+        # Legacy callers without 3D block_short_yaw_rad: level straight-down bin-long-axis + cardinal yaws.
+        legacy_yaws: list[float] = [
+            base_yaw,
+            _wrap_pi(base_yaw - math.pi / 2.0),
+            _wrap_pi(base_yaw + math.pi / 2.0),
+        ]
+        sb = self.floor.source_bin
+        if sb is not None:
+            if (sb.y_max - sb.y_min) >= (sb.x_max - sb.x_min):
+                legacy_yaws.extend([math.pi / 2.0, -math.pi / 2.0])
+            else:
+                legacy_yaws.extend([0.0, math.pi])
+        if block_angle_deg is not None and math.isfinite(float(block_angle_deg)):
+            ang = math.radians(float(block_angle_deg))
+            legacy_yaws.extend([_wrap_pi(base_yaw - (ang + math.pi / 2.0)), _wrap_pi(base_yaw - (ang - math.pi / 2.0))])
+
+        q_leg, rsn_leg = _pick_best_from_yaws(legacy_yaws)
+        if q_leg is not None:
+            return q_leg, True, rsn_leg
+        return [float(v) for v in q_base_arr], False, rsn_leg
+
+    def _calibrated_grasp_z_for_surface(self, surface_z: float, w_mm: float) -> float:
+        """Calibrated flat-block grasp TCP z over `surface_z` compensating for 2F-140 kinematic-arc tip rise Δ(w)."""
         delta_w = self.gripper_calib.delta_m(w_mm)
-        tcp_from_formula = floor_z + self.h_c_m - delta_w + FINGERTIP_BELOW_TCP_M
-        # Safety floor so closed fingertips never collide with the bin floor
-        min_safe_closed = floor_z + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
+        if self.gripper_calib.has_width_map:
+            w_stop = self.close_stop_actual_mm(width_mm=w_mm)
+            w_pre = w_mm + self.preopen_margin_mm
+            max_cal = self.gripper_calib.max_calibrated_actual_mm
+            if max_cal is not None:
+                w_pre = min(w_pre, max_cal)
+            delta_stop = self.gripper_calib.delta_m(w_stop)
+            delta_pre = self.gripper_calib.delta_m(w_pre)
+            tcp_mid_block = surface_z + DEFAULT_MID_BLOCK_CONTACT_Z_M - delta_w + FINGERTIP_BELOW_TCP_M
+            min_safe_stop = surface_z + MIN_CLOSE_STOP_FLOOR_CLEARANCE_M - delta_stop + FINGERTIP_BELOW_TCP_M
+            min_safe_pre = (
+                surface_z
+                + max(MIN_PREOPEN_DESCENT_FLOOR_CLEARANCE_M, self.min_floor_clearance_m)
+                - delta_pre
+                + FINGERTIP_BELOW_TCP_M
+            )
+            return max(self.workspace.z_min, tcp_mid_block, min_safe_stop, min_safe_pre)
+        # Legacy / uncalibrated fallback: closed fingertips stay >= min_floor_clearance_m over the surface.
+        tcp_from_formula = surface_z + self.h_c_m - delta_w + FINGERTIP_BELOW_TCP_M
+        min_safe_closed = surface_z + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
         return max(self.workspace.z_min, tcp_from_formula, min_safe_closed)
 
-    def _command_gripper_mm(self, actual_mm: float, stop_event: threading.Event | None = None) -> None:
+    def safe_grasp_z_m(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        width_mm: float | None = None,
+        *,
+        color: str | None = None,
+    ) -> float:
+        """Calibrated flat-block grasp TCP z compensating for 2F-140 kinematic-arc tip rise Δ(w).
+
+        When `gripper_calib.has_width_map` is True:
+          - Targets actual pink fingertips at `w_block` to +2.5 mm above `floor_z` (mid-height of 5.1 mm RS PRO and
+            6.1 mm Wieland WTN 4 flat blocks):
+                tcp_z = floor_z + 0.0025 - delta_m(w_block) + FINGERTIP_BELOW_TCP_M
+          - Enforces hard physical floor invariants via calibrated `delta_m`:
+                tips at `w_close_stop = max(w_block - 7.0, 20.0)` >= floor_z + 1.0 mm (even on a miss)
+                tips at `w_preopen` >= floor_z + max(5.0 mm, min_floor_clearance_m) (clears block top on descent)
+
+        Over a raised staging platform (> 2 cm), uses `pad_top_z` (never raw bin floor / table!).
+        When `gripper_calib` has no `width_map` (legacy/uncalibrated), retains the conservative closed-tip guard
+        `floor_z + min_floor_clearance_m + FINGERTIP_BELOW_TCP_M`.
+        """
+        w_mm = self.grasp_width_mm_for_color(color) if width_mm is None else float(width_mm)
+        if self._is_over_raised_platform(x, y):
+            floor_z = max(self.staging_pad_z_m(), self.floor_under_m(x, y))
+        else:
+            floor_z = self.floor.z_at(x, y)
+        return self._calibrated_grasp_z_for_surface(floor_z, w_mm)
+
+    def safe_release_z_m(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        decision: RouteDecision = RouteDecision.KIT,
+        release_tips_above_table_m: float | None = None,
+        *,
+        drop_index: int | None = None,
+    ) -> float:
+        """Safe straight-down release TCP z strictly above the kit tray (63 mm Small Box 8), reject box (63 mm Small Box 7), or raised staging platform.
+
+        Places the closed pink fingertips (FINGERTIP_BELOW_TCP_M = 32 mm under the TCP) at:
+          - KIT: `release_tips_above_table_m` (default 85 mm = +22 mm above Small Box 8 rim & any <= 60 mm standing
+            block) + 6 mm per previously dropped kit block (`_kit_drop_count`),
+          - REJECT: `reject_release_tips_above_table_m` (default 85 mm = +22 mm above the 63 mm Small Box 7 reject
+            rim, PLAN.md §4 / sim/cell.yaml) + 6 mm per previously dropped reject block (`_reject_drop_count`),
+        relative to `floor.table_z_m` (or `pad_top_z` when over a raised staging platform),
+        while keeping closed fingertips >= floor_under_m(x, y) + min_floor_clearance_m and TCP >= workspace.z_min.
+        """
+        if release_tips_above_table_m is not None:
+            tips_above = float(release_tips_above_table_m)
+        elif decision == RouteDecision.KIT:
+            idx = self._kit_drop_count if drop_index is None else max(0, int(drop_index))
+            tips_above = self.release_tips_above_table_m + 0.006 * idx
+        else:
+            idx = self._reject_drop_count if drop_index is None else max(0, int(drop_index))
+            tips_above = self.reject_release_tips_above_table_m + 0.006 * idx
+        base_surface = self.staging_pad_z_m() if self._is_over_raised_platform(x, y) else float(self.floor.table_z_m)
+        tcp_from_surface = _tool.tcp_z_for_tips(base_surface + tips_above)
+        min_safe_closed = _tool.tcp_z_for_tips(self.floor_under_m(x, y) + self.min_floor_clearance_m)
+        return max(self.workspace.z_min, tcp_from_surface, min_safe_closed)
+
+    def staging_pad_z_m(self) -> float:
+        """Top surface z (m) of the staging pad in robot base frame."""
+        return float(self.floor.table_z_m) + self.staging_pad_height_m
+
+    def staging_pad_release_xy(self, staging_tcp: Sequence[float]) -> tuple[float, float]:
+        """Target XY (m) over the staging pad centre (defaults to real pad (0.561, 0.343) near real staging_above)."""
+        if self.staging_pad_xy is not None:
+            return self.staging_pad_xy
+        sx, sy = float(staging_tcp[0]), float(staging_tcp[1])
+        if math.hypot(sx - DEFAULT_REAL_STAGING_ABOVE_XY_M[0], sy - DEFAULT_REAL_STAGING_ABOVE_XY_M[1]) <= 0.06:
+            return DEFAULT_REAL_STAGING_PAD_XY_M
+        return (sx, sy)
+
+    def _resolve_flip_avoid_xy(self, rx: float, ry: float, avoid_xy: Sequence[float] | None = None) -> tuple[float, float] | None:
+        """Obstacle/reject-box XY to tilt away from (auto-uses real blue reject box when near it)."""
+        src = avoid_xy if avoid_xy is not None else self.flip_avoid_xy
+        if src is not None:
+            axy = tuple(float(v) for v in src)
+            if len(axy) != 2 or not all(math.isfinite(v) for v in axy):
+                raise ValueError(f"avoid_xy must be 2 finite coordinates (x, y), got {src!r}")
+            return axy
+        if math.hypot(rx - DEFAULT_REJECT_BOX_XY_M[0], ry - DEFAULT_REJECT_BOX_XY_M[1]) <= 0.35:
+            return DEFAULT_REJECT_BOX_XY_M
+        return None
+
+    def safe_staging_grasp_z_m(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        width_mm: float | None = None,
+        *,
+        color: str | None = None,
+    ) -> float:
+        """Safe calibrated grasp TCP z over the open staging pad (same kinematic-arc mid-block formula as `safe_grasp_z_m`)."""
+        w_mm = self.grasp_width_mm_for_color(color) if width_mm is None else float(width_mm)
+        pad_z = max(self.staging_pad_z_m(), self.floor_under_m(x, y))
+        return self._calibrated_grasp_z_for_surface(pad_z, w_mm)
+
+    def plan_tilt_release_flip(
+        self,
+        staging_tcp: Sequence[float],
+        *,
+        flip_tilt_deg: float | None = None,
+        release_height_m: float | None = None,
+        pad_z_m: float | None = None,
+        check_gripper_body: bool | None = None,
+        pad_overhang_clear: bool | None = None,
+        release_xy: Sequence[float] | None = None,
+        avoid_xy: Sequence[float] | None = None,
+        q_start: Sequence[float] | None = None,
+        tilt_sign: int | None = None,
+        require_fk: bool = False,
+    ) -> list[TiltFlipWaypoint]:
+        """Plan validated 85-125 deg (default 105 deg) tilt-release flip waypoints over the staging pad (PLAN.md §5.3).
+
+        Tilts the wrist around horizontal gripper `tool_x` (jaws stay horizontal so opening releases sideways rather
+        than driving a finger into the pad), lowers over the staging pad, opens to tip the block onto its opposite
+        face, retracts straight up, and restores vertical hover orientation for cam2 post-flip inspection.
+
+        Strictly validates:
+          - `flip_tilt_deg` in [85.0, 125.0] deg
+          - On a raised platform (`H > 2 cm`): fails closed if `staging_above` TCP z < `pad_top_z + 0.032 + 0.10` m
+            (advising to re-save `staging_above` at TCP z ~0.40 m), OR in live mode if raised-platform overhang flip
+            is requested without a calibrated platform height
+          - BOTH closed pink fingertips (`TCP + R @ [0, 0, FINGERTIP_BELOW_TCP_M]`) AND TCP >= `pad_z + min_floor_clearance_m`
+          - When `check_gripper_body=True` (default): aluminium finger blocks clear `pad_z + min_floor_clearance_m`, and
+            2F-140 body, cam2, wrist_3/flange, and wrist_2 stay clear of `surface_z` (or flat `table_z` when
+            `pad_overhang_clear=True` for raised-platform edge release) — AND on a raised overhang platform, every link
+            dipping below `pad_top_z + 15 mm` lies strictly OUTSIDE the platform's 3D vertical side walls!
+          - When `q_start` is provided or `require_fk=True` (live mode): fails closed if `q_start` is missing or
+            disagrees with `staging_tcp` by >= 5 cm, searches horizontal-jaw `(yaw_deg, sign, tip_shift)` tilt poses
+            away from `avoid_xy` (reject box), and verifies ALL 4 segments (`p1, p2, p3, p4`) against exact UR12e IK +
+            `forgis.fk` arm/wrist/camera/body/fingertip clearances and 3D platform side-wall clearance
+          - Every waypoint stays inside `self.workspace`
+        """
+        tcp_arr = [float(v) for v in staging_tcp]
+        if len(tcp_arr) != 7 or not all(math.isfinite(v) for v in tcp_arr):
+            raise ValueError(f"staging_tcp must have 7 finite values [x,y,z,qx,qy,qz,qw], got {staging_tcp!r}")
+        tilt = self.flip_tilt_deg if flip_tilt_deg is None else float(flip_tilt_deg)
+        if not (math.isfinite(tilt) and FLIP_TILT_MIN_DEG <= tilt <= FLIP_TILT_MAX_DEG):
+            raise ValueError(
+                f"flip_tilt_deg must be in [{FLIP_TILT_MIN_DEG:g}, {FLIP_TILT_MAX_DEG:g}] deg, got {tilt!r}"
+            )
+        rel_h = self.flip_release_height_m if release_height_m is None else float(release_height_m)
+        if not (math.isfinite(rel_h) and rel_h >= self.min_floor_clearance_m):
+            raise ValueError(
+                f"release_height_m must be finite and >= min_floor_clearance_m ({self.min_floor_clearance_m}), "
+                f"got {rel_h!r}"
+            )
+        pad_z = self.staging_pad_z_m() if pad_z_m is None else float(pad_z_m)
+        if not math.isfinite(pad_z):
+            raise ValueError(f"pad_z_m must be finite, got {pad_z!r}")
+        check_body = self.flip_check_gripper_body if check_gripper_body is None else bool(check_gripper_body)
+        overhang_clear = (
+            self.staging_pad_overhang_clear if pad_overhang_clear is None else bool(pad_overhang_clear)
+        )
+        if tilt_sign is not None and int(tilt_sign) not in (-1, 1):
+            raise ValueError(f"tilt_sign must be -1, +1, or None, got {tilt_sign!r}")
+
+        sx, sy, sz = tcp_arr[0], tcp_arr[1], tcp_arr[2]
+        if release_xy is not None:
+            rxy = tuple(float(v) for v in release_xy)
+            if len(rxy) != 2 or not all(math.isfinite(v) for v in rxy):
+                raise ValueError(f"release_xy must be 2 finite coordinates (x, y), got {release_xy!r}")
+            rx, ry = rxy
+        else:
+            rx, ry = self.staging_pad_release_xy(tcp_arr)
+
+        # Base table surface under the overhang (WITHOUT adding the raised staging platform top!)
+        table_here = self._base_surface_under_m(rx, ry)
+        surface_z = max(pad_z, table_here)
+        pad_height_eff = surface_z - table_here
+        raised_pad = pad_height_eff > RAISED_PLATFORM_MIN_HEIGHT_M
+
+        # Fail-closed live calibration check when raised-platform overhang flip is requested without measured height
+        if require_fk and (overhang_clear or self.require_raised_platform) and not raised_pad:
+            raise ValueError(
+                "refused live raised-platform tilt-release flip: staging_platform height missing/uncalibrated "
+                "(add 'staging_platform' with height_m > 0.02 to config/floor.json or pass measured --staging-pad-height-m)"
+            )
+
+        # Fail-closed staging_above height guard over a raised platform (refuses old ~0.314 m pose at H=0.22-0.24 m!)
+        if raised_pad:
+            min_staging_z = surface_z + FINGERTIP_BELOW_TCP_M + MIN_RAISED_PAD_STAGING_TIPS_CLEARANCE_M
+            if sz < min_staging_z - 1e-6:
+                raise ValueError(
+                    f"refused tilt-release flip over raised platform (H={pad_height_eff:.3f} m, "
+                    f"pad_top_z={surface_z:.3f} m): staging_above TCP z={sz:.3f} m < minimum safe "
+                    f"{min_staging_z:.3f} m (pad_top_z + {FINGERTIP_BELOW_TCP_M:.3f} + "
+                    f"{MIN_RAISED_PAD_STAGING_TIPS_CLEARANCE_M:.2f} m); re-save staging_above at TCP z ~0.40 m "
+                    f"via scripts/touch_off.py pose staging_above"
+                )
+
+        platform_box: StagingPlatform | None = (
+            StagingPlatform(
+                center_xy_m=(rx, ry),
+                height_m=pad_height_eff,
+                far_edge_m=self.staging_pad_far_edge_m,
+                near_extent_m=self.staging_pad_near_extent_m,
+                half_width_m=self.staging_pad_half_width_m,
+                overhang_clear=overhang_clear,
+                flip_tilt_deg=tilt,
+            )
+            if raised_pad
+            else None
+        )
+
+        min_pad_z = surface_z + self.min_floor_clearance_m
+        overhang_surface_z = table_here if overhang_clear else surface_z
+        overhang_min_z = overhang_surface_z + self.min_floor_clearance_m
+        desired_tips_z = surface_z + rel_h
+
+        avoid_pt = self._resolve_flip_avoid_xy(rx, ry, avoid_xy=avoid_xy)
+        v_to_avoid: np.ndarray | None = None
+        if avoid_pt is not None:
+            dv = np.array([avoid_pt[0] - rx, avoid_pt[1] - ry], dtype=np.float64)
+            dn = float(np.linalg.norm(dv))
+            if dn > 1e-6:
+                v_to_avoid = dv / dn
+
+        R_vert = quat_xyzw_to_rotmat(*tcp_arr[3:7])
+        q_vert = tuple(tcp_arr[3:7])
+        tcp_T_cam = getattr(self.calib, "tcp_T_camera", None)
+        use_overhang_shift = bool(raised_pad and overhang_clear and check_body and platform_box is not None)
+        shifts_to_try: tuple[float, ...] = (0.0, 0.015, 0.025, 0.030, 0.035, 0.040) if use_overhang_shift else (0.0,)
+
+        def _release_xy_for(R_c: np.ndarray, shift_m: float) -> tuple[float, float] | None:
+            """Compute release TCP XY: on raised overhang platforms, aims pink fingertips onto the pad (+shift toward
+            far edge while staying >= 3.5 cm inside the platform edge) so the 2F-140 body clears the vertical wall."""
+            if not use_overhang_shift or platform_box is None:
+                return (rx, ry)
+            tool_z_xy = np.array([float(R_c[0, 2]), float(R_c[1, 2])], dtype=np.float64)
+            tn = float(np.linalg.norm(tool_z_xy))
+            if tn < 1e-6:
+                return (rx, ry)
+            bunit = -tool_z_xy / tn
+            tips_x = rx + shift_m * float(bunit[0])
+            tips_y = ry + shift_m * float(bunit[1])
+            # Keep held block at pink fingertips >= 3.5 cm inside the platform edge so it lands cleanly on top!
+            if platform_box.footprint_distance_m(tips_x, tips_y) > -0.035 + 1e-9:
+                return None
+            tcp_x = tips_x - FINGERTIP_BELOW_TCP_M * float(tool_z_xy[0])
+            tcp_y = tips_y - FINGERTIP_BELOW_TCP_M * float(tool_z_xy[1])
+            return (tcp_x, tcp_y)
+
+        def _geom_plan_for(yaw_deg: float, sign: int) -> tuple[np.ndarray, tuple[float, float, float, float], float, float]:
+            yw = math.radians(float(yaw_deg))
+            Rz = np.array(
+                [[math.cos(yw), -math.sin(yw), 0.0], [math.sin(yw), math.cos(yw), 0.0], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            R_base_s = R_vert @ Rz
+            th = math.radians(float(sign) * tilt)
+            Rx = np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [0.0, math.cos(th), -math.sin(th)],
+                    [0.0, math.sin(th), math.cos(th)],
+                ],
+                dtype=np.float64,
+            )
+            R_tilted_s = R_base_s @ Rx
+            q_tilted_s = tuple(rotmat_to_quat_xyzw(R_tilted_s))
+
+            tips_z_off_tilted = FINGERTIP_BELOW_TCP_M * float(R_tilted_s[2, 2])
+            pad_contact_off = _min_pad_contact_z_offset_from_tcp(R_tilted_s) if check_body else min(0.0, tips_z_off_tilted)
+            min_body_off_tilted = _min_tool_z_offset_from_tcp(
+                R_tilted_s, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam
+            )
+
+            rel_z = max(
+                self.workspace.z_min,
+                desired_tips_z - tips_z_off_tilted,
+                min_pad_z,
+                min_pad_z - tips_z_off_tilted,
+                min_pad_z - pad_contact_off,
+                overhang_min_z - min_body_off_tilted,
+            )
+
+            # Ensure transit/tilt height clears the entire 0 -> sign*tilt_deg wrist sweep.
+            worst_pad_off = 0.0
+            worst_body_off = 0.0
+            for frac in np.linspace(0.0, 1.0, 19):
+                a = th * float(frac)
+                Rx_mid = np.array(
+                    [[1.0, 0.0, 0.0], [0.0, math.cos(a), -math.sin(a)], [0.0, math.sin(a), math.cos(a)]],
+                    dtype=np.float64,
+                )
+                R_mid = R_base_s @ Rx_mid
+                if check_body:
+                    worst_pad_off = min(worst_pad_off, _min_pad_contact_z_offset_from_tcp(R_mid))
+                worst_body_off = min(
+                    worst_body_off,
+                    _min_tool_z_offset_from_tcp(R_mid, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam),
+                )
+            tr_z = max(
+                sz,
+                self._effective_transit_z_m(),
+                rel_z + 0.03,
+                min_pad_z - worst_pad_off + 0.02,
+                overhang_min_z - worst_body_off + 0.02,
+            )
+            return R_tilted_s, q_tilted_s, rel_z, tr_z
+
+        def _dot_avoid(R_c: np.ndarray) -> float:
+            if v_to_avoid is None:
+                return 0.0
+            tz_xy = np.array([float(R_c[0, 2]), float(R_c[1, 2])], dtype=np.float64)
+            n_xy = float(np.linalg.norm(tz_xy))
+            if n_xy < 1e-9:
+                return 0.0
+            return float(np.dot(tz_xy / n_xy, v_to_avoid))
+
+        signs_to_try = (int(tilt_sign),) if tilt_sign is not None else (-1, 1)
+        if tilt_sign is not None:
+            yaws_to_try: tuple[float, ...] = (0.0,)
+        elif use_overhang_shift:
+            yaws_to_try = (
+                85.0, 90.0, 80.0, 75.0, 95.0, 60.0, 45.0, 100.0,
+                0.0, -45.0, -60.0, -75.0, -90.0, -105.0, -120.0, 120.0, 180.0,
+            )
+        else:
+            yaws_to_try = (0.0, 45.0, 60.0, 90.0, -45.0, -60.0, -90.0, 120.0, -120.0, 180.0)
+
+        # Pick initial pure-Cartesian orientation away from `avoid_xy` (and clearing raised-platform side walls!).
+        R_tilted, q_tilted, release_tcp_z, staging_transit_z = _geom_plan_for(0.0, signs_to_try[0])
+        rel_tcp_xy: tuple[float, float] = (rx, ry)
+        restore_z = max(sz, self._effective_transit_z_m(), staging_transit_z)
+        plan_info: dict[str, Any] = {}
+
+        if use_overhang_shift and platform_box is not None:
+            best_cart: tuple[tuple[float, float, float], np.ndarray, tuple[float, float, float, float], float, float, tuple[float, float], float] | None = None
+            last_wall_err = "no overhang orientation clears raised platform side wall"
+            for yw_deg in yaws_to_try:
+                for sg in signs_to_try:
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for(yw_deg, sg)
+                    da = _dot_avoid(R_c)
+                    if v_to_avoid is not None and da > 0.25:
+                        continue
+                    for sh in shifts_to_try:
+                        cxy = _release_xy_for(R_c, sh)
+                        if cxy is None:
+                            continue
+                        w_ok, w_clr, w_detail = platform_box.check_rigid_tcp_clear(
+                            (cxy[0], cxy[1], rel_c),
+                            R_c,
+                            table_here,
+                            tcp_T_camera=tcp_T_cam,
+                            overhang_flip_mode=True,
+                        )
+                        if not w_ok:
+                            last_wall_err = w_detail
+                            continue
+                        c_score = (-round(w_clr, 4), sh, round(da, 3))
+                        if best_cart is None or c_score < best_cart[0]:
+                            best_cart = (c_score, R_c, q_c, rel_c, tr_c, cxy, w_clr)
+            if best_cart is None and not (check_body and (require_fk or q_start is not None)):
+                raise ValueError(
+                    f"refused overhang tilt-release flip: {last_wall_err} "
+                    f"(platform far_edge_m={platform_box.far_edge_m:.3f} m)"
+                )
+            if best_cart is not None:
+                _, R_tilted, q_tilted, release_tcp_z, staging_transit_z, rel_tcp_xy, w_clr_cart = best_cart
+                restore_z = max(sz, self._effective_transit_z_m(), staging_transit_z)
+                plan_info = {
+                    "mode": "cartesian",
+                    "min_wall_clearance_m": w_clr_cart,
+                    "release_tcp_xy": rel_tcp_xy,
+                }
+        elif v_to_avoid is not None:
+            best_geom: tuple[float, float, np.ndarray, tuple[float, float, float, float], float, float] | None = None
+            for yw_deg in yaws_to_try:
+                for sg in signs_to_try:
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for(yw_deg, sg)
+                    da = _dot_avoid(R_c)
+                    if da <= 0.25:
+                        cand_g = (da, abs(yw_deg), R_c, q_c, rel_c, tr_c)
+                        if best_geom is None or (cand_g[0], cand_g[1]) < (best_geom[0], best_geom[1]):
+                            best_geom = cand_g
+            if best_geom is not None:
+                _, _, R_tilted, q_tilted, release_tcp_z, staging_transit_z = best_geom
+                restore_z = max(sz, self._effective_transit_z_m(), staging_transit_z)
+
+        # Live UR12e IK + FK verification (mandatory when require_fk=True or q_start is provided with check_body=True).
+        if check_body and (require_fk or q_start is not None):
+            if q_start is None:
+                raise ValueError(
+                    "refused live tilt-release flip: cell.state() missing 6-DOF 'position' required for UR12e IK/FK verification"
+                )
+            if not self.floor.has_table_z:
+                raise ValueError(
+                    "refused tilt-release flip: floor.json missing measured table_z_m required for FK verification"
+                )
+            q_list = [float(v) for v in q_start]
+            if len(q_list) != 6 or not all(math.isfinite(v) for v in q_list):
+                raise ValueError(f"q_start must be 6 finite joint radians, got {q_start!r}")
+
+            from forgis import fk
+            from forgis.ik_move import plan_segmented_ik_path
+
+            q0_arr = np.asarray(q_list, dtype=np.float64)
+            T0_fk = fk.fk(q0_arr)
+            fk_err_m = float(np.linalg.norm(T0_fk[:3, 3] - np.array([sx, sy, sz], dtype=np.float64)))
+            if fk_err_m >= 0.05:
+                raise ValueError(
+                    f"refused tilt-release flip: FK(q_start) disagrees with staging_tcp by {fk_err_m * 1000:.1f} mm (>= 50 mm)"
+                )
+
+            fk_floor = self._fk_floor_arg()
+            eff_tip_floor = max(0.005, self.min_floor_clearance_m)
+            ws_x = (min(self.workspace.x_min, -0.55), max(self.workspace.x_max, 0.90))
+            home_w3_deg = _load_home_wrist3_deg()
+
+            def _verify_path_links(plans: Sequence[Any]) -> tuple[str | None, dict[str, float]]:
+                """Verify every sampled joint row across all 4 flip segments against pad, table, side-wall, and avoid_xy."""
+                min_pad_fb = float("inf")
+                min_wall_clr = float("inf")
+                min_rej_clr = float("inf")
+                min_tbl_clr = float("inf")
+                for pl in plans:
+                    for row in pl.sampled_joints:
+                        pts = fk.link_points(np.asarray(row, dtype=np.float64))
+                        for key_fb in ("fingertips", "tcp", "finger_block_a", "finger_block_b"):
+                            z_fb = float(pts[key_fb][2])
+                            min_pad_fb = min(min_pad_fb, z_fb - surface_z)
+                            if z_fb < min_pad_z - 1e-4:
+                                return f"{key_fb} z={z_fb:.4f} < pad {min_pad_z:.4f}", {}
+                        for ln_t, rad_t in (
+                            ("elbow", fk.ARM_LINK_RADIUS_M),
+                            ("wrist_1", fk.ARM_LINK_RADIUS_M),
+                            ("wrist_2", fk.ARM_LINK_RADIUS_M),
+                            ("wrist_3", fk.ARM_LINK_RADIUS_M),
+                            ("gripper_body", fk.GRIPPER_BODY_RADIUS_M),
+                            ("camera", fk.CAMERA_RADIUS_M),
+                        ):
+                            min_tbl_clr = min(min_tbl_clr, float(pts[ln_t][2]) - rad_t - table_here)
+                        if avoid_pt is not None:
+                            for arm_key in ("wrist_2", "wrist_3", "gripper_body"):
+                                d_av = math.hypot(
+                                    float(pts[arm_key][0]) - avoid_pt[0],
+                                    float(pts[arm_key][1]) - avoid_pt[1],
+                                )
+                                min_rej_clr = min(min_rej_clr, d_av)
+                                if d_av < 0.18:
+                                    return f"{arm_key} sweeps within {d_av * 100:.1f} cm of avoid_xy (< 18 cm)", {}
+                        # Raised overhang platform: verify EVERY upper link dipping below pad_top_z + 15 mm lies
+                        # strictly OUTSIDE the platform's 3D solid footprint (+ link radius + 5 mm margin)!
+                        if use_overhang_shift and platform_box is not None:
+                            w_ok, w_clr, w_msg = platform_box.check_link_points_clear(
+                                pts,
+                                table_here,
+                                min_clearance_m=PLATFORM_KEEPOUT_MARGIN_M,
+                                overhang_flip_mode=True,
+                                overhang_wall_margin_m=PLATFORM_OVERHANG_WALL_MARGIN_M,
+                            )
+                            min_wall_clr = min(min_wall_clr, w_clr)
+                            if not w_ok:
+                                return w_msg, {}
+                        # On raised wide pads (not overhang_clear), also verify upper arm/body/cam against pad surface
+                        if not overhang_clear and surface_z > table_here + 1e-6:
+                            for ln in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
+                                if float(pts[ln][2]) - fk.ARM_LINK_RADIUS_M < surface_z + fk.ARM_FLOOR_MARGIN_M - 1e-4:
+                                    return f"{ln} below raised pad margin", {}
+                            if float(pts["camera"][2]) - fk.CAMERA_RADIUS_M < surface_z + fk.CAMERA_FLOOR_MARGIN_M - 1e-4:
+                                return "camera below raised pad margin", {}
+                            if (
+                                float(pts["gripper_body"][2]) - fk.GRIPPER_BODY_RADIUS_M
+                                < surface_z + fk.GRIPPER_BODY_FLOOR_MARGIN_M - 1e-4
+                            ):
+                                return "gripper_body below raised pad margin", {}
+                return None, {
+                    "min_pad_clearance_m": min_pad_fb,
+                    "min_wall_clearance_m": min_wall_clr,
+                    "min_reject_clearance_m": min_rej_clr,
+                    "min_table_clearance_m": min_tbl_clr,
+                }
+
+            best_fk: tuple[tuple[Any, ...], np.ndarray, tuple[float, float, float, float], float, float, float, tuple[float, float], dict[str, Any]] | None = None
+            last_fk_err: str = "no candidate orientation passed IK/FK"
+            restore_target_z_base = max(sz, self._effective_transit_z_m())
+
+            for yw_deg in yaws_to_try:
+                for cand_sign in signs_to_try:
+                    R_c, q_c, rel_c, tr_c = _geom_plan_for(yw_deg, cand_sign)
+                    da = _dot_avoid(R_c)
+                    if v_to_avoid is not None and da > 0.25:
+                        continue
+
+                    if use_overhang_shift and platform_box is not None:
+                        # Raised overhang platform search: aim pink fingertips over pad (+small shift toward far edge)
+                        # and allow tilted-approach height z_tilt below staging_above so UR12e wrist_1 stays <= -1 deg!
+                        for sh in shifts_to_try:
+                            cxy = _release_xy_for(R_c, sh)
+                            if cxy is None:
+                                continue
+                            # Quick rigid pre-filter before running 4-segment IK
+                            w_pre_ok, _, w_pre_msg = platform_box.check_rigid_tcp_clear(
+                                (cxy[0], cxy[1], rel_c),
+                                R_c,
+                                table_here,
+                                tcp_T_camera=tcp_T_cam,
+                                overhang_flip_mode=True,
+                            )
+                            if not w_pre_ok:
+                                last_fk_err = w_pre_msg
+                                continue
+                            cx_rel, cy_rel = cxy
+                            z_tilt_cands = [rel_c + 0.025, rel_c + 0.045, tr_c]
+                            passed_this_shift = False
+                            for tr_try in z_tilt_cands:
+                                tr_try = float(tr_try)
+                                if tr_try < rel_c + 0.02 or not self.workspace.contains((cx_rel, cy_rel, tr_try)):
+                                    continue
+                                rest_z_try = max(restore_target_z_base, tr_try)
+                                if not self.workspace.contains((rx, ry, rest_z_try)):
+                                    continue
+                                try:
+                                    p1 = plan_segmented_ik_path(
+                                        q0_arr,
+                                        [cx_rel, cy_rel, tr_try, *q_c],
+                                        floor=fk_floor,
+                                        min_fingertip_floor_m=eff_tip_floor,
+                                        workspace_x_m=ws_x,
+                                    )
+                                    p2 = plan_segmented_ik_path(
+                                        p1.joint_waypoints[-1],
+                                        [cx_rel, cy_rel, rel_c, *q_c],
+                                        floor=fk_floor,
+                                        monotonic_z_dir="down",
+                                        min_fingertip_floor_m=eff_tip_floor,
+                                        workspace_x_m=ws_x,
+                                    )
+                                    p3 = plan_segmented_ik_path(
+                                        p2.joint_waypoints[-1],
+                                        [cx_rel, cy_rel, tr_try, *q_c],
+                                        floor=fk_floor,
+                                        monotonic_z_dir="up",
+                                        min_fingertip_floor_m=eff_tip_floor,
+                                        workspace_x_m=ws_x,
+                                    )
+                                    p4 = plan_segmented_ik_path(
+                                        p3.joint_waypoints[-1],
+                                        [rx, ry, rest_z_try, *q_vert],
+                                        floor=fk_floor,
+                                        min_fingertip_floor_m=eff_tip_floor,
+                                        workspace_x_m=ws_x,
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    last_fk_err = str(exc)
+                                    continue
+                                link_err, metrics = _verify_path_links((p1, p2, p3, p4))
+                                if link_err is not None:
+                                    last_fk_err = link_err
+                                    continue
+                                w3_deg = math.degrees(float(p2.joint_waypoints[-1][5]))
+                                w3_from_home = abs(w3_deg - home_w3_deg)
+                                w1_max = max(
+                                    math.degrees(float(r[3]))
+                                    for pl in (p1, p2, p3, p4)
+                                    for r in pl.sampled_joints
+                                )
+                                w_clr = float(metrics.get("min_wall_clearance_m", 0.0))
+                                # Prefer healthy wrist_3 margin, comfortable >= 10 mm wall clearance, then highest wall clearance & smallest shift
+                                score = (
+                                    w3_from_home > 170.0,
+                                    w_clr < 0.0095,
+                                    -round(w_clr, 4),
+                                    sh,
+                                    w3_from_home,
+                                )
+                                info = {
+                                    "mode": "ik_fk_overhang",
+                                    "yaw_deg": float(yw_deg),
+                                    "sign": int(cand_sign),
+                                    "tip_shift_m": float(sh),
+                                    "release_tcp_xy": cxy,
+                                    "z_tilt_m": tr_try,
+                                    "z_rel_m": rel_c,
+                                    "restore_z_m": rest_z_try,
+                                    "wrist_1_max_deg": w1_max,
+                                    "wrist_3_deg": w3_deg,
+                                    "wrist_3_from_home_deg": w3_from_home,
+                                    **metrics,
+                                }
+                                if best_fk is None or score < best_fk[0]:
+                                    best_fk = (score, R_c, q_c, rel_c, tr_try, rest_z_try, cxy, info)
+                                passed_this_shift = True
+                                break
+                            if passed_this_shift and best_fk is not None and float(best_fk[7].get("min_wall_clearance_m", 0.0)) >= 0.015:
+                                break
+                        if best_fk is not None and float(best_fk[7].get("min_wall_clearance_m", 0.0)) >= 0.015 and not best_fk[0][0]:
+                            break
+                        continue
+
+                    # Standard flush / wide-pad IK/FK verification
+                    try:
+                        p_tilt = plan_segmented_ik_path(
+                            q0_arr,
+                            [rx, ry, tr_c, *q_c],
+                            floor=fk_floor,
+                            min_fingertip_floor_m=eff_tip_floor,
+                            workspace_x_m=ws_x,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        last_fk_err = str(exc)
+                        continue
+
+                    q_tilted_tr = np.asarray(p_tilt.joint_waypoints[-1], dtype=np.float64)
+                    pts_tr = fk.link_points(q_tilted_tr)
+                    if avoid_pt is not None:
+                        w2_dist_avoid = math.hypot(
+                            float(pts_tr["wrist_2"][0]) - avoid_pt[0],
+                            float(pts_tr["wrist_2"][1]) - avoid_pt[1],
+                        )
+                        if w2_dist_avoid < 0.18:
+                            last_fk_err = f"wrist_2 too close to avoid_xy ({w2_dist_avoid * 100:.1f} cm < 18 cm)"
+                            continue
+
+                    tcp_z_tr = float(pts_tr["tcp"][2])
+                    req_overhang = 0.0
+                    for link_name in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
+                        drop = tcp_z_tr - float(pts_tr[link_name][2]) + fk.ARM_LINK_RADIUS_M + fk.ARM_FLOOR_MARGIN_M
+                        req_overhang = max(req_overhang, drop)
+                    cam_drop = tcp_z_tr - float(pts_tr["camera"][2]) + fk.CAMERA_RADIUS_M + fk.CAMERA_FLOOR_MARGIN_M
+                    req_overhang = max(req_overhang, cam_drop)
+                    rel_fk_base = max(rel_c, overhang_surface_z + req_overhang + 0.005)
+
+                    for bump in range(6):
+                        rel_try = rel_fk_base + 0.01 * bump
+                        tr_try = max(tr_c, rel_try + 0.03)
+                        if not self.workspace.contains((rx, ry, tr_try)):
+                            break
+                        try:
+                            p1 = (
+                                p_tilt
+                                if abs(tr_try - tr_c) < 1e-9
+                                else plan_segmented_ik_path(
+                                    q0_arr,
+                                    [rx, ry, tr_try, *q_c],
+                                    floor=fk_floor,
+                                    min_fingertip_floor_m=eff_tip_floor,
+                                    workspace_x_m=ws_x,
+                                )
+                            )
+                            p2 = plan_segmented_ik_path(
+                                p1.joint_waypoints[-1],
+                                [rx, ry, rel_try, *q_c],
+                                floor=fk_floor,
+                                monotonic_z_dir="down",
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                            p3 = plan_segmented_ik_path(
+                                p2.joint_waypoints[-1],
+                                [rx, ry, tr_try, *q_c],
+                                floor=fk_floor,
+                                monotonic_z_dir="up",
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                            p4 = plan_segmented_ik_path(
+                                p3.joint_waypoints[-1],
+                                [rx, ry, tr_try, *q_vert],
+                                floor=fk_floor,
+                                min_fingertip_floor_m=eff_tip_floor,
+                                workspace_x_m=ws_x,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            last_fk_err = str(exc)
+                            continue
+                        link_err, metrics = _verify_path_links((p1, p2, p3, p4))
+                        if link_err is not None:
+                            last_fk_err = link_err
+                            continue
+                        w3_deg = math.degrees(float(p2.joint_waypoints[-1][5]))
+                        w3_from_home = abs(w3_deg - home_w3_deg)
+                        score = (w3_from_home > 170.0, round(da, 3), w3_from_home, abs(yw_deg))
+                        info = {
+                            "mode": "ik_fk",
+                            "yaw_deg": float(yw_deg),
+                            "sign": int(cand_sign),
+                            "tip_shift_m": 0.0,
+                            "release_tcp_xy": (rx, ry),
+                            "z_tilt_m": tr_try,
+                            "z_rel_m": rel_try,
+                            "restore_z_m": tr_try,
+                            "wrist_3_deg": w3_deg,
+                            "wrist_3_from_home_deg": w3_from_home,
+                            **metrics,
+                        }
+                        if best_fk is None or score < best_fk[0]:
+                            best_fk = (score, R_c, q_c, rel_try, tr_try, tr_try, (rx, ry), info)
+                        break
+
+            if best_fk is None:
+                raise ValueError(
+                    f"no IK/FK-safe {tilt:g} deg flip path from staging_above ({last_fk_err})"
+                )
+            _, R_tilted, q_tilted, release_tcp_z, staging_transit_z, restore_z, rel_tcp_xy, plan_info = best_fk
+
+        self._last_flip_plan_info = dict(plan_info)
+
+        def _make_wp(
+            name: str,
+            xy: tuple[float, float],
+            tcp_z: float,
+            R: np.ndarray,
+            quat: tuple[float, float, float, float],
+            angle_deg: float,
+            gripper_action: str | None = None,
+        ) -> TiltFlipWaypoint:
+            xyz = (float(xy[0]), float(xy[1]), float(tcp_z))
+            if not self.workspace.contains(xyz):
+                raise ValueError(
+                    f"flip waypoint {name!r} target {[round(v, 4) for v in xyz]} outside safe workspace {self.workspace}"
+                )
+            tips_vec = np.array(xyz, dtype=np.float64) + R @ np.array([0.0, 0.0, FINGERTIP_BELOW_TCP_M], dtype=np.float64)
+            tips_xyz = (float(tips_vec[0]), float(tips_vec[1]), float(tips_vec[2]))
+            if tips_xyz[2] < min_pad_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts fingertips at z={tips_xyz[2]:.4f} m, below safe pad floor {min_pad_z:.4f} m"
+                )
+            if xyz[2] < min_pad_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts TCP at z={xyz[2]:.4f} m, below safe pad floor {min_pad_z:.4f} m"
+                )
+            if check_body:
+                lowest_pad_z = xyz[2] + _min_pad_contact_z_offset_from_tcp(R)
+                if lowest_pad_z < min_pad_z - 1e-9:
+                    raise ValueError(
+                        f"flip waypoint {name!r} puts finger/block at z={lowest_pad_z:.4f} m, "
+                        f"below safe pad floor {min_pad_z:.4f} m"
+                    )
+            lowest_tool_z = xyz[2] + _min_tool_z_offset_from_tcp(
+                R, check_gripper_body=check_body, tcp_T_camera=tcp_T_cam
+            )
+            if lowest_tool_z < overhang_min_z - 1e-9:
+                raise ValueError(
+                    f"flip waypoint {name!r} puts lowest tool/wrist part at z={lowest_tool_z:.4f} m, "
+                    f"below safe clearance floor {overhang_min_z:.4f} m"
+                )
+            return TiltFlipWaypoint(
+                name=name,
+                xyz=xyz,
+                quat=quat,
+                tips_xyz=tips_xyz,
+                tilt_deg=float(angle_deg),
+                tips_above_pad_m=tips_xyz[2] - surface_z,
+                tcp_above_pad_m=xyz[2] - surface_z,
+                gripper_action=gripper_action,
+            )
+
+        return [
+            _make_wp("tilt_above_pad", rel_tcp_xy, staging_transit_z, R_tilted, q_tilted, tilt),
+            _make_wp("release_tilted", rel_tcp_xy, release_tcp_z, R_tilted, q_tilted, tilt, gripper_action="open"),
+            _make_wp("retreat_tilted", rel_tcp_xy, staging_transit_z, R_tilted, q_tilted, tilt),
+            _make_wp("restore_vertical", (rx, ry), restore_z, R_vert, q_vert, 0.0),
+        ]
+
+    tilt_release_on_staging_pad = plan_tilt_release_flip
+
+    def look_at_staging_pad(
+        self,
+        stop_event: threading.Event,
+        *,
+        ref_bgr: np.ndarray | None = None,
+        pad_half_m: float = STAGING_PAD_PUSH_HALF_M,
+    ) -> tuple[str, tuple[float, float] | None, bytes]:
+        """Photograph the staging pad from current pose and classify ('flat' | 'standing' | 'none', xy, jpeg).
+
+        Guarded against empty or corrupt JPEG bytes (never raises OpenCV decode errors).
+        """
+        if self.cell is None:
+            return "none", None, b""
+        bgr, raw, st = self.capture_settled_cam2(stop_event)
+        tcp = st.get("tcp_pose") if isinstance(st, dict) else None
+        if bgr is None or not tcp or len(tcp) < 7:
+            return "none", None, raw
+        pad_xy = self.staging_pad_release_xy(tcp)
+        kind, xy, _ = classify_pad_drop_bgr(
+            bgr,
+            self.calib,
+            tcp,
+            self.staging_pad_z_m(),
+            pad_xy,
+            ref_bgr=ref_bgr,
+            pad_half_m=pad_half_m,
+            source_bin=self.floor.source_bin,
+        )
+        return kind, xy, raw
+
+    def plan_push_over_standing_block(
+        self,
+        flip_wps: Sequence[TiltFlipWaypoint],
+        *,
+        at_xy: Sequence[float] | None = None,
+        push_height_m: float | None = None,
+        avoid_xy: Sequence[float] | None = None,
+        pad_half_m: float = STAGING_PAD_PUSH_HALF_M,
+    ) -> dict[str, Any]:
+        """Plan & strictly validate a closed-tip push-over for a block standing on its end after tilt-release.
+
+        Pushes toward the horizontal projection of `-tool_z` at release (onto the closed face so the open face ends
+        up UP) at `push_height_m` above the pad (default 0.030 m: solidly topples 40.7 mm WTN 4 & 46.5 mm RS PRO
+        while clearing flat 6 mm blocks by 24 mm) at <= 0.02 m/s.
+
+        Fails closed (raises ValueError) if:
+          - `block_xy` is outside `pad_half_m` (<= 0.09 m) of `pad_xy` (e.g. a north bounce off the orange pad!)
+          - Either `start`, midpoint, or `end` comes within < 18 cm of `avoid_xy` / blue reject box
+          - Either `start`, midpoint, or `end` enters `source_bin` or leaves `self.workspace`
+          - Closed fingertips would sit < `min_floor_clearance_m` (5 mm) above `floor_under_m` / `pad_z`
+        """
+        rel = next((w for w in flip_wps if w.name == "release_tilted"), None)
+        up = next((w for w in flip_wps if w.name == "restore_vertical"), None)
+        if rel is None or up is None:
+            raise ValueError("flip_wps must contain both 'release_tilted' and 'restore_vertical' waypoints")
+
+        R_rel = quat_xyzw_to_rotmat(*rel.quat)
+        u_raw = -R_rel[:2, 2]
+        u_norm = float(np.linalg.norm(u_raw))
+        if u_norm < 1e-6:
+            raise ValueError("release_tilted orientation has near-vertical tool_z; cannot determine push direction")
+        u = u_raw / u_norm
+
+        pad_xy = self.staging_pad_release_xy(up.xyz)
+        if at_xy is not None:
+            bxy = (float(at_xy[0]), float(at_xy[1]))
+            if not (math.isfinite(bxy[0]) and math.isfinite(bxy[1])):
+                raise ValueError(f"at_xy must be 2 finite coordinates, got {at_xy!r}")
+        else:
+            bxy = (float(rel.tips_xyz[0]), float(rel.tips_xyz[1]))
+
+        if max(abs(bxy[0] - pad_xy[0]), abs(bxy[1] - pad_xy[1])) > float(pad_half_m) + 1e-9:
+            raise ValueError(
+                f"refused push-over: block at {[round(v, 3) for v in bxy]} is outside staging pad "
+                f"half-width {float(pad_half_m):.3f} m around {[round(v, 3) for v in pad_xy]}"
+            )
+
+        push_h = self.push_over_height_m if push_height_m is None else float(push_height_m)
+        if not (math.isfinite(push_h) and self.min_floor_clearance_m <= push_h <= 0.08):
+            raise ValueError(
+                f"push_height_m must be in [{self.min_floor_clearance_m}, 0.08] m, got {push_h!r}"
+            )
+
+        pad_z = self.staging_pad_z_m()
+        push_tcp_z = pad_z + push_h + FINGERTIP_BELOW_TCP_M
+        high_z = max(float(up.xyz[2]), self._effective_transit_z_m())
+        block_arr = np.array(bxy, dtype=np.float64)
+        start = block_arr - PUSH_OVER_BACK_M * u
+        end = block_arr + PUSH_OVER_FORWARD_M * u
+        mid = 0.5 * (start + end)
+
+        avoid_pt = self._resolve_flip_avoid_xy(pad_xy[0], pad_xy[1], avoid_xy=avoid_xy)
+        sb = self.floor.source_bin
+        for tag, pt_xy in (("start", start), ("mid", mid), ("end", end)):
+            px_i, py_i = float(pt_xy[0]), float(pt_xy[1])
+            for z_lbl, z_val in (("push", push_tcp_z), ("high", high_z)):
+                if not self.workspace.contains((px_i, py_i, z_val)):
+                    raise ValueError(
+                        f"refused push-over: {tag} {z_lbl} {[round(px_i, 3), round(py_i, 3), round(z_val, 3)]} "
+                        f"outside safe workspace {self.workspace}"
+                    )
+            if sb is not None and sb.contains(px_i, py_i):
+                raise ValueError(
+                    f"refused push-over: {tag} {[round(px_i, 3), round(py_i, 3)]} enters source_bin footprint"
+                )
+            if avoid_pt is not None:
+                d_av = math.hypot(px_i - avoid_pt[0], py_i - avoid_pt[1])
+                if d_av < PUSH_OVER_REJECT_CLEARANCE_M - 1e-6:
+                    raise ValueError(
+                        f"refused push-over: {tag} {[round(px_i, 3), round(py_i, 3)]} is only {d_av * 100:.1f} cm "
+                        f"from reject box {[round(v, 3) for v in avoid_pt]} (< {PUSH_OVER_REJECT_CLEARANCE_M * 100:.0f} cm)"
+                    )
+            tips_z_here = push_tcp_z - FINGERTIP_BELOW_TCP_M
+            floor_here = max(self.floor_under_m(px_i, py_i), pad_z)
+            if tips_z_here < floor_here + self.min_floor_clearance_m - 1e-9:
+                raise ValueError(
+                    f"refused push-over: {tag} tips z={tips_z_here:.4f} m < floor+clearance "
+                    f"{floor_here + self.min_floor_clearance_m:.4f} m"
+                )
+
+        push_speed = min(self.move_l_speed, MAX_PUSH_OVER_SPEED_M_S)
+        quat = [float(v) for v in up.quat]
+        return {
+            "u": [float(u[0]), float(u[1])],
+            "block_xy": [float(bxy[0]), float(bxy[1])],
+            "start_xy": [float(start[0]), float(start[1])],
+            "end_xy": [float(end[0]), float(end[1])],
+            "push_tcp_z": float(push_tcp_z),
+            "high_z": float(high_z),
+            "push_height_m": float(push_h),
+            "push_speed_m_s": float(push_speed),
+            "quat": quat,
+            "waypoints": [
+                ("P2", [float(start[0]), float(start[1]), high_z], None, None),
+                ("P3", [float(start[0]), float(start[1]), push_tcp_z], "down", None),
+                ("P4", [float(end[0]), float(end[1]), push_tcp_z], None, push_speed),
+                ("P5", [float(end[0]), float(end[1]), high_z], "up", None),
+            ],
+        }
+
+    def push_over_standing_block(
+        self,
+        flip_wps: Sequence[TiltFlipWaypoint],
+        stop_event: threading.Event,
+        *,
+        at_xy: Sequence[float] | None = None,
+        push_height_m: float | None = None,
+        avoid_xy: Sequence[float] | None = None,
+        pad_half_m: float = STAGING_PAD_PUSH_HALF_M,
+        should_stop: Callable[[], bool] | None = None,
+        step_hook: Callable[[str, list[float] | None], bool] | None = None,
+        reopen_after: bool = True,
+    ) -> bool:
+        """Safely close tips and push a standing block over onto its closed face (leaving open face UP).
+
+        Enforces live calibration + wrist_3 cable guard + `plan_push_over_standing_block` (PAD_HALF <= 9 cm,
+        reject_box >= 18 cm, outside source_bin, inside workspace, >= 5 mm floor guard, <= 2 cm/s contact push).
+        """
+        self._check_not_stopped(stop_event)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            raise ValueError(calib_err)
+        if not self.dry_run_motions and self.cell is not None:
+            st = self.cell.state()
+            if st.get("mode") != "ready":
+                raise RuntimeError(f"arm not ready before push-over ({st.get('mode')})")
+            w3_err = self.check_wrist3_cable_guard(st)
+            if w3_err:
+                raise ValueError(w3_err)
+
+        plan = self.plan_push_over_standing_block(
+            flip_wps,
+            at_xy=at_xy,
+            push_height_m=push_height_m,
+            avoid_xy=avoid_xy,
+            pad_half_m=pad_half_m,
+        )
+
+        if step_hook is not None and not step_hook("P1", None):
+            return False
+        self._check_not_stopped(stop_event)
+        if self.dry_run_motions:
+            self._planned_motions.append(
+                f"dry-run: gripper_move(close={self.gripper_calib.empty_close_m:.4f} m, force={self.gripper_force_n}) (push-over)"
+            )
+        elif self.cell is not None:
+            self.cell.gripper_move(self.gripper_calib.empty_close_m, self.gripper_force_n)
+            if self.settle_s > 0.0:
+                time.sleep(min(PUSH_OVER_CLOSE_SETTLE_S, max(self.settle_s, 0.2)))
+
+        quat = plan["quat"]
+        for tag, xyz, mono, spd in plan["waypoints"]:
+            if step_hook is not None and not step_hook(tag, xyz):
+                return False
+            self._safe_move_l(
+                xyz,
+                quat,
+                stop_event,
+                speed=spd,
+                check_walls=False,
+                monotonic_z_dir=mono,
+                label=f"push:{tag}",
+                should_stop=should_stop,
+            )
+
+        if reopen_after:
+            self._check_not_stopped(stop_event)
+            if self.dry_run_motions:
+                self._planned_motions.append("dry-run: gripper_open() (post push-over)")
+            elif self.cell is not None:
+                self.cell.gripper_open()
+        return True
+
+    def _reopen_threshold_m(
+        self,
+        color: str | None = None,
+        *,
+        preopen_mm: float | None = None,
+    ) -> float:
+        """Minimum gripper_state width (m) proving the gripper reopened after release (handles calibrated beige 54.9 mm)."""
+        if self.gripper_calib.has_width_map:
+            flat_w = self.grasp_width_mm_for_color(color)
+            target_open = self.preopen_actual_mm(color) if preopen_mm is None else float(preopen_mm)
+            min_actual = min(flat_w + 4.0, max(flat_w + 1.0, target_open - 2.0))
+            return min(0.08, self.gripper_calib.reading_m_for_actual_mm(min_actual))
+        return 0.08
+
+    def plan_rim_ledge_flip(
+        self,
+        *,
+        rim_wall: str | None = None,
+        color: str | None = None,
+        width_mm: float | None = None,
+        x_m: float | None = None,
+        y_m: float | None = None,
+        inset_m: float | None = None,
+        rim_clearance_m: float | None = None,
+        inner_edge_offset_m: float | None = None,
+        pre_descend_offset_m: float | None = None,
+        occupied_xy: Sequence[Sequence[float]] | None = None,
+        exclude_xy: Sequence[float] | None = None,
+        q_start: Sequence[float] | None = None,
+        start_tcp: Sequence[float] | None = None,
+        current_wrist3_rad: float | None = None,
+        grasp_tcp_z_m: float | None = None,
+        grasp_floor_z_m: float | None = None,
+        home_wrist3_deg: float | None = None,
+        require_fk: bool = False,
+    ) -> RimLedgeFlipPlan:
+        """Plan a pure-vertical (0 deg tilt) Rim Ledge Flip over source_bin's 'near', 'east', or 'west' wall.
+
+        - Dynamically computes wall edge & angle from `self.floor.source_bin` (`wall_lines` / `x_min`/`x_max`/`y_min`).
+        - Fails closed if `source_bin` or `wall_top_z_m` is missing/uncalibrated (or `q_start` missing when `require_fk`).
+        - Checks landing-zone occupancy (`occupied_xy` or `self._last_survey_blocks` minus `exclude_xy`) and shifts
+          along the rim to the clearest corner-safe candidate (`(0.24, 0.20, 0.28)` for near; `(0.590, 0.555, 0.625)`
+          for east/west, all clamped >= 6 cm inside bin corners).
+        - Aligns `tool_x` (jaw-closing axis) ALONG the rim wall so the held block's long axis (`tool_y`) points
+          perpendicular INTO the bin, choosing the home-nearest `wrist_3` branch within ±180 deg.
+        - Targets `release_tcp_z = wall_top_z + 0.005 + FINGERTIP_BELOW_TCP_M - delta_m(w_block)` (verifying both
+          held tips and open tips at `preopen_mm` clear `wall_top_z + >= 5 mm`).
+        - When `q_start` is provided or `require_fk=True`, validates all 4 segments (`transit_over_rim`,
+          `pre_descend`, `release_over_rim`, `post_release_lift`) with exact UR12e IK + `forgis.fk` clearances.
+        """
+        wall = self.rim_wall if rim_wall is None else str(rim_wall)
+        if wall not in VALID_RIM_WALLS:
+            raise ValueError(f"rim_wall must be in {VALID_RIM_WALLS}, got {wall!r}")
+        eff_inset = self.rim_flip_config.wall_inward_m if inset_m is None else _finite_float(inset_m, "inset_m")
+        eff_clr = self.rim_flip_config.rim_clearance_m if rim_clearance_m is None else _finite_float(rim_clearance_m, "rim_clearance_m")
+        if eff_clr < self.min_floor_clearance_m - 1e-9:
+            raise ValueError(
+                f"rim_clearance_m must be >= min_floor_clearance_m ({self.min_floor_clearance_m}), got {eff_clr!r}"
+            )
+        eff_edge_off = (
+            self.rim_flip_config.inner_edge_offset_m
+            if inner_edge_offset_m is None
+            else _finite_float(inner_edge_offset_m, "inner_edge_offset_m")
+        )
+        eff_pre_off = (
+            self.rim_flip_config.pre_descend_offset_m
+            if pre_descend_offset_m is None
+            else _finite_float(pre_descend_offset_m, "pre_descend_offset_m")
+        )
+        if eff_pre_off <= 0.0:
+            raise ValueError(f"pre_descend_offset_m must be > 0, got {eff_pre_off!r}")
+
+        sb = self.floor.source_bin
+        if sb is None:
+            raise ValueError(
+                "refused rim ledge flip: floor.json missing measured source_bin bounds (run scripts/touch_off.py rim)"
+            )
+        if not sb.has_wall_top_z:
+            raise ValueError(
+                "refused rim ledge flip: floor.json source_bin missing measured wall_top_z_m "
+                "(run scripts/touch_off.py rim)"
+            )
+
+        # Build clean list of occupied XY points (excluding the just-picked block's own floor position)
+        raw_occ = self._last_survey_blocks if occupied_xy is None else occupied_xy
+        excl: tuple[float, float] | None = None
+        if exclude_xy is not None:
+            excl = (_finite_float(exclude_xy[0], "exclude_xy[0]"), _finite_float(exclude_xy[1], "exclude_xy[1]"))
+        elif self._target_xyz is not None:
+            excl = (float(self._target_xyz[0]), float(self._target_xyz[1]))
+        occ_pts: list[tuple[float, float]] = []
+        for pt in raw_occ:
+            if len(pt) < 2:
+                continue
+            bx, by = float(pt[0]), float(pt[1])
+            if not (math.isfinite(bx) and math.isfinite(by)):
+                continue
+            if excl is not None and math.hypot(bx - excl[0], by - excl[1]) <= 0.025:
+                continue
+            occ_pts.append((bx, by))
+
+        # Choose clearest corner-safe target along the requested rim wall
+        if wall == "near":
+            x_lo = float(sb.x_min) + RIM_FLIP_CORNER_MARGIN_M
+            x_hi = float(sb.x_max) - RIM_FLIP_CORNER_MARGIN_M
+            if x_lo > x_hi + 1e-9:
+                raise ValueError(
+                    f"refused rim ledge flip: source_bin X span [{sb.x_min:.3f}, {sb.x_max:.3f}] "
+                    f"too narrow for {RIM_FLIP_CORNER_MARGIN_M * 100:.0f} cm corner margin"
+                )
+            if x_m is not None:
+                cand_xs = [min(x_hi, max(x_lo, _finite_float(x_m, "x_m")))]
+            else:
+                cand_xs = [cx for cx in RIM_FLIP_NEAR_CANDIDATE_XS_M if x_lo - 1e-9 <= cx <= x_hi + 1e-9]
+                if not cand_xs:
+                    mid_x = 0.5 * (float(sb.x_min) + float(sb.x_max))
+                    cand_xs = list(
+                        dict.fromkeys(
+                            min(x_hi, max(x_lo, v))
+                            for v in (mid_x, mid_x - 0.04, mid_x + 0.04)
+                        )
+                    )
+            best_key: tuple[int, float, int] | None = None
+            best_geom: tuple[float, float, float, float | None, tuple[float, float], int] | None = None
+            for pref_idx, cx in enumerate(cand_xs):
+                y_in = sb.near_wall_inner_edge_y(cx, inner_edge_offset_m=eff_edge_off)
+                tx, ty = cx, y_in + eff_inset
+                land = (cx, y_in + RIM_FLIP_NEAR_LANDING_INWARD_M)
+                occ_cnt = sum(
+                    1
+                    for bx, by in occ_pts
+                    if abs(bx - cx) <= RIM_FLIP_OCCUPANCY_HALF_ALONG_M
+                    and y_in <= by <= (y_in + RIM_FLIP_NEAR_OCCUPANCY_DEPTH_M)
+                )
+                min_d = min((math.hypot(bx - land[0], by - land[1]) for bx, by in occ_pts), default=float("inf"))
+                key = (0, 0.0, pref_idx) if occ_cnt == 0 else (occ_cnt, -min_d, pref_idx)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_geom = (tx, ty, y_in, y_in, land, occ_cnt)
+            assert best_geom is not None
+            x_tgt, y_tgt, edge_coord, y_inner_opt, landing_xy, occ_count = best_geom
+            theta_wall = sb.near_wall_angle_rad()
+        else:
+            y_lo = float(sb.y_min) + RIM_FLIP_CORNER_MARGIN_M
+            y_hi = float(sb.y_max) - RIM_FLIP_CORNER_MARGIN_M
+            if y_lo > y_hi + 1e-9:
+                raise ValueError(
+                    f"refused rim ledge flip: source_bin Y span [{sb.y_min:.3f}, {sb.y_max:.3f}] "
+                    f"too narrow for {RIM_FLIP_CORNER_MARGIN_M * 100:.0f} cm corner margin"
+                )
+            if y_m is not None:
+                cand_ys = [min(y_hi, max(y_lo, _finite_float(y_m, "y_m")))]
+            else:
+                cand_ys = [cy for cy in RIM_FLIP_SIDE_CANDIDATE_YS_M if y_lo - 1e-9 <= cy <= y_hi + 1e-9]
+                if not cand_ys:
+                    mid_y = 0.5 * (float(sb.y_min) + float(sb.y_max))
+                    cand_ys = list(
+                        dict.fromkeys(
+                            min(y_hi, max(y_lo, v))
+                            for v in (mid_y, mid_y - 0.035, mid_y + 0.035)
+                        )
+                    )
+            if wall == "east":
+                inward_sign = -1.0
+                theta_wall = sb.east_wall_angle_rad()
+            else:
+                inward_sign = +1.0
+                theta_wall = sb.west_wall_angle_rad()
+            best_key = None
+            best_geom = None
+            for pref_idx, cy in enumerate(cand_ys):
+                x_edge = (
+                    sb.east_wall_inner_edge_x(cy, inner_edge_offset_m=eff_edge_off)
+                    if wall == "east"
+                    else sb.west_wall_inner_edge_x(cy, inner_edge_offset_m=eff_edge_off)
+                )
+                tx, ty = x_edge + inward_sign * eff_inset, cy
+                land = (x_edge + inward_sign * RIM_FLIP_SIDE_LANDING_INWARD_M, cy)
+                if wall == "east":
+                    occ_cnt = sum(
+                        1
+                        for bx, by in occ_pts
+                        if (x_edge - RIM_FLIP_SIDE_OCCUPANCY_DEPTH_M) <= bx <= x_edge
+                        and abs(by - cy) <= RIM_FLIP_OCCUPANCY_HALF_ALONG_M
+                    )
+                else:
+                    occ_cnt = sum(
+                        1
+                        for bx, by in occ_pts
+                        if x_edge <= bx <= (x_edge + RIM_FLIP_SIDE_OCCUPANCY_DEPTH_M)
+                        and abs(by - cy) <= RIM_FLIP_OCCUPANCY_HALF_ALONG_M
+                    )
+                min_d = min((math.hypot(bx - land[0], by - land[1]) for bx, by in occ_pts), default=float("inf"))
+                key = (0, 0.0, pref_idx) if occ_cnt == 0 else (occ_cnt, -min_d, pref_idx)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_geom = (tx, ty, x_edge, None, land, occ_cnt)
+            assert best_geom is not None
+            x_tgt, y_tgt, edge_coord, y_inner_opt, landing_xy, occ_count = best_geom
+
+        # Compute release TCP Z (measured grasp offset + > 10 mm sanity refusal when available;
+        # falls back to calibrated 0.032 - delta(w_block) for standalone bench calls).
+        w_blk = self.grasp_width_mm_for_color(color) if width_mm is None else _finite_float(width_mm, "width_mm")
+        if width_mm is None:
+            preopen_mm = self.preopen_actual_mm(color)
+        else:
+            max_gap = self.gripper_calib.max_calibrated_actual_mm
+            preopen_mm = min(w_blk + self.preopen_margin_mm, max_gap if max_gap is not None else 140.0)
+        delta_blk = self.gripper_calib.delta_m(w_blk)
+        delta_pre = self.gripper_calib.delta_m(preopen_mm)
+        wall_top_z = float(sb.wall_top_z_m)
+        floor_here = self.floor_under_m(x_tgt, y_tgt)
+
+        used_measured_offset = False
+        if grasp_tcp_z_m is not None:
+            g_tcp_z = _finite_float(grasp_tcp_z_m, "grasp_tcp_z_m")
+            g_floor_z = (
+                _finite_float(grasp_floor_z_m, "grasp_floor_z_m")
+                if grasp_floor_z_m is not None
+                else (
+                    self._last_grasp_floor_z_m
+                    if self._last_grasp_floor_z_m is not None
+                    else float(self.floor.bin_floor_z_m)
+                )
+            )
+            planned_grasp_z = self._calibrated_grasp_z_for_surface(g_floor_z, w_blk)
+            if abs(g_tcp_z - planned_grasp_z) > 0.010:
+                raise ValueError(
+                    f"refused rim ledge flip ({wall}): measured grasp_tcp_z={g_tcp_z:.4f} m differs from "
+                    f"planned grasp_z={planned_grasp_z:.4f} m by {(g_tcp_z - planned_grasp_z) * 1000:+.1f} mm (> 10 mm)"
+                )
+            rel_z_blk = wall_top_z + eff_clr + (g_tcp_z - g_floor_z)
+            used_measured_offset = True
+        else:
+            rel_z_blk = wall_top_z + eff_clr + FINGERTIP_BELOW_TCP_M - delta_blk
+        rel_z_open = wall_top_z + eff_clr + FINGERTIP_BELOW_TCP_M - delta_pre
+        min_floor_z = floor_here + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
+        release_tcp_z = max(self.workspace.z_min, rel_z_blk, rel_z_open, min_floor_z)
+        held_tips_above_rim = (release_tcp_z - FINGERTIP_BELOW_TCP_M + delta_blk) - wall_top_z
+        open_tips_above_rim = (release_tcp_z - FINGERTIP_BELOW_TCP_M + delta_pre) - wall_top_z
+        pre_descend_z = release_tcp_z + eff_pre_off
+        transit_z = max(
+            self._effective_transit_z_m(),
+            wall_top_z + RIM_FLIP_TRANSIT_CLEARANCE_M + FINGERTIP_BELOW_TCP_M,
+            pre_descend_z + 0.02,
+        )
+
+        for z_name, z_val in (("transit", transit_z), ("pre_descend", pre_descend_z), ("release", release_tcp_z)):
+            if not self.workspace.contains([x_tgt, y_tgt, z_val]):
+                raise ValueError(
+                    f"refused rim ledge flip ({wall}): {z_name} target "
+                    f"[{x_tgt:.4f}, {y_tgt:.4f}, {z_val:.4f}] outside safe workspace {self.workspace}"
+                )
+
+        # Build the two pure-vertical (0 deg tilt) wall-aligned orientations {theta_wall, theta_wall + pi}.
+        # Order/select by predicted wrist_3 nearest HOME_WRIST3 (NEVER nearest tool_x, which winds up on 90 deg ties!).
+        def _wrap_pi(rad: float) -> float:
+            return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+        home_w3_deg = _load_home_wrist3_deg() if home_wrist3_deg is None else float(home_wrist3_deg)
+        w3_now_rad: float | None = None
+        tool_yaw_now_rad: float | None = None
+        if q_start is not None:
+            q0_tmp = np.asarray([float(v) for v in q_start], dtype=np.float64)
+            if q0_tmp.shape == (6,) and np.all(np.isfinite(q0_tmp)):
+                from forgis import fk as _fk_yaw
+
+                T_now_yaw = _fk_yaw.fk(q0_tmp)
+                w3_now_rad = float(q0_tmp[5])
+                tool_yaw_now_rad = math.atan2(float(T_now_yaw[1, 0]), float(T_now_yaw[0, 0]))
+        elif current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad)):
+            w3_now_rad = float(current_wrist3_rad)
+            if start_tcp is not None and len(start_tcp) >= 7:
+                R_st = quat_xyzw_to_rotmat(*[float(v) for v in start_tcp[3:7]])
+                tool_yaw_now_rad = math.atan2(float(R_st[1, 0]), float(R_st[0, 0]))
+
+        cand_quats: list[tuple[float, float, float | None, tuple[float, float, float, float], np.ndarray]] = []
+        tz = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        for sign, th_c in ((+1.0, theta_wall), (-1.0, theta_wall + math.pi)):
+            tx = np.array([math.cos(th_c), math.sin(th_c), 0.0], dtype=np.float64)
+            ty = np.cross(tz, tx)
+            R_c = np.column_stack([tx, ty, tz])
+            q_c = tuple(float(v) for v in _R_to_quat_xyzw(R_c))
+            if w3_now_rad is not None and tool_yaw_now_rad is not None:
+                pred_w3_deg: float | None = math.degrees(w3_now_rad - _wrap_pi(th_c - tool_yaw_now_rad))
+                pred_dist = abs(pred_w3_deg - home_w3_deg)
+            else:
+                pred_w3_deg = None
+                pred_dist = 0.0 if sign > 0 else 1.0
+            cand_quats.append((pred_dist, sign, pred_w3_deg, q_c, R_c))
+        cand_quats.sort(key=lambda item: item[0])
+
+        fk_verified = False
+        chosen_quat: tuple[float, float, float, float] | None = None
+        chosen_w3_deg: float | None = None
+        min_tip_clr = float("inf")
+        min_body_clr = float("inf")
+        min_cam_clr = float("inf")
+        min_arm_clr = float("inf")
+        max_drift = 0.0
+
+        if require_fk and q_start is None:
+            raise ValueError("plan_rim_ledge_flip(require_fk=True) requires 6-DOF q_start joints")
+
+        if q_start is not None:
+            q0 = np.asarray([float(v) for v in q_start], dtype=np.float64)
+            if q0.shape != (6,) or not np.all(np.isfinite(q0)):
+                raise ValueError(f"plan_rim_ledge_flip requires 6 finite q_start joints, got {q_start!r}")
+            w3_start_err = self.check_wrist3_cable_guard(q0, home_wrist3_deg=home_w3_deg)
+            if w3_start_err:
+                raise ValueError(w3_start_err)
+            w3_start_deg = math.degrees(float(q0[5]))
+            cur_dist_home = abs(w3_start_deg - home_w3_deg)
+
+            from forgis import fk
+            from forgis.ik_move import plan_segmented_ik_path
+
+            fk_floor = self._fk_floor_arg()
+            ws_x = (min(self.workspace.x_min, -0.55), max(self.workspace.x_max, 0.90))
+            eff_tip_floor = max(0.005, self.min_floor_clearance_m)
+            eff_tip_rise = min(0.013, max(0.0, delta_blk)) if self.gripper_calib.has_width_map else 0.0
+            eff_open_rise = min(0.013, max(0.0, delta_pre)) if self.gripper_calib.has_width_map else 0.0
+
+            best_branch_key: tuple[float, float] | None = None
+            errors: list[str] = []
+            for _pred_dist, sign, _pred_w3, q_c, _ in cand_quats:
+                try:
+                    p1 = plan_segmented_ik_path(
+                        q0,
+                        [x_tgt, y_tgt, transit_z, *q_c],
+                        floor=fk_floor,
+                        min_fingertip_floor_m=eff_tip_floor,
+                        workspace_x_m=ws_x,
+                        gripper_tip_rise_m=eff_tip_rise,
+                    )
+                    q1 = p1.joint_waypoints[-1]
+                    p2 = plan_segmented_ik_path(
+                        q1,
+                        [x_tgt, y_tgt, pre_descend_z, *q_c],
+                        floor=fk_floor,
+                        monotonic_z_dir="down",
+                        min_fingertip_floor_m=eff_tip_floor,
+                        workspace_x_m=ws_x,
+                        gripper_tip_rise_m=eff_tip_rise,
+                    )
+                    q2 = p2.joint_waypoints[-1]
+                    p3 = plan_segmented_ik_path(
+                        q2,
+                        [x_tgt, y_tgt, release_tcp_z, *q_c],
+                        floor=fk_floor,
+                        monotonic_z_dir="down",
+                        min_fingertip_floor_m=eff_tip_floor,
+                        workspace_x_m=ws_x,
+                        gripper_tip_rise_m=eff_tip_rise,
+                    )
+                    q3 = p3.joint_waypoints[-1]
+                    p4 = plan_segmented_ik_path(
+                        q3,
+                        [x_tgt, y_tgt, transit_z, *q_c],
+                        floor=fk_floor,
+                        monotonic_z_dir="up",
+                        min_fingertip_floor_m=eff_tip_floor,
+                        workspace_x_m=ws_x,
+                        gripper_tip_rise_m=eff_open_rise,
+                    )
+                    all_q = np.vstack([p1.sampled_joints, p2.sampled_joints, p3.sampled_joints, p4.sampled_joints])
+                    w3_rel_deg = math.degrees(float(q3[5]))
+                    dist_home = abs(w3_rel_deg - home_w3_deg)
+                    max_w3_home = max(abs(math.degrees(float(row[5])) - home_w3_deg) for row in all_q)
+                    if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
+                        errors.append(
+                            f"sign={sign:+.0f}: wrist_3={w3_rel_deg:+.1f} deg exceeds ±{MAX_WRIST3_GRASP_FROM_HOME_DEG:g} deg from home"
+                        )
+                        continue
+                    if max_w3_home > MAX_WRIST3_FROM_HOME_DEG + 1e-6 and max_w3_home > cur_dist_home + 1e-6:
+                        errors.append(
+                            f"sign={sign:+.0f}: path wrist_3 offset {max_w3_home:.1f} deg exceeds ±{MAX_WRIST3_FROM_HOME_DEG:g} deg"
+                        )
+                        continue
+                    if self._has_raised_platform():
+                        ok_plat, _, msg_plat = self.check_platform_transit_clear_joints(q0, all_q)
+                        if not ok_plat:
+                            errors.append(f"sign={sign:+.0f}: raised platform keep-out ({msg_plat})")
+                            continue
+
+                    b_tip = float("inf")
+                    b_body = float("inf")
+                    b_cam = float("inf")
+                    b_arm = float("inf")
+                    for row in all_q:
+                        pts = fk.link_points(row)
+                        fz_tip = self.floor_under_m(float(pts["fingertips"][0]), float(pts["fingertips"][1]))
+                        b_tip = min(b_tip, float(pts["fingertips"][2]) - fz_tip)
+                        fz_body = self.floor_under_m(float(pts["gripper_body"][0]), float(pts["gripper_body"][1]))
+                        b_body = min(b_body, float(pts["gripper_body"][2]) - fz_body - _GRIPPER_BODY_RADIUS_M)
+                        fz_cam = self.floor_under_m(float(pts["camera"][0]), float(pts["camera"][1]))
+                        b_cam = min(b_cam, float(pts["camera"][2]) - fz_cam - _CAMERA_RADIUS_M)
+                        for lname in ("elbow", "wrist_1", "wrist_2", "wrist_3"):
+                            fz_l = self.floor_under_m(float(pts[lname][0]), float(pts[lname][1]))
+                            b_arm = min(b_arm, float(pts[lname][2]) - fz_l - _ARM_LINK_RADIUS_M)
+                    b_drift = max(float(p.max_pos_err_m) for p in (p1, p2, p3, p4))
+
+                    b_key = (dist_home, abs(w3_rel_deg - w3_start_deg))
+                    if best_branch_key is None or b_key < best_branch_key:
+                        best_branch_key = b_key
+                        chosen_quat = q_c
+                        chosen_w3_deg = w3_rel_deg
+                        min_tip_clr = b_tip
+                        min_body_clr = b_body
+                        min_cam_clr = b_cam
+                        min_arm_clr = b_arm
+                        max_drift = b_drift
+                        fk_verified = True
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"sign={sign:+.0f}: {exc}")
+            if chosen_quat is None:
+                raise ValueError(
+                    f"refused rim ledge flip ({wall}): no IK+FK-valid wall-aligned orientation ({'; '.join(errors)})"
+                )
+        else:
+            # Pure Cartesian / dry-run plan without joint state: pick candidate ordered nearest HOME_WRIST3
+            _, _, chosen_w3_deg, chosen_quat, R_chosen = cand_quats[0]
+            tcp_T_cam = getattr(self.calib, "tcp_T_camera", None)
+            p_cam_local = (
+                np.asarray(tcp_T_cam[:3, 3], dtype=np.float64)
+                if tcp_T_cam is not None and np.asarray(tcp_T_cam).shape == (4, 4)
+                else np.asarray(_DEFAULT_CAM2_IN_TCP_M, dtype=np.float64)
+            )
+            p_rel = np.array([x_tgt, y_tgt, release_tcp_z], dtype=np.float64)
+            tool_z = R_chosen[:, 2]
+            min_tip_clr = float((p_rel + FINGERTIP_BELOW_TCP_M * tool_z)[2]) - floor_here
+            min_body_clr = (
+                float((p_rel + _GRIPPER_BODY_ALONG_TOOL_Z_FROM_TCP_M * tool_z)[2]) - floor_here - _GRIPPER_BODY_RADIUS_M
+            )
+            min_cam_clr = float((p_rel + R_chosen @ p_cam_local)[2]) - floor_here - _CAMERA_RADIUS_M
+            min_arm_clr = (
+                float((p_rel + _WRIST3_ALONG_TOOL_Z_FROM_TCP_M * tool_z)[2]) - floor_here - _ARM_LINK_RADIUS_M
+            )
+
+        waypoints = (
+            RimFlipWaypoint(
+                name="transit_over_rim",
+                xyz=(x_tgt, y_tgt, transit_z),
+                quat=chosen_quat,
+                speed_m_s=self.move_l_speed,
+                monotonic_z_dir=None,
+                gripper_action=None,
+            ),
+            RimFlipWaypoint(
+                name="pre_descend",
+                xyz=(x_tgt, y_tgt, pre_descend_z),
+                quat=chosen_quat,
+                speed_m_s=RIM_FLIP_APPROACH_SPEED_M_S,
+                monotonic_z_dir="down",
+                gripper_action=None,
+            ),
+            RimFlipWaypoint(
+                name="release_over_rim",
+                xyz=(x_tgt, y_tgt, release_tcp_z),
+                quat=chosen_quat,
+                speed_m_s=RIM_FLIP_FINAL_SPEED_M_S,
+                monotonic_z_dir="down",
+                gripper_action="open",
+            ),
+            RimFlipWaypoint(
+                name="post_release_lift",
+                xyz=(x_tgt, y_tgt, transit_z),
+                quat=chosen_quat,
+                speed_m_s=self.move_l_speed,
+                monotonic_z_dir="up",
+                gripper_action=None,
+            ),
+        )
+        return RimLedgeFlipPlan(
+            rim_wall=wall,
+            x_m=x_tgt,
+            y_m=y_tgt,
+            edge_coord_m=edge_coord,
+            y_inner_edge_m=y_inner_opt,
+            theta_wall_rad=theta_wall,
+            wall_top_z_m=wall_top_z,
+            transit_z_m=transit_z,
+            pre_descend_z_m=pre_descend_z,
+            release_tcp_z_m=release_tcp_z,
+            quat=chosen_quat,
+            tilt_deg=0.0,
+            w_block_mm=w_blk,
+            preopen_mm=preopen_mm,
+            held_tips_above_rim_m=held_tips_above_rim,
+            open_tips_above_rim_m=open_tips_above_rim,
+            landing_xy=landing_xy,
+            landing_patch_occupied=occ_count,
+            wrist3_deg=chosen_w3_deg,
+            fk_verified=fk_verified,
+            min_tip_floor_clearance_m=min_tip_clr,
+            min_body_floor_clearance_m=min_body_clr,
+            min_camera_floor_clearance_m=min_cam_clr,
+            min_arm_floor_clearance_m=min_arm_clr,
+            max_cartesian_drift_m=max_drift,
+            waypoints=waypoints,
+            used_measured_grasp_offset=used_measured_offset,
+        )
+
+    def rim_ledge_flip_held_block(
+        self,
+        stop_event: threading.Event,
+        *,
+        rim_wall: str | None = None,
+        color: str | None = None,
+        width_mm: float | None = None,
+        x_m: float | None = None,
+        y_m: float | None = None,
+        inset_m: float | None = None,
+        rim_clearance_m: float | None = None,
+        settle_s: float | None = None,
+        held_width_m: float | None = None,
+        grasp_tcp_z_m: float | None = None,
+        grasp_floor_z_m: float | None = None,
+        occupied_xy: Sequence[Sequence[float]] | None = None,
+        exclude_xy: Sequence[float] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> StageResult:
+        """Execute a pure-vertical (0 deg tilt) Rim Ledge Flip on a currently held block over source_bin's rim.
+
+        Sequence (every move via `_safe_move_l` -> `move_l_with_ik_fallback` + `forgis.fk`):
+          1. Enforce live calibration, ready mode, and `check_wrist3_cable_guard`.
+          2. Verify held block via `check_grasp_width` right BEFORE descent (if dropped, abort cleanly!).
+          3. Plan & FK-verify wall-aligned vertical pose (`plan_rim_ledge_flip`) with landing-zone occupancy check.
+          4. Move at transit Z (`>= wall_top_z + 0.12 m`) over rim -> descend to `release_tcp_z + 3 cm` at `0.06 m/s`
+             -> final 3 cm at `0.01 m/s` (`check_walls=False`, strictly >= `wall_top_z + 5 mm`, `fk.check_batch` enforced).
+          5. Open via `_command_gripper_mm(preopen_mm)` + settle sleep so block tips cleanly over rim into bin,
+             verify reopened, and lift straight up (`monotonic_z_dir="up"`) to transit Z.
+          6. Record `self._last_rim_flip_xy = plan.landing_xy` so the next survey prefers the flipped block.
+        """
+        t0 = time.monotonic()
+
+        def _stopped() -> bool:
+            return (
+                self._estop_latched.is_set()
+                or self._soft_stopped.is_set()
+                or stop_event.is_set()
+                or (should_stop is not None and bool(should_stop()))
+            )
+
+        if self._estop_latched.is_set():
+            return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
+        if _stopped():
+            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+
+        try:
+            st: dict[str, Any] = {}
+            if self.cell is not None:
+                st = self.cell.state()
+            if not self.dry_run_motions:
+                if self.cell is None:
+                    return StageResult(
+                        ok=False,
+                        reason="refused rim ledge flip: no cell connected",
+                        error_kind="not_ready",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if st.get("mode") != "ready":
+                    err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
+                    return StageResult(
+                        ok=False,
+                        reason=f"arm not ready before rim flip ({st.get('mode')})",
+                        error_kind=err_kind,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                w3_err = self.check_wrist3_cable_guard(st)
+                if w3_err:
+                    return StageResult(
+                        ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                    )
+
+            # Verify held block BEFORE descending over the rim (abort cleanly if dropped!)
+            if self.dry_run_motions:
+                if held_width_m is not None:
+                    pre_width: float | None = float(held_width_m)
+                else:
+                    w_exp = self.grasp_width_mm_for_color(color) if width_mm is None else float(width_mm)
+                    pre_width = self.gripper_calib.reading_m_for_actual_mm(w_exp)
+            else:
+                gs_pre = self.cell.gripper_state()
+                pre_width = gs_pre.get("width") if isinstance(gs_pre, dict) else None
+            held_ok, held_note = self.check_grasp_width(pre_width, color=color)
+            if not held_ok:
+                self.lift_straight_up(0.25)
+                return StageResult(
+                    ok=False,
+                    reason=f"aborted rim ledge flip: block not held before descent ({held_note})",
+                    error_kind="dropped_before_flip",
+                    min_gripper_width_m=pre_width,
+                    last_gripper_width_m=pre_width,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            q_start_pos = st.get("position")
+            q_start_arg = (
+                list(q_start_pos)
+                if isinstance(q_start_pos, (list, tuple, np.ndarray)) and len(q_start_pos) >= 6
+                else None
+            )
+            eff_exclude = exclude_xy if exclude_xy is not None else self._last_grasp_hit_xy
+            eff_grasp_tcp_z = grasp_tcp_z_m if grasp_tcp_z_m is not None else self._last_grasp_tcp_z_m
+            eff_grasp_floor_z = grasp_floor_z_m if grasp_floor_z_m is not None else self._last_grasp_floor_z_m
+            plan = self.plan_rim_ledge_flip(
+                rim_wall=rim_wall,
+                color=color,
+                width_mm=width_mm,
+                x_m=x_m,
+                y_m=y_m,
+                inset_m=inset_m,
+                rim_clearance_m=rim_clearance_m,
+                occupied_xy=occupied_xy,
+                exclude_xy=eff_exclude,
+                q_start=q_start_arg,
+                start_tcp=st.get("tcp_pose"),
+                grasp_tcp_z_m=eff_grasp_tcp_z,
+                grasp_floor_z_m=eff_grasp_floor_z,
+                require_fk=(not self.dry_run_motions),
+            )
+            self._last_rim_flip_plan = plan
+            self._last_flip_plan_info = {
+                "mode": "rim",
+                "rim_wall": plan.rim_wall,
+                "x_m": plan.x_m,
+                "y_m": plan.y_m,
+                "release_tcp_z_m": plan.release_tcp_z_m,
+                "transit_z_m": plan.transit_z_m,
+                "theta_wall_deg": round(math.degrees(plan.theta_wall_rad), 3),
+                "wrist3_deg": None if plan.wrist3_deg is None else round(plan.wrist3_deg, 2),
+                "landing_xy": list(plan.landing_xy),
+                "fk_verified": plan.fk_verified,
+            }
+
+            held_rise = (
+                min(0.013, max(0.0, self.gripper_calib.delta_m(plan.w_block_mm)))
+                if self.gripper_calib.has_width_map
+                else None
+            )
+            open_rise = (
+                min(0.013, max(0.0, self.gripper_calib.delta_m(plan.preopen_mm)))
+                if self.gripper_calib.has_width_map
+                else None
+            )
+            eff_settle = self.rim_flip_config.settle_s if settle_s is None else max(0.0, float(settle_s))
+
+            min_held = pre_width
+            if held_width_m is not None and math.isfinite(float(held_width_m)):
+                min_held = float(held_width_m) if min_held is None else min(float(min_held), float(held_width_m))
+            pre_open_width: float | None = pre_width
+            after_width: float | None = None
+
+            for wp in plan.waypoints:
+                if _stopped():
+                    return StageResult(
+                        ok=False,
+                        reason=f"stopped before rim flip step {wp.name}",
+                        error_kind="stopped",
+                        min_gripper_width_m=min_held,
+                        last_gripper_width_m=after_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                tip_rise = open_rise if wp.name == "post_release_lift" else held_rise
+                self._safe_move_l(
+                    list(wp.xyz),
+                    list(wp.quat),
+                    stop_event,
+                    speed=wp.speed_m_s,
+                    check_walls=False,
+                    monotonic_z_dir=wp.monotonic_z_dir,
+                    gripper_tip_rise_m=tip_rise,
+                    label=f"rim_flip:{wp.name}",
+                    should_stop=should_stop,
+                )
+                if wp.gripper_action == "open":
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason="stopped before rim flip release open",
+                            error_kind="stopped",
+                            min_gripper_width_m=min_held,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    if not self.dry_run_motions:
+                        gs_rel = self.cell.gripper_state()
+                        pre_open_width = gs_rel.get("width") if isinstance(gs_rel, dict) else pre_open_width
+                    self._command_gripper_mm(plan.preopen_mm, stop_event=stop_event)
+                    if self.dry_run_motions:
+                        after_width = self.gripper_calib.reading_m_for_actual_mm(plan.preopen_mm)
+                    else:
+                        if eff_settle > 0.0:
+                            deadline = time.monotonic() + eff_settle
+                            while time.monotonic() < deadline:
+                                if _stopped():
+                                    return StageResult(
+                                        ok=False,
+                                        reason="stopped during rim flip settle",
+                                        error_kind="stopped",
+                                        min_gripper_width_m=min_held,
+                                        elapsed_s=time.monotonic() - t0,
+                                    )
+                                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                        gs_after = self.cell.gripper_state()
+                        after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
+
+            reopen_thresh = self._reopen_threshold_m(color=color, preopen_mm=plan.preopen_mm)
+            reopened = after_width is not None and float(after_width) >= reopen_thresh - 1e-6
+            if reopened:
+                self._last_rim_flip_xy = plan.landing_xy
+                self._last_grasp_tcp_z_m = None
+                self._last_grasp_floor_z_m = None
+            w3_str = f", w3={plan.wrist3_deg:+.1f}deg" if plan.wrist3_deg is not None else ""
+            pre_s = f"{pre_width * 1000:.1f}mm" if pre_width is not None else "n/a"
+            po_s = f"{pre_open_width * 1000:.1f}mm" if pre_open_width is not None else "n/a"
+            aft_s = f"{after_width * 1000:.1f}mm" if after_width is not None else "n/a"
+            return StageResult(
+                ok=reopened,
+                reason=(
+                    f"rim ledge flipped on {plan.rim_wall} wall "
+                    f"({plan.x_m:.3f}, {plan.y_m:.3f}, z={plan.release_tcp_z_m:.4f}m{w3_str}; "
+                    f"pre_flip={pre_s}, pre_open={po_s}, open={aft_s})"
+                    if reopened
+                    else f"gripper did not reopen on rim ledge flip ({aft_s} < {reopen_thresh * 1000:.1f}mm)"
+                ),
+                error_kind=None if reopened else "gripper_not_reopened",
+                min_gripper_width_m=min_held,
+                last_gripper_width_m=after_width,
+                steps=len(plan.waypoints),
+                elapsed_s=time.monotonic() - t0,
+            )
+        except Exception as exc:
+            if not self._soft_stopped.is_set() and not stop_event.is_set():
+                self.emergency_stop()
+            return StageResult(ok=False, reason=f"rim ledge flip failed: {exc}", elapsed_s=time.monotonic() - t0)
+
+    # Alias requested in #126 for callers invoking flip_block_on_rim(...)
+    flip_block_on_rim = rim_ledge_flip_held_block
+
+    def _release_xy_offset_m(
+        self, decision: RouteDecision = RouteDecision.KIT, drop_index: int | None = None
+    ) -> tuple[float, float]:
+        """Safe gentle XY spread (<= 15 mm from kit_above / reject_above centre) so successive drops avoid piling."""
+        if drop_index is not None:
+            idx = max(0, int(drop_index))
+        elif decision == RouteDecision.KIT:
+            idx = self._kit_drop_count
+        else:
+            idx = self._reject_drop_count
+        return RELEASE_XY_OFFSETS_M[idx % len(RELEASE_XY_OFFSETS_M)]
+
+    def _kit_release_xy_offset_m(self, drop_index: int | None = None) -> tuple[float, float]:
+        """Backwards-compatible alias for KIT release XY spread."""
+        return self._release_xy_offset_m(RouteDecision.KIT, drop_index=drop_index)
+
+    def _command_gripper_mm(
+        self,
+        actual_mm: float,
+        stop_event: threading.Event | None = None,
+        *,
+        verify_open_tol_mm: float | None = None,
+    ) -> tuple[bool, float | None, str]:
         self._check_not_stopped(stop_event)
         cmd_m = self.gripper_calib.actual_mm_to_command_m(actual_mm)
         if self.dry_run_motions:
             self._planned_motions.append(f"dry-run: gripper_move({cmd_m:.4f} m <- {actual_mm:.1f} mm actual)")
-            return
-        self.cell.gripper_move(cmd_m, self.gripper_force_n)
+            exp_w = (
+                self.gripper_calib.reading_m_for_actual_mm(actual_mm)
+                if self.gripper_calib.has_width_map
+                else cmd_m
+            )
+            return True, exp_w, "dry-run ok"
+        reply = self.cell.gripper_move(cmd_m, self.gripper_force_n)
+        width_m: float | None = None
+        if verify_open_tol_mm is not None:
+            gs_fn = getattr(self.cell, "gripper_state", None)
+            gs = gs_fn() if callable(gs_fn) else None
+            if isinstance(gs, dict) and gs.get("width") is not None:
+                try:
+                    width_m = float(gs["width"])
+                except (TypeError, ValueError):
+                    width_m = None
+            if (width_m is None or not math.isfinite(width_m)) and isinstance(reply, dict) and reply.get("width") is not None:
+                try:
+                    width_m = float(reply["width"])
+                except (TypeError, ValueError):
+                    width_m = None
+            if width_m is None or not math.isfinite(width_m):
+                return (
+                    False,
+                    None,
+                    f"gripper pre-open failed: unreadable width after commanding {actual_mm:.1f} mm "
+                    f"(cmd {cmd_m * 1000:.1f} mm)",
+                )
+            tol_mm = max(0.0, float(verify_open_tol_mm))
+            if self.gripper_calib.has_width_map:
+                actual_read_mm = self.gripper_calib.actual_mm_for_reading_m(width_m)
+                if actual_read_mm < float(actual_mm) - tol_mm:
+                    return (
+                        False,
+                        width_m,
+                        f"gripper pre-open failed: opened to {actual_read_mm:.1f} mm actual "
+                        f"(raw {width_m * 1000:.1f} mm), required >= {actual_mm - tol_mm:.1f} mm "
+                        f"(target {actual_mm:.1f} mm, tol {tol_mm:.1f} mm)",
+                    )
+                return True, width_m, f"opened to {actual_read_mm:.1f} mm actual (raw {width_m * 1000:.1f} mm)"
+            raw_mm = width_m * 1000.0
+            cmd_mm = cmd_m * 1000.0
+            if raw_mm < cmd_mm - tol_mm:
+                return (
+                    False,
+                    width_m,
+                    f"gripper pre-open failed: raw width {raw_mm:.1f} mm < required {cmd_mm - tol_mm:.1f} mm "
+                    f"(cmd {cmd_mm:.1f} mm, tol {tol_mm:.1f} mm)",
+                )
+            return True, width_m, f"opened to raw {raw_mm:.1f} mm"
+        if isinstance(reply, dict) and reply.get("width") is not None:
+            try:
+                width_m = float(reply["width"])
+            except (TypeError, ValueError):
+                width_m = None
+        return True, width_m, "ok"
 
     def telemetry(self) -> RobotTelemetry:
         if self.cell is None:
@@ -979,7 +4499,7 @@ class FallbackPolicyRunner:
                     raw = b""
             if cam2_cell is not self.cell:
                 raw = cam2_cell.image("cam2")
-            bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            bgr = _decode_jpeg_safe(raw)
             if bgr is None:
                 continue
             torn = int(np.count_nonzero(detect_torn_rows(bgr)))
@@ -993,16 +4513,183 @@ class FallbackPolicyRunner:
             best_bgr, _ = repair_torn_rows(best_bgr)
         return best_bgr, best_raw, st_final
 
+    def check_platform_transit_clear_cartesian(
+        self,
+        end_xyz: Sequence[float],
+        quat: Sequence[float],
+        *,
+        start_xyz: Sequence[float] | None = None,
+        min_clearance_m: float = PLATFORM_KEEPOUT_MARGIN_M,
+        tip_clearance_m: float = 0.0045,
+        tip_rise_m: float = 0.0,
+        n_samples: int = 21,
+    ) -> tuple[bool, float, str]:
+        """Verify a Cartesian target or straight segment clears the raised staging platform 3D keep-out box."""
+        if not self._has_raised_platform():
+            return True, float("inf"), "platform not raised"
+        assert self.staging_platform is not None
+        R = quat_xyzw_to_rotmat(*[float(v) for v in quat])
+        p_end = np.asarray([float(end_xyz[0]), float(end_xyz[1]), float(end_xyz[2])], dtype=np.float64)
+        tcp_T_cam = getattr(self.calib, "tcp_T_camera", None)
+        table_z = float(self.floor.table_z_m)
+        if start_xyz is None:
+            pts_seq = [p_end]
+        else:
+            p_start = np.asarray([float(start_xyz[0]), float(start_xyz[1]), float(start_xyz[2])], dtype=np.float64)
+            pts_seq = [p_start + float(alpha) * (p_end - p_start) for alpha in np.linspace(0.0, 1.0, max(2, n_samples))]
+        worst_clr = float("inf")
+        worst_msg = "clear"
+        for pt in pts_seq:
+            ok, clr, msg = self.staging_platform.check_rigid_tcp_clear(
+                pt,
+                R,
+                table_z,
+                tcp_T_camera=tcp_T_cam,
+                min_clearance_m=min_clearance_m,
+                tip_clearance_m=tip_clearance_m,
+                tip_rise_m=tip_rise_m,
+            )
+            if clr < worst_clr:
+                worst_clr = clr
+                worst_msg = msg
+            if not ok:
+                return False, clr, msg
+        return True, worst_clr, worst_msg
+
+    def check_platform_transit_clear_joints(
+        self,
+        q_start: Sequence[float],
+        q_end_or_path: Sequence[float] | Sequence[Sequence[float]],
+        *,
+        min_clearance_m: float = PLATFORM_KEEPOUT_MARGIN_M,
+        tip_clearance_m: float = 0.0045,
+        tip_rise_m: float = 0.0,
+        n_samples: int = 25,
+        overhang_flip_mode: bool = False,
+    ) -> tuple[bool, float, str]:
+        """Verify all UR12e links (`forgis.fk.link_points`) along a joint path clear the 3D platform keep-out box."""
+        if not self._has_raised_platform():
+            return True, float("inf"), "platform not raised"
+        assert self.staging_platform is not None
+        from forgis import fk
+
+        arr = np.asarray(q_end_or_path, dtype=np.float64)
+        if arr.ndim == 2:
+            rows = [arr[i] for i in range(arr.shape[0])]
+        else:
+            q0 = np.asarray(q_start, dtype=np.float64)
+            q1 = arr.reshape(6)
+            rows = [q0 + float(a) * (q1 - q0) for a in np.linspace(0.0, 1.0, max(2, n_samples))]
+
+        table_z = float(self.floor.table_z_m)
+        worst_clr = float("inf")
+        worst_msg = "clear"
+        for q in rows:
+            pts = fk.link_points(q)
+            cos_tilt = max(0.0, -float(fk.fk(q)[2, 2])) if tip_rise_m > 0.0 else 1.0
+            ok, clr, msg = self.staging_platform.check_link_points_clear(
+                pts,
+                table_z,
+                min_clearance_m=min_clearance_m,
+                tip_clearance_m=tip_clearance_m,
+                tip_rise_m=min(0.013, max(0.0, float(tip_rise_m))) * cos_tilt,
+                overhang_flip_mode=overhang_flip_mode,
+            )
+            if clr < worst_clr:
+                worst_clr = clr
+                worst_msg = msg
+            if not ok:
+                return False, clr, msg
+        return True, worst_clr, worst_msg
+
     def _move_pose(self, pose_name: str, stop_event: threading.Event | None = None) -> str:
-        from forgis.cell import go_home as safe_go_home
+        from forgis.cell import go_home as safe_go_home, load_pose
 
         self._check_not_stopped(stop_event)
+        safe_z = self._effective_transit_z_m()
+
+        # When a raised staging platform (> 2 cm) is configured, verify target pose and joint transit path
+        # clear the 3D platform keep-out box (fail closed before moving!).
+        if self._has_raised_platform() and not self.dry_run_motions:
+            try:
+                target_deg = load_pose(pose_name)
+            except KeyError:
+                target_deg = None
+            if target_deg is not None and len(target_deg) >= 6:
+                q_target = np.radians(np.asarray(target_deg[:6], dtype=np.float64))
+                ok_t, _, msg_t = self.check_platform_transit_clear_joints(q_target, q_target, n_samples=1)
+                if not ok_t:
+                    raise ValueError(f"staging platform keep-out refused target pose {pose_name!r}: {msg_t}")
+                if self.cell is not None:
+                    st_cur = self.cell.state()
+                    pos_cur = st_cur.get("position")
+                    tcp_cur = st_cur.get("tcp_pose")
+                    if (
+                        isinstance(pos_cur, (list, tuple, np.ndarray))
+                        and len(pos_cur) >= 6
+                        and all(math.isfinite(float(v)) for v in pos_cur[:6])
+                    ):
+                        q_cur = np.asarray([float(v) for v in pos_cur[:6]], dtype=np.float64)
+                        from forgis import fk
+                        from forgis.ik_move import plan_segmented_ik_path
+
+                        T_cur_fk = fk.fk(q_cur)
+                        fk_matches = (
+                            isinstance(tcp_cur, (list, tuple, np.ndarray))
+                            and len(tcp_cur) >= 3
+                            and float(np.linalg.norm(T_cur_fk[:3, 3] - np.asarray(tcp_cur[:3], dtype=np.float64))) < 0.05
+                        )
+                        if fk_matches:
+                            ok_j, _, msg_j = self.check_platform_transit_clear_joints(q_cur, q_target)
+                            if not ok_j:
+                                # go_home lifts straight up to safe_z first when below safe_z — check that 2-step path!
+                                if float(tcp_cur[2]) < safe_z - 1e-4 and len(tcp_cur) >= 7:
+                                    lifted_xyz = [float(tcp_cur[0]), float(tcp_cur[1]), safe_z]
+                                    ok_lift, _, msg_lift = self.check_platform_transit_clear_cartesian(
+                                        lifted_xyz, tcp_cur[3:7], start_xyz=tcp_cur[:3]
+                                    )
+                                    if not ok_lift:
+                                        raise ValueError(
+                                            f"staging platform keep-out refused lift before {pose_name!r}: {msg_lift}"
+                                        )
+                                    try:
+                                        p_lift = plan_segmented_ik_path(
+                                            q_cur,
+                                            [*lifted_xyz, *[float(v) for v in tcp_cur[3:7]]],
+                                            floor=self._fk_floor_arg(),
+                                            monotonic_z_dir="up",
+                                            min_fingertip_floor_m=max(0.005, self.min_floor_clearance_m),
+                                            workspace_x_m=(min(self.workspace.x_min, -0.55), max(self.workspace.x_max, 0.90)),
+                                        )
+                                        q_lifted = np.asarray(p_lift.joint_waypoints[-1], dtype=np.float64)
+                                        ok_j2, _, msg_j2 = self.check_platform_transit_clear_joints(q_lifted, q_target)
+                                        if not ok_j2:
+                                            raise ValueError(
+                                                f"staging platform keep-out refused transit to {pose_name!r}: {msg_j2}"
+                                            )
+                                    except ValueError:
+                                        raise
+                                    except Exception:
+                                        raise ValueError(
+                                            f"staging platform keep-out refused transit to {pose_name!r}: {msg_j}"
+                                        )
+                                else:
+                                    raise ValueError(
+                                        f"staging platform keep-out refused transit to {pose_name!r}: {msg_j}"
+                                    )
+
         if self.dry_run_motions:
             msg = f"dry-run: move_j pose={pose_name} speed={self.move_j_speed}"
             self._planned_motions.append(msg)
             return msg
+        transit_z = self._effective_transit_z_m()
+        # Always lift cleanly above bin rims via move_l_with_ik_fallback + FK fence BEFORE safe_go_home so UR's
+        # deprecated move_l safety-limit check can never strand tips under the rim or E-STOP mid-transition!
+        if self.cell is not None:
+            self.lift_straight_up(transit_z, stop_event=stop_event, raise_on_error=True)
+            self._check_not_stopped(stop_event)
         # Wrap cell in _StopGuardedCell AND pass should_stop= to forgis.cell.go_home so E-STOP / Soft Stop is checked
-        # before capabilities(), state(), lift move_l(), AND move_j() — never lost between RPCs!
+        # before capabilities(), state(), AND move_j() — never lost between RPCs!
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
         stop_pred = lambda: (
             self._estop_latched.is_set()
@@ -1014,66 +4701,164 @@ class FallbackPolicyRunner:
                 guarded,
                 pose=pose_name,
                 speed=self.move_j_speed,
-                safe_z_m=self._effective_transit_z_m(),
+                safe_z_m=transit_z,
+                lift=False,
                 verbose=False,
                 should_stop=stop_pred,
             )
         except TypeError:
             res = safe_go_home(
-                guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=self._effective_transit_z_m(), verbose=False
+                guarded, pose=pose_name, speed=self.move_j_speed, safe_z_m=transit_z, verbose=False
             )
         return f"moved to {pose_name} ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
 
     def go_home(self, stop_event: threading.Event | None = None) -> str:
         return self._move_pose("home", stop_event=stop_event)
 
-    def lift_straight_up(self, min_z_m: float = 0.25) -> str:
-        """Emergency/recovery vertical lift only (never moves sideways)."""
-        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+    def lift_straight_up(
+        self,
+        min_z_m: float = 0.25,
+        *,
+        stop_event: threading.Event | None = None,
+        raise_on_error: bool = False,
+    ) -> str:
+        """Emergency/recovery/transit vertical lift only (never moves sideways), using IK fallback + FK fence."""
+        from forgis.cell import MoveRefused
+
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
             return "skipped lift: stopped / E-STOP latched"
+        target_min_z = max(float(min_z_m), self._effective_transit_z_m())
         if self.dry_run_motions or self.cell is None:
-            self._planned_motions.append(f"dry-run: lift straight up to z >= {min_z_m:.3f} m")
-            return f"dry-run: lifted to {min_z_m:.3f} m"
+            self._planned_motions.append(f"dry-run: lift straight up to z >= {target_min_z:.3f} m")
+            return f"dry-run: lifted to {target_min_z:.3f} m"
         st = self.cell.state()
-        if self._estop_latched.is_set() or self._soft_stopped.is_set():
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
             return "skipped lift: stopped / E-STOP latched"
         if st.get("mode") != "ready":
+            if raise_on_error:
+                raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
             return f"skipped lift: arm mode is {st.get('mode')}"
         tcp = list(st["tcp_pose"])
-        target_z = max(float(min_z_m), self._effective_transit_z_m())
-        if tcp[2] >= target_z:
+        target_z = target_min_z
+        if tcp[2] >= target_z - 0.002:
             return f"already at safe z={tcp[2]:.3f} m"
         pose = [tcp[0], tcp[1], target_z, tcp[3], tcp[4], tcp[5], tcp[6]]
-        return str(self.cell.move_l(pose, speed=0.05, acceleration=0.5))
+        if self._has_raised_platform():
+            ok_p, _, msg_p = self.check_platform_transit_clear_cartesian(pose[:3], pose[3:7], start_xyz=tcp[:3])
+            if not ok_p:
+                raise ValueError(f"staging platform keep-out refused lift_straight_up: {msg_p}")
+        lift_tip_rise = 0.0
+        lift_tip_floor = max(0.005, self.min_floor_clearance_m)
+        if self.gripper_calib.has_width_map:
+            try:
+                gs = self.cell.gripper_state()
+                w_m = gs.get("width") if isinstance(gs, dict) else None
+                if w_m is not None and math.isfinite(float(w_m)):
+                    actual_mm = self.gripper_calib.actual_mm_for_reading_m(float(w_m))
+                    if actual_mm > 2.0:
+                        lift_tip_rise = min(0.013, max(0.0, self.gripper_calib.delta_m(actual_mm)))
+                        if lift_tip_rise > 0.0:
+                            lift_tip_floor = MIN_CLOSE_STOP_FLOOR_CLEARANCE_M
+            except Exception:
+                pass
+        res = move_l_with_ik_fallback(
+            self.cell,
+            pose,
+            speed=0.05,
+            acceleration=0.5,
+            floor=self._fk_floor_arg(),
+            should_stop=self._stop_predicate(stop_event),
+            monotonic_z_dir="up",
+            ik_speed=self.move_j_speed,
+            dry_run=False,
+            min_fingertip_floor_m=lift_tip_floor,
+            workspace_x_m=(self.workspace.x_min, self.workspace.x_max),
+            gripper_tip_rise_m=lift_tip_rise,
+        )
+        msgs = res.get("messages") or []
+        return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
 
-    def floor_under_m(self, x: float, y: float) -> float:
-        """The surface under (x, y) the fingertips must never go below: the bin floor plane inside the source bin's
-        measured inner floor, the table outside it; with no source_bin measured, the lower of the two (the bin floor
-        plane is only known near the board it was measured on)."""
+    def _base_surface_under_m(self, x: float, y: float) -> float:
+        """Underlying table or bin-floor surface at (x, y) BEFORE accounting for any raised staging platform."""
         sb = self.floor.source_bin
         if sb is not None and self.floor.has_plane_abc:
             return self.floor.z_at(x, y) if sb.contains(x, y) else float(self.floor.table_z_m)
         return min(float(self.floor.table_z_m), self.floor.z_at(x, y))
 
-    def hover_xyz(self, hit: Sequence[float], tcp_pose: Sequence[float]) -> list[float]:
-        """Stage 1's hover TCP over a block's floor point `hit`, tool orientation as in tcp_pose: cam2 (54 mm off the
-        TCP) centred over it, inspect_height_m above it. inspect_height_m puts the fingertips ~11 cm over the block,
-        UNDER a ~12 cm rim, so near a wall (the TCP is shifted away from the camera's side) the gripper would clip
-        it: there the hover rises until the tips clear the rim by RIM_TIPS_CLEARANCE_M (cam2 then ~0.33 m from the
-        block, still inside its calibrated 20-39 cm), instead of being refused (which stalled stage 1 on the same
-        block)."""
+    def floor_under_m(self, x: float, y: float) -> float:
+        """The surface under (x, y) the fingertips must never go below: the bin floor plane inside the source bin's
+        measured inner floor, the raised staging platform top over the platform footprint, and the table elsewhere."""
+        base_z = self._base_surface_under_m(x, y)
+        if self._is_over_raised_platform(x, y):
+            return max(base_z, self.staging_pad_z_m())
+        return base_z
+
+    def hover_xyz(
+        self,
+        hit: Sequence[float],
+        tcp_pose: Sequence[float],
+        opening_mm: float | None = None,
+        *,
+        color: str | None = None,
+        check_bin_walls: bool = True,
+    ) -> list[float]:
+        """Stage 1 / post-flip hover TCP over a block's surface point `hit`, tool orientation as in tcp_pose:
+        cam2 (54 mm off the TCP) centred over it, inspect_height_m above it (~30.5 cm cam2-to-surface, ~26 cm
+        cam2-to-block). Over a staging pad (flat or raised), skips source_bin rim-wall lift so cam2 stays at the
+        exact ~26 cm camera-to-block distance; inside source_bin, rises above the rim near a wall."""
         base_R_tcp = quat_xyzw_to_rotmat(*[float(v) for v in tcp_pose[3:7]])
         cam_xy_in_tcp = np.array([self.calib.tcp_T_camera[0, 3], self.calib.tcp_T_camera[1, 3], 0.0])
         tcp_shift = base_R_tcp @ cam_xy_in_tcp
-        hover_z = max(self.workspace.z_min, float(hit[2]) + self.inspect_height_m)
-        xyz = [float(hit[0] - tcp_shift[0]), float(hit[1] - tcp_shift[1]), hover_z]
+        hx, hy = float(hit[0]), float(hit[1])
+        over_plat = self._is_over_raised_platform(hx, hy)
+        base_hit_z = max(float(hit[2]), self.staging_pad_z_m()) if over_plat else float(hit[2])
+        hover_z = max(self.workspace.z_min, base_hit_z + self.inspect_height_m)
+        if over_plat:
+            hover_z = max(hover_z, self.staging_pad_z_m() + FINGERTIP_BELOW_TCP_M + MIN_RAISED_PAD_TRANSIT_TIPS_CLEARANCE_M)
+            hover_z = min(hover_z, float(self.workspace.z_max) - 0.01)
+        xyz = [float(hx - tcp_shift[0]), float(hy - tcp_shift[1]), hover_z]
         if not self.workspace.contains(xyz):
-            xyz = [float(hit[0]), float(hit[1]), hover_z]
+            xyz = [hx, hy, hover_z]
+        if over_plat or not check_bin_walls:
+            return xyz
         sb = self.floor.source_bin
-        if sb is not None and not self.check_bin_wall_clearance(xyz[0], xyz[1], xyz[2], quat=tcp_pose[3:7])[0]:
+        if sb is not None and not self.check_bin_wall_clearance(
+            xyz[0], xyz[1], xyz[2], opening_mm=opening_mm, quat=tcp_pose[3:7], color=color
+        )[0]:
             tilt_drop = FINGERTIP_BELOW_TCP_M * float(base_R_tcp[2, 2])     # tips = TCP + this in z
             xyz[2] = max(xyz[2], sb.wall_top_z_m + _tool.RIM_TIPS_CLEARANCE_M - tilt_drop + 0.001)
         return xyz
+
+    def staging_hover_xyz(
+        self,
+        tcp_pose: Sequence[float],
+        target_xy: Sequence[float] | None = None,
+    ) -> list[float]:
+        """Post-flip inspection hover over the staging pad at the same cam2-to-block distance as Stage 1 (~26 cm).
+
+        Places cam2 directly above `target_xy` (defaults to `staging_pad_release_xy(tcp_pose)`) at
+        `TCP z = pad_top_z + h_c_m + inspect_height_m` (giving cam2 height ~30.5 cm over the flat or raised pad,
+        ~26-28 cm over a flat block — matching the distance where inspector `tau` was fitted!).
+        """
+        tx, ty = (
+            (float(target_xy[0]), float(target_xy[1]))
+            if target_xy is not None
+            else self.staging_pad_release_xy(tcp_pose)
+        )
+        pad_z = self.staging_pad_z_m()
+        return self.hover_xyz([tx, ty, pad_z + self.h_c_m], tcp_pose, check_bin_walls=False)
 
     def _safe_move_l(
         self,
@@ -1082,56 +4867,255 @@ class FallbackPolicyRunner:
         stop_event: threading.Event,
         speed: float | None = None,
         check_walls: bool = True,
+        label: str = "",
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+        monotonic_z_dir: str | int | None = None,
+        gripper_tip_rise_m: float | None = None,
+        min_fingertip_floor_m: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        check_platform: bool = True,
     ) -> None:
         self._check_not_stopped(stop_event)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
         if not self.workspace.contains(xyz):
             raise ValueError(f"target {[round(float(v), 4) for v in xyz]} outside safe workspace {self.workspace}")
-        tips_z = float(xyz[2]) + FINGERTIP_BELOW_TCP_M * float(quat_xyzw_to_rotmat(*[float(v) for v in quat])[2, 2])
+        if gripper_tip_rise_m is not None:
+            tip_rise_m = min(0.013, max(0.0, float(gripper_tip_rise_m)))
+        elif opening_mm is not None and self.gripper_calib.has_width_map:
+            tip_rise_m = min(0.013, max(0.0, self.gripper_calib.delta_m(float(opening_mm))))
+        else:
+            tip_rise_m = 0.0
+        R_tgt = quat_xyzw_to_rotmat(*[float(v) for v in quat])
+        cos_tilt = max(0.0, -float(R_tgt[2, 2]))
+        tips_z = float(xyz[2]) + FINGERTIP_BELOW_TCP_M * float(R_tgt[2, 2]) + tip_rise_m * cos_tilt
         floor_here = self.floor_under_m(float(xyz[0]), float(xyz[1]))
         if tips_z < floor_here:
-            raise ValueError(f"target TCP z {float(xyz[2]):.4f} m puts the fingertips (32 mm under it) at "
-                             f"{tips_z:.4f} m, under the floor ({floor_here:.4f} m)")
+            raise ValueError(
+                f"target TCP z {float(xyz[2]):.4f} m puts the fingertips (32 mm under it, rise {tip_rise_m * 1000:.1f} mm) "
+                f"at {tips_z:.4f} m, under the floor ({floor_here:.4f} m)"
+            )
         if check_walls:
-            wall_ok, wall_reason = self.check_bin_wall_clearance(float(xyz[0]), float(xyz[1]), float(xyz[2]),
-                                                                 quat=quat)
+            wall_ok, wall_reason = self.check_bin_wall_clearance(
+                float(xyz[0]), float(xyz[1]), float(xyz[2]),
+                opening_mm=opening_mm, quat=quat, color=color,
+            )
             if not wall_ok:
                 raise ValueError(f"bin wall clearance refused: {wall_reason}")
+        if check_platform and self._has_raised_platform():
+            start_xyz: list[float] | None = None
+            q_cur_arr: np.ndarray | None = None
+            if self.cell is not None:
+                try:
+                    st_p = self.cell.state()
+                    tcp_p = st_p.get("tcp_pose")
+                    if isinstance(tcp_p, (list, tuple, np.ndarray)) and len(tcp_p) >= 3:
+                        if all(math.isfinite(float(v)) for v in tcp_p[:3]):
+                            start_xyz = [float(tcp_p[0]), float(tcp_p[1]), float(tcp_p[2])]
+                    pos_p = st_p.get("position")
+                    if (
+                        not self.dry_run_motions
+                        and isinstance(pos_p, (list, tuple, np.ndarray))
+                        and len(pos_p) >= 6
+                        and all(math.isfinite(float(v)) for v in pos_p[:6])
+                    ):
+                        q_cur_arr = np.asarray([float(v) for v in pos_p[:6]], dtype=np.float64)
+                except Exception:  # noqa: BLE001
+                    start_xyz = None
+                    q_cur_arr = None
+            eff_plat_tip_floor = (
+                max(0.0005, float(min_fingertip_floor_m) - 0.0005)
+                if min_fingertip_floor_m is not None
+                else 0.0045
+            )
+            plat_ok, _, plat_msg = self.check_platform_transit_clear_cartesian(
+                xyz,
+                quat,
+                start_xyz=start_xyz,
+                tip_clearance_m=eff_plat_tip_floor,
+                tip_rise_m=tip_rise_m,
+            )
+            if not plat_ok:
+                raise ValueError(f"staging platform keep-out refused ({label or 'move_l'}): {plat_msg}")
+            if q_cur_arr is not None and start_xyz is not None:
+                from forgis import fk
+                from forgis.ik_move import plan_segmented_ik_path
+
+                T_cur = fk.fk(q_cur_arr)
+                if float(np.linalg.norm(T_cur[:3, 3] - np.asarray(start_xyz, dtype=np.float64))) < 0.05:
+                    # Also verify arm/wrist FK links whenever move passes near the raised platform
+                    assert self.staging_platform is not None
+                    px, py = self.staging_platform.center_xy_m
+                    near_plat = (
+                        math.hypot(float(xyz[0]) - px, float(xyz[1]) - py) < 0.45
+                        or math.hypot(start_xyz[0] - px, start_xyz[1] - py) < 0.45
+                    )
+                    if near_plat:
+                        try:
+                            eff_ik_tip_floor = (
+                                float(min_fingertip_floor_m)
+                                if min_fingertip_floor_m is not None
+                                else max(0.005, self.min_floor_clearance_m)
+                            )
+                            pl_chk = plan_segmented_ik_path(
+                                q_cur_arr,
+                                [float(xyz[0]), float(xyz[1]), float(xyz[2]), *[float(v) for v in quat]],
+                                floor=self._fk_floor_arg(),
+                                monotonic_z_dir=monotonic_z_dir,
+                                min_fingertip_floor_m=eff_ik_tip_floor,
+                                workspace_x_m=(min(self.workspace.x_min, -0.55), max(self.workspace.x_max, 0.90)),
+                                gripper_tip_rise_m=tip_rise_m,
+                            )
+                            fk_ok, _, fk_msg = self.check_platform_transit_clear_joints(
+                                q_cur_arr,
+                                pl_chk.sampled_joints,
+                                tip_clearance_m=eff_plat_tip_floor,
+                                tip_rise_m=tip_rise_m,
+                            )
+                            if not fk_ok:
+                                raise ValueError(
+                                    f"staging platform FK keep-out refused ({label or 'move_l'}): {fk_msg}"
+                                )
+                        except ValueError:
+                            raise
+                        except Exception:  # noqa: BLE001
+                            pass
         spd = self.move_l_speed if speed is None else float(speed)
         pose = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])]
         if self.dry_run_motions:
-            self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}")
+            suffix = f" ({label})" if label else ""
+            self._planned_motions.append(f"dry-run: move_l xyz={[round(v, 4) for v in pose[:3]]} speed={spd}{suffix}")
             return
         # cell-api 0.4.0 signature: move_l(pose, speed=0.0, acceleration=0.0) — no lock held across blocking move!
+        # Falls back to FK-verified segmented seeded-IK move_j ONLY on UR pose/safety-limit refusal.
         self._check_not_stopped(stop_event)
-        self.cell.move_l(pose, speed=spd, acceleration=self.move_l_accel)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
+        eff_tip_floor = (
+            float(min_fingertip_floor_m)
+            if min_fingertip_floor_m is not None
+            else max(0.005, self.min_floor_clearance_m)
+        )
+        move_l_with_ik_fallback(
+            self.cell,
+            pose,
+            speed=spd,
+            acceleration=self.move_l_accel,
+            floor=self._fk_floor_arg(),
+            should_stop=self._stop_predicate(stop_event, should_stop),
+            monotonic_z_dir=monotonic_z_dir,
+            ik_speed=self.move_j_speed,
+            dry_run=False,
+            min_fingertip_floor_m=eff_tip_floor,
+            workspace_x_m=(self.workspace.x_min, self.workspace.x_max),
+            gripper_tip_rise_m=tip_rise_m,
+        )
 
-    def _guarded_descend(self, grasp_xyz: list[float], quat: list[float], stop_event: threading.Event) -> None:
-        """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available."""
+    def _guarded_descend(
+        self,
+        grasp_xyz: list[float],
+        quat: list[float],
+        stop_event: threading.Event,
+        *,
+        opening_mm: float | None = None,
+        color: str | None = None,
+        check_walls: bool = True,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> tuple[bool, str]:
+        """PLAN.md §6 guarded descent: last ~15 mm at ~10 mm/s, checking |Δfz| > 8 N if wrench is available.
+
+        Returns `(True, "ok")` on clean completion. On wrench contact (`|Δfz| > guarded_fz_n`), immediately backs
+        off straight up by +12 mm and returns `(False, reason)` so the caller lifts without closing the gripper.
+        """
         pre_z = grasp_xyz[2] + self.guarded_step_m
-        self._safe_move_l([grasp_xyz[0], grasp_xyz[1], pre_z], quat, stop_event, speed=self.move_l_speed)
+        self._safe_move_l(
+            [grasp_xyz[0], grasp_xyz[1], pre_z],
+            quat,
+            stop_event,
+            speed=self.move_l_speed,
+            check_walls=check_walls,
+            opening_mm=opening_mm,
+            color=color,
+            monotonic_z_dir="down",
+            label="pre-descent",
+            should_stop=should_stop,
+        )
         if self.dry_run_motions:
-            self._safe_move_l(grasp_xyz, quat, stop_event, speed=self.guarded_speed_m_s)
-            return
+            self._safe_move_l(
+                grasp_xyz,
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label="guarded descent",
+                should_stop=should_stop,
+            )
+            return True, "ok"
         # Sample fz baseline if tcp_wrench is reported by cell.state()
         with self._cell_lock:
             st0 = self.cell.state()
         wrench0 = st0.get("tcp_wrench") or st0.get("wrench")
         if wrench0 is None or len(wrench0) < 3:
-            self._safe_move_l(grasp_xyz, quat, stop_event, speed=self.guarded_speed_m_s)
-            return
+            self._safe_move_l(
+                grasp_xyz,
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label="guarded descent",
+                should_stop=should_stop,
+            )
+            return True, "ok"
         fz0 = float(wrench0[2])
         # Descend in small increments checking |Δfz| > guarded_fz_n
         steps = 5
         for k in range(1, steps + 1):
             z_k = pre_z - (self.guarded_step_m * k / steps)
-            self._safe_move_l([grasp_xyz[0], grasp_xyz[1], z_k], quat, stop_event, speed=self.guarded_speed_m_s)
+            self._safe_move_l(
+                [grasp_xyz[0], grasp_xyz[1], z_k],
+                quat,
+                stop_event,
+                speed=self.guarded_speed_m_s,
+                check_walls=check_walls,
+                opening_mm=opening_mm,
+                color=color,
+                monotonic_z_dir="down",
+                label=f"guarded step {k}/{steps}",
+                should_stop=should_stop,
+            )
             with self._cell_lock:
                 stk = self.cell.state()
             wk = stk.get("tcp_wrench") or stk.get("wrench")
-            if wk is not None and len(wk) >= 3 and abs(float(wk[2]) - fz0) > self.guarded_fz_n:
-                # Contact detected: back off 1 mm before closing
-                self._safe_move_l([grasp_xyz[0], grasp_xyz[1], z_k + 0.001], quat, stop_event, speed=self.guarded_speed_m_s)
-                break
+            if wk is not None and len(wk) >= 3:
+                dfz = abs(float(wk[2]) - fz0)
+                if dfz > self.guarded_fz_n:
+                    # Unexpected force contact: back off +12 mm straight up and abort descent (do NOT close!).
+                    self._safe_move_l(
+                        [grasp_xyz[0], grasp_xyz[1], z_k + 0.012],
+                        quat,
+                        stop_event,
+                        speed=self.guarded_speed_m_s,
+                        check_walls=check_walls,
+                        opening_mm=opening_mm,
+                        color=color,
+                        monotonic_z_dir="up",
+                        label="guarded contact backoff",
+                        should_stop=should_stop,
+                    )
+                    return (
+                        False,
+                        f"descent contact detected (|dfz|={dfz:.1f} N > {self.guarded_fz_n:g} N) at z={z_k:.4f} m; "
+                        "backed off +12 mm without closing gripper",
+                    )
+        return True, "ok"
 
     def run_stage1(
         self,
@@ -1143,6 +5127,7 @@ class FallbackPolicyRunner:
         t0 = time.monotonic()
         self._target_xyz = None
         self._target_candidate = None
+        self._target_short_yaw_rad = None
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
         calib_err = self._require_live_calibration()
@@ -1154,12 +5139,18 @@ class FallbackPolicyRunner:
             # Refuse to run without an explicit source_above pose (never silently use home!).
             if not self.dry_run_motions:
                 load_pose(self.source_pose)
+                if self.cell is not None:
+                    w3_err = self.check_wrist3_cable_guard(self.cell.state())
+                    if w3_err:
+                        return StageResult(
+                            ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                        )
             self._move_pose(self.source_pose, stop_event=stop_event)
             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                 return StageResult(ok=False, reason="stopped before scan", error_kind="stopped",
                                    elapsed_s=time.monotonic() - t0)
 
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
+            self._command_gripper_mm(self.preopen_actual_mm(), stop_event=stop_event)
             bgr, _, st = self.capture_settled_cam2(stop_event)
             if bgr is None:
                 return StageResult(ok=False, reason="failed to decode cam2 survey image", elapsed_s=time.monotonic() - t0)
@@ -1168,27 +5159,78 @@ class FallbackPolicyRunner:
             raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
             # Restrict detections strictly to hits inside source_bin + wall clearance BEFORE tracking prev_detections
             # (so blocks placed in the kit/reject bin can NEVER count as 'newly appeared' on the next survey!).
-            in_bin: list[tuple[BlockDetection, np.ndarray]] = []
+            cur_w3 = (
+                float(st["position"][5])
+                if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+                else None
+            )
+            in_bin: list[tuple[BlockDetection, np.ndarray, float | None]] = []
+            all_bin_xy: list[tuple[float, float]] = []
+            sb = self.floor.source_bin
+            rim_pref_xy = self._last_rim_flip_xy
             for cand in raw_dets:
                 proj = self.calib.pixel_to_plane_base(
                     cand.u, cand.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
                 )
                 if proj is None or not self.workspace.contains(proj):
                     continue
-                grasp_z_cand = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-                wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), grasp_z_cand,
-                                                           quat=st["tcp_pose"][3:7])
+                px_f, py_f = float(proj[0]), float(proj[1])
+                if sb is None or sb.contains(px_f, py_f):
+                    all_bin_xy.append((px_f, py_f))
+                axes = self._block_axes_base_xy(cand, w, h, st["tcp_pose"])
+                if axes is not None and not axes[3]:
+                    continue  # reject merged multi-block cluster (> 75 mm long or > 58 mm short)
+                cand_short_yaw = axes[0] if axes is not None else None
+                cand_w_mm = self.grasp_width_mm_for_color(cand.color)
+                cand_open_mm = self.preopen_actual_mm(cand.color)
+                grasp_z_cand = self.safe_grasp_z_m(px_f, py_f, width_mm=cand_w_mm)
+                _, wall_ok, _ = self.select_grasp_quat(
+                    px_f, py_f, grasp_z_cand,
+                    st["tcp_pose"][3:7],
+                    opening_mm=cand_open_mm,
+                    color=cand.color,
+                    block_angle_deg=cand.angle_deg,
+                    block_short_yaw_rad=cand_short_yaw,
+                    current_wrist3_rad=cur_w3,
+                )
                 if not wall_ok:
                     continue
-                in_bin.append((cand, proj))
+                if rim_pref_xy is not None and math.hypot(px_f - rim_pref_xy[0], py_f - rim_pref_xy[1]) <= RIM_FLIP_PREFER_RADIUS_M:
+                    cand = BlockDetection(
+                        color=cand.color,
+                        u=cand.u,
+                        v=cand.v,
+                        area_px=cand.area_px,
+                        angle_deg=cand.angle_deg,
+                        bbox=cand.bbox,
+                        newly_appeared=True,
+                        face_hint=cand.face_hint,
+                        box_corners_px=cand.box_corners_px,
+                    )
+                in_bin.append((cand, proj, cand_short_yaw))
 
-            in_bin_dets = [pair[0] for pair in in_bin]
+            self._last_survey_blocks = all_bin_xy
+            in_bin_dets = [item[0] for item in in_bin]
             ranked = rank_candidates(
                 in_bin_dets,
                 needed_colors=needed_colors,
                 image_size=(w, h),
                 prev_detections=self._prev_detections,
             )
+            if rim_pref_xy is not None and len(ranked) > 1:
+                needed_set = set(needed_colors)
+                proj_by_key = {(c.u, c.v, c.color): p for c, p, _ in in_bin}
+
+                def _rim_sort_key(d: BlockDetection) -> tuple[int, int, float]:
+                    p = proj_by_key.get((d.u, d.v, d.color))
+                    if p is None:
+                        return (1, 1, float("inf"))
+                    dist = math.hypot(float(p[0]) - rim_pref_xy[0], float(p[1]) - rim_pref_xy[1])
+                    if dist <= RIM_FLIP_PREFER_RADIUS_M:
+                        return (0, 0 if (not needed_set or d.color in needed_set) else 1, dist)
+                    return (1, 0, 0.0)
+
+                ranked = sorted(ranked, key=_rim_sort_key)
             self._prev_detections = in_bin_dets
             if not ranked:
                 return StageResult(
@@ -1199,24 +5241,39 @@ class FallbackPolicyRunner:
                 )
 
             chosen = ranked[0]
-            # Recover exact projected XYZ for chosen candidate
-            hit = next(
-                proj for cand, proj in in_bin if cand.u == chosen.u and cand.v == chosen.v and cand.color == chosen.color
+            # Recover exact projected XYZ and 3D short-axis yaw for chosen candidate
+            hit, chosen_short_yaw = next(
+                (proj, syaw)
+                for cand, proj, syaw in in_bin
+                if cand.u == chosen.u and cand.v == chosen.v and cand.color == chosen.color
             )
             self._target_candidate = chosen
+            self._target_short_yaw_rad = chosen_short_yaw
+            if rim_pref_xy is not None:
+                self._last_rim_flip_xy = None
 
             # Move to hover with cam2 centered over the candidate (higher near a wall: hover_xyz)
-            hover_xyz = self.hover_xyz(hit, st["tcp_pose"])
-            self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event)
+            chosen_w_mm = self.grasp_width_mm_for_color(chosen.color)
+            chosen_open_mm = self.preopen_actual_mm(chosen.color)
+            hover_xyz = self.hover_xyz(hit, st["tcp_pose"], opening_mm=chosen_open_mm)
+            self._safe_move_l(hover_xyz, list(st["tcp_pose"][3:]), stop_event, opening_mm=chosen_open_mm, label="hover")
 
             # PLAN.md §2.2 item 5: re-centre at hover — same colour ONLY + strict max XY jump (<= 30 mm) so we
-            # never jump onto a neighbouring block!
+            # never jump onto a neighbouring block; fail CLOSED if the close-up block fails merged/wall checks!
             bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
-            if bgr_h is not None and not stop_event.is_set() and not self._estop_latched.is_set():
+            if (
+                bgr_h is not None
+                and isinstance(st_h.get("tcp_pose"), (list, tuple, np.ndarray))
+                and not stop_event.is_set()
+                and not self._estop_latched.is_set()
+            ):
                 dets_h = detect_blocks(bgr_h, calib=self.calib)
                 same_color = [d for d in dets_h if d.color == chosen.color]
                 best_refined: np.ndarray | None = None
+                best_det_h: BlockDetection | None = None
+                best_yaw_h: float | None = None
                 best_dist = float("inf")
+                rejected_in_range_reason: str | None = None
                 for det in same_color:
                     refined = self.calib.pixel_to_plane_base(
                         det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
@@ -1224,17 +5281,58 @@ class FallbackPolicyRunner:
                     )
                     if refined is None or not self.workspace.contains(refined):
                         continue
-                    ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]))
-                    ref_wall_ok, _ = self.check_bin_wall_clearance(float(refined[0]), float(refined[1]), ref_z,
-                                                                   quat=st_h["tcp_pose"][3:7])
-                    if not ref_wall_ok:
-                        continue
                     dist_xy = math.hypot(float(refined[0]) - float(hit[0]), float(refined[1]) - float(hit[1]))
-                    if dist_xy <= self.max_hover_redetect_jump_m and dist_xy < best_dist:
+                    if dist_xy > self.max_hover_redetect_jump_m:
+                        continue
+                    axes_h = self._block_axes_base_xy(det, bgr_h.shape[1], bgr_h.shape[0], st_h["tcp_pose"])
+                    if axes_h is not None and not axes_h[3]:
+                        rejected_in_range_reason = (
+                            f"merged close-up footprint ({axes_h[1] * 1000:.0f}x{axes_h[2] * 1000:.0f} mm)"
+                        )
+                        continue
+                    det_short_yaw = axes_h[0] if axes_h is not None else None
+                    cur_w3_h = (
+                        float(st_h["position"][5])
+                        if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
+                        else None
+                    )
+                    ref_z = self.safe_grasp_z_m(float(refined[0]), float(refined[1]), width_mm=chosen_w_mm)
+                    _, ref_wall_ok, ref_wall_reason = self.select_grasp_quat(
+                        float(refined[0]), float(refined[1]), ref_z,
+                        st_h["tcp_pose"][3:7],
+                        opening_mm=chosen_open_mm,
+                        color=det.color,
+                        block_angle_deg=det.angle_deg,
+                        block_short_yaw_rad=det_short_yaw,
+                        current_wrist3_rad=cur_w3_h,
+                    )
+                    if not ref_wall_ok:
+                        rejected_in_range_reason = ref_wall_reason or "close-up yaw wall clearance refused"
+                        continue
+                    if dist_xy < best_dist:
                         best_dist = dist_xy
                         best_refined = refined
+                        best_det_h = det
+                        best_yaw_h = det_short_yaw
                 if best_refined is not None:
                     hit = best_refined
+                    if best_det_h is not None:
+                        self._target_candidate = best_det_h
+                    if best_yaw_h is not None:
+                        self._target_short_yaw_rad = best_yaw_h
+                elif rejected_in_range_reason is not None:
+                    self._target_xyz = None
+                    self._target_candidate = None
+                    self._target_short_yaw_rad = None
+                    if not self.dry_run_motions:
+                        self.lift_straight_up(self._effective_transit_z_m(), stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason=f"hover re-detection refused target: {rejected_in_range_reason}",
+                        error_kind="wall_clearance",
+                        steps=2,
+                        elapsed_s=time.monotonic() - t0,
+                    )
             self._target_xyz = hit
             return StageResult(
                 ok=True,
@@ -1282,6 +5380,8 @@ class FallbackPolicyRunner:
             else (float(st_h["tcp_pose"][0]), float(st_h["tcp_pose"][1]))
         )
         best: np.ndarray | None = None
+        best_det: BlockDetection | None = None
+        best_yaw: float | None = None
         best_dist = float("inf")
         for det in dets_h:
             proj = self.calib.pixel_to_plane_base(
@@ -1290,15 +5390,719 @@ class FallbackPolicyRunner:
             )
             if proj is None or not self.workspace.contains(proj):
                 continue
-            gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]))
-            wall_ok, _ = self.check_bin_wall_clearance(float(proj[0]), float(proj[1]), gz, quat=st_h["tcp_pose"][3:7])
+            axes_acq = self._block_axes_base_xy(det, bgr_h.shape[1], bgr_h.shape[0], st_h["tcp_pose"])
+            if axes_acq is not None and not axes_acq[3]:
+                continue
+            det_short_yaw = axes_acq[0] if axes_acq is not None else None
+            cur_w3_acq = (
+                float(st_h["position"][5])
+                if isinstance(st_h.get("position"), (list, tuple, np.ndarray)) and len(st_h["position"]) >= 6
+                else None
+            )
+            det_w_mm = self.grasp_width_mm_for_color(det.color)
+            det_open_mm = self.preopen_actual_mm(det.color)
+            gz = self.safe_grasp_z_m(float(proj[0]), float(proj[1]), width_mm=det_w_mm)
+            _, wall_ok, _ = self.select_grasp_quat(
+                float(proj[0]), float(proj[1]), gz,
+                st_h["tcp_pose"][3:7],
+                opening_mm=det_open_mm,
+                color=det.color,
+                block_angle_deg=det.angle_deg,
+                block_short_yaw_rad=det_short_yaw,
+                current_wrist3_rad=cur_w3_acq,
+            )
             if not wall_ok:
                 continue
             dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
             if dist <= max_offset_m and dist < best_dist:
                 best_dist = dist
                 best = proj
+                best_det = det
+                best_yaw = det_short_yaw
+        if best is not None:
+            self._target_candidate = best_det
+            self._target_short_yaw_rad = best_yaw
         return best
+
+    def _acquire_staging_target(
+        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.14
+    ) -> np.ndarray | None:
+        """Locate the flipped block on the staging pad top plane `z = pad_top_z` (never bin_floor_z).
+
+        On a raised staging platform (> 2 cm), strictly restricts cam2 detections to the platform top footprint
+        (covering >= 10 cm toward the base where the block tumbles!) and never blindly falls back to the old
+        release pose when cam2 returns a clear frame with no block on the platform. On a flat orange staging pad
+        (H = 0), searches within `max_offset_m` (default 0.14 m) of `pad_xy` while ignoring any detections inside
+        `source_bin`.
+        """
+        if self.cell is None:
+            return None
+        pad_z = self.staging_pad_z_m()
+        st = self.cell.state()
+        tcp = st.get("tcp_pose")
+        if not tcp or len(tcp) < 7:
+            return None
+        raised = self._has_raised_platform()
+        eff_max_offset = float(max_offset_m)
+        if not raised and self._last_flip_pad_kind == "none":
+            eff_max_offset = max(eff_max_offset, 0.18)
+        if raised and self.staging_platform is not None:
+            eff_max_offset = max(
+                eff_max_offset,
+                math.hypot(self.staging_platform.near_extent_m, self.staging_platform.half_width_m) + 0.02,
+            )
+        has_cam = hasattr(self.cell, "image") or "cam2" in self.cam_cells
+        got_valid_frame = False
+        sb = self.floor.source_bin
+        if has_cam:
+            try:
+                bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
+            except Exception:
+                bgr_h, st_h = None, st
+            if bgr_h is not None and "tcp_pose" in st_h:
+                got_valid_frame = True
+                dets_h = detect_blocks(bgr_h, calib=self.calib)
+                if expected_color:
+                    filtered = [d for d in dets_h if d.color == expected_color]
+                    if filtered:
+                        dets_h = filtered
+                pad_rx, pad_ry = self.staging_pad_release_xy(st_h["tcp_pose"])
+                ref_xy = (pad_rx, pad_ry)
+                avoid_pt = self._resolve_flip_avoid_xy(pad_rx, pad_ry)
+                best: np.ndarray | None = None
+                best_dist = float("inf")
+                for det in dets_h:
+                    proj = self.calib.pixel_to_plane_base(
+                        det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
+                        st_h["tcp_pose"], plane_z_m=pad_z, z_offset_m=self.h_c_m,
+                    )
+                    if proj is None or not self.workspace.contains(proj):
+                        continue
+                    if sb is not None and sb.contains(float(proj[0]), float(proj[1])):
+                        continue
+                    if avoid_pt is not None and math.hypot(float(proj[0]) - avoid_pt[0], float(proj[1]) - avoid_pt[1]) < PUSH_OVER_REJECT_CLEARANCE_M:
+                        continue
+                    if raised and self.staging_platform is not None:
+                        if not self.staging_platform.contains_xy(float(proj[0]), float(proj[1]), margin_m=-0.01):
+                            continue
+                    dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
+                    if dist <= eff_max_offset and dist < best_dist:
+                        best_dist = dist
+                        best = proj
+                if best is not None:
+                    self._staging_target_xyz = best
+                    return best
+        # Fail closed on a live raised platform when cam2 returned a valid frame showing NO block on the pad top
+        # (never reuse a stale _staging_target_xyz from an earlier flip attempt!).
+        if raised and got_valid_frame and not self.dry_run_motions:
+            self._staging_target_xyz = None
+            return None
+        if self._staging_target_xyz is not None and self.workspace.contains(self._staging_target_xyz):
+            return self._staging_target_xyz
+        pad_rx, pad_ry = self.staging_pad_release_xy(tcp)
+        center = np.array([pad_rx, pad_ry, pad_z + self.h_c_m], dtype=np.float64)
+        return center if self.workspace.contains(center) else None
+
+    def prepare_post_flip_inspection(
+        self,
+        stop_event: threading.Event,
+        expected_color: str | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Position cam2 over the flipped block at the exact inspection hover distance (`pad_top_z + inspect_height_m`,
+        ~26 cm camera-to-block), re-survey on the staging pad plane `z = pad_top_z` (both flat orange pad and opt-in
+        raised platform), and re-centre over the tumbled block before `hold_and_inspect()` and staging re-pick."""
+        # Always clear any prior flip attempt's staging target before starting a fresh post-flip survey!
+        self._staging_target_xyz = None
+        if self.cell is None:
+            return {"moved": False, "target_xyz": None, "reason": "no cell connected"}
+        self._check_not_stopped(stop_event)
+        if should_stop is not None and bool(should_stop()):
+            raise RuntimeError("stopped by operator")
+        st = self.cell.state()
+        tcp = st.get("tcp_pose")
+        if not tcp or len(tcp) < 7:
+            return {"moved": False, "target_xyz": None, "reason": "missing tcp_pose"}
+        quat = [float(v) for v in tcp[3:7]]
+
+        # 1. Move to post-flip hover over pad centre at pad_top_z + inspect_height_m (~26-28 cm cam-to-block)
+        pad_hover = self.staging_hover_xyz(tcp)
+        self._safe_move_l(
+            pad_hover,
+            quat,
+            stop_event,
+            check_walls=False,
+            label="post-flip staging hover",
+            should_stop=should_stop,
+        )
+
+        # 2. Re-survey the staging pad plane z = pad_top_z (restricted to platform footprint when raised)
+        hit = self._acquire_staging_target(stop_event, expected_color=expected_color)
+        if hit is None:
+            return {"moved": True, "target_xyz": None, "hover_xyz": pad_hover, "reason": "no block detected on staging pad"}
+
+        # 3. Re-centre cam2 directly over the tumbled block on the staging pad plane (if shifted > 8 mm)
+        self._staging_target_xyz = hit
+        st2 = self.cell.state()
+        tcp2 = st2.get("tcp_pose") or tcp
+        refined_hover = self.hover_xyz(hit, tcp2, check_bin_walls=False)
+        if math.hypot(refined_hover[0] - pad_hover[0], refined_hover[1] - pad_hover[1]) > 0.008:
+            self._safe_move_l(
+                refined_hover,
+                [float(v) for v in tcp2[3:7]],
+                stop_event,
+                check_walls=False,
+                label="post-flip re-centre hover",
+                should_stop=should_stop,
+            )
+            return {
+                "moved": True,
+                "target_xyz": [float(v) for v in hit],
+                "hover_xyz": refined_hover,
+                "reason": "re-centred over tumbled block on staging pad",
+            }
+        return {
+            "moved": True,
+            "target_xyz": [float(v) for v in hit],
+            "hover_xyz": pad_hover,
+            "reason": "block detected on staging pad",
+        }
+
+    def _open_gripper_for_release(
+        self,
+        preopen_mm: float,
+        stop_event: threading.Event | None = None,
+    ) -> float | None:
+        """Open gripper to calibrated `preopen_mm` (when width_map is loaded) or `gripper_open()` (uncalibrated)."""
+        if self.gripper_calib.has_width_map:
+            self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+            if self.dry_run_motions:
+                return self.gripper_calib.reading_m_for_actual_mm(preopen_mm)
+            gs_o = self.cell.gripper_state()
+            return gs_o.get("width") if isinstance(gs_o, dict) else None
+        if self.dry_run_motions:
+            self._planned_motions.append("dry-run: gripper_open()")
+            return self.gripper_calib.open_width_m
+        self.cell.gripper_open()
+        gs_o = self.cell.gripper_state()
+        return gs_o.get("width") if isinstance(gs_o, dict) else None
+
+    def pick_from_staging_and_place(
+        self,
+        decision: RouteDecision,
+        stop_event: threading.Event,
+        prompt: str = "",
+        expected_color: str | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> StageResult:
+        """Grasp a flipped block from the staging pad and route it to kit_above / reject_above (or retry flip)."""
+        return self.run_stage2(
+            prompt or f"pick flipped block from staging pad -> {decision.value}",
+            decision,
+            stop_event,
+            expected_color=expected_color,
+            from_staging=True,
+            should_stop=should_stop,
+        )
+
+    def grasp_and_lift_from_bin(
+        self,
+        stop_event: threading.Event,
+        *,
+        expected_color: str | None = None,
+        needed_colors: Sequence[str] | None = None,
+        target_xyz: Sequence[float] | None = None,
+        survey_if_needed: bool = True,
+        from_staging: bool = False,
+        verify_grasp: bool = True,
+        prompt: str = "",
+        should_stop: Callable[[], bool] | None = None,
+    ) -> StageResult:
+        """Grasp-only step inheriting PR #34's 4-corner hover yaw, level grasp, guarded contact backoff,
+        and 2-checkpoint grasp verification (`close` + `+3 cm` test lift) + transit lift, NO placement.
+
+        Designed so callers (e.g. `run_stage2`, `flip_bench.py`, or standalone scripts) can chain
+        `grasp_and_lift_from_bin()` directly into `rim_ledge_flip_held_block()` or placement.
+        """
+        t0 = time.monotonic()
+        self._last_grasp_checkpoints = None
+        self._last_grasp_tcp_z_m = None
+        self._last_grasp_floor_z_m = None
+
+        def _stopped() -> bool:
+            return (
+                self._estop_latched.is_set()
+                or self._soft_stopped.is_set()
+                or stop_event.is_set()
+                or (should_stop is not None and bool(should_stop()))
+            )
+
+        def _fmt_w(w_val: float | None, ok_flag: bool) -> str:
+            tag = "ok" if ok_flag else "FAIL"
+            return f"{w_val * 1000:.1f}mm({tag})" if w_val is not None else f"None({tag})"
+
+        if self._estop_latched.is_set():
+            return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
+        if _stopped():
+            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+        if from_staging:
+            plat_err = self._require_staging_platform_calibration()
+            if plat_err:
+                return StageResult(ok=False, reason=plat_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+
+        transit_z = self._effective_transit_z_m()
+        try:
+            # Optional survey first if caller asked for standalone survey-and-grasp with no target set yet.
+            if target_xyz is None and not from_staging and self._target_xyz is None and survey_if_needed:
+                cols = (
+                    (expected_color,)
+                    if expected_color
+                    else (tuple(needed_colors) if needed_colors else ("beige", "black", "blue"))
+                )
+                s1_prompt = prompt or f"approach and inspect the {expected_color or 'terminal'} block"
+                s1_res = self.run_stage1(s1_prompt, stop_event, needed_colors=cols)
+                if not s1_res.ok:
+                    return s1_res
+
+            if _stopped():
+                return StageResult(
+                    ok=False, reason="stopped before grasp", error_kind="stopped", elapsed_s=time.monotonic() - t0
+                )
+            self._check_not_stopped(stop_event)
+
+            # Defense-in-depth (PR #34 HIGH #7): verify arm ready, wrist_3 guard, and hover tilt <= 10 deg
+            # BEFORE acquiring or descending so a tilted hover fails closed cleanly with straight-up lift!
+            st: dict[str, Any] = self.cell.state() if self.cell is not None else {}
+            if not self.dry_run_motions and st.get("mode") != "ready":
+                err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
+                return StageResult(
+                    ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind, elapsed_s=time.monotonic() - t0
+                )
+            if not self.dry_run_motions:
+                w3_err = self.check_wrist3_cable_guard(st)
+                if w3_err:
+                    return StageResult(
+                        ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                    )
+            tcp_now = st.get("tcp_pose")
+            if isinstance(tcp_now, (list, tuple, np.ndarray)) and len(tcp_now) >= 7:
+                R_now = quat_xyzw_to_rotmat(*[float(v) for v in tcp_now[3:7]])
+                cur_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_now[2, 2])))))
+                if cur_tilt_deg > self.MAX_WALL_TILT_DEG:
+                    if not self.dry_run_motions:
+                        self.lift_straight_up(transit_z, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason=(
+                            f"refused stage 2: hover pose tilted {cur_tilt_deg:.1f} deg from straight down "
+                            f"(max {self.MAX_WALL_TILT_DEG:g} deg)"
+                        ),
+                        error_kind="tilted_hover",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
+            acquired_fresh = False
+            if target_xyz is not None:
+                arr = np.asarray([_finite_float(v, "target_xyz") for v in target_xyz[:3]], dtype=np.float64)
+                if arr.shape != (3,) or not self.workspace.contains(arr):
+                    return StageResult(
+                        ok=False,
+                        reason=f"target_xyz {[round(float(v), 4) for v in arr]} outside safe workspace",
+                        error_kind="no_target",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                hit: np.ndarray | None = arr
+                acquired_fresh = True
+            elif from_staging:
+                hit = self._acquire_staging_target(stop_event, expected_color=expected_color)
+                acquired_fresh = True
+                if hit is None:
+                    self.lift_straight_up(0.25, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason="no valid target under staging_above inside workspace for staging re-pick",
+                        error_kind="no_target",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+            else:
+                hit = self._target_xyz
+                if hit is None:
+                    # Learned Stage 1 + Scripted Stage 2: acquire fresh target directly under hover
+                    hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+                    acquired_fresh = True
+                    if hit is None:
+                        self.lift_straight_up(0.25, stop_event=stop_event)
+                        return StageResult(
+                            ok=False,
+                            reason="no fresh target under hover inside source_bin for scripted stage 2",
+                            error_kind="no_target",
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    st = self.cell.state() if self.cell is not None else st
+
+            self._check_not_stopped(stop_event)
+            quat = list(st["tcp_pose"][3:])
+            cur_w3_s2 = (
+                float(st["position"][5])
+                if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+                else None
+            )
+
+            target_color = expected_color or (self._target_candidate.color if self._target_candidate is not None else None)
+            grasp_w_mm = self.grasp_width_mm_for_color(target_color)
+            preopen_mm = self.preopen_actual_mm(target_color)
+            target_short_yaw = self._target_short_yaw_rad
+
+            # Fresh pre-descent close-up re-detection when hovering with cam2 over source_bin (refines XY + 3D 4-corner yaw).
+            cam2_cell = self.cam_cells.get("cam2", self.cell)
+            if (
+                not from_staging
+                and not acquired_fresh
+                and not self.dry_run_motions
+                and cam2_cell is not None
+                and callable(getattr(cam2_cell, "image", None))
+            ):
+                try:
+                    bgr_pre, _, st_pre = self.capture_settled_cam2(stop_event, retries=1)
+                except Exception:
+                    bgr_pre, st_pre = None, {}
+                if bgr_pre is not None and isinstance(st_pre.get("tcp_pose"), (list, tuple, np.ndarray)):
+                    dets_pre = detect_blocks(bgr_pre, calib=self.calib)
+                    if target_color:
+                        dets_pre = [d for d in dets_pre if d.color == target_color]
+                    best_pre_hit: np.ndarray | None = None
+                    best_pre_yaw: float | None = None
+                    best_pre_det: BlockDetection | None = None
+                    best_pre_dist = float("inf")
+                    rejected_pre_reason: str | None = None
+                    pre_w3 = (
+                        float(st_pre["position"][5])
+                        if isinstance(st_pre.get("position"), (list, tuple, np.ndarray)) and len(st_pre["position"]) >= 6
+                        else cur_w3_s2
+                    )
+                    for det_p in dets_pre:
+                        proj_p = self.calib.pixel_to_plane_base(
+                            det_p.u, det_p.v, bgr_pre.shape[1], bgr_pre.shape[0],
+                            st_pre["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m,
+                        )
+                        if proj_p is None or not self.workspace.contains(proj_p):
+                            continue
+                        d_xy = math.hypot(float(proj_p[0]) - float(hit[0]), float(proj_p[1]) - float(hit[1]))
+                        if d_xy > self.max_hover_redetect_jump_m:
+                            continue
+                        axes_p = self._block_axes_base_xy(det_p, bgr_pre.shape[1], bgr_pre.shape[0], st_pre["tcp_pose"])
+                        if axes_p is not None and not axes_p[3]:
+                            rejected_pre_reason = (
+                                f"merged close-up footprint ({axes_p[1] * 1000:.0f}x{axes_p[2] * 1000:.0f} mm)"
+                            )
+                            continue
+                        syaw_p = axes_p[0] if axes_p is not None else None
+                        gz_p = self.safe_grasp_z_m(float(proj_p[0]), float(proj_p[1]), width_mm=grasp_w_mm)
+                        _, ok_p, reason_p = self.select_grasp_quat(
+                            float(proj_p[0]), float(proj_p[1]), gz_p,
+                            st_pre["tcp_pose"][3:7],
+                            opening_mm=preopen_mm,
+                            color=det_p.color,
+                            block_angle_deg=det_p.angle_deg,
+                            block_short_yaw_rad=syaw_p,
+                            current_wrist3_rad=pre_w3,
+                        )
+                        if not ok_p:
+                            rejected_pre_reason = reason_p or "close-up yaw wall clearance refused"
+                            continue
+                        if d_xy < best_pre_dist:
+                            best_pre_dist = d_xy
+                            best_pre_hit = proj_p
+                            best_pre_yaw = syaw_p
+                            best_pre_det = det_p
+                    if best_pre_hit is not None:
+                        hit = best_pre_hit
+                        if best_pre_det is not None:
+                            self._target_candidate = best_pre_det
+                        if best_pre_yaw is not None:
+                            target_short_yaw = best_pre_yaw
+                            self._target_short_yaw_rad = best_pre_yaw
+                    elif rejected_pre_reason is not None:
+                        self.lift_straight_up(transit_z, stop_event=stop_event)
+                        return StageResult(
+                            ok=False,
+                            reason=f"pre-descent hover re-detection refused target: {rejected_pre_reason}",
+                            error_kind="wall_clearance",
+                            elapsed_s=time.monotonic() - t0,
+                        )
+
+            pick_check_walls = not from_staging
+            grasp_z = (
+                self.safe_staging_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
+                if from_staging
+                else self.safe_grasp_z_m(float(hit[0]), float(hit[1]), width_mm=grasp_w_mm)
+            )
+            above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
+            grasp = [float(hit[0]), float(hit[1]), grasp_z]
+            test_lift_z = min(transit_z, float(grasp[2]) + 0.030)
+            lift = [float(hit[0]), float(hit[1]), transit_z]
+            self._last_grasp_hit_xy = (float(hit[0]), float(hit[1]))
+
+            if from_staging:
+                grasp_quat = quat
+            else:
+                # Pure level straight-down grasp orientation (tilt=0 deg), strictly block-aligned when 3D yaw is known.
+                block_angle = self._target_candidate.angle_deg if self._target_candidate is not None else None
+                grasp_quat, wall_ok, wall_reason = self.select_grasp_quat(
+                    float(hit[0]),
+                    float(hit[1]),
+                    grasp_z,
+                    quat,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    block_angle_deg=block_angle,
+                    block_short_yaw_rad=target_short_yaw,
+                    current_wrist3_rad=cur_w3_s2,
+                )
+                if not wall_ok:
+                    if not self.dry_run_motions:
+                        self.lift_straight_up(transit_z, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason=f"grasp orientation refused: {wall_reason}",
+                        error_kind="wall_clearance",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
+            # Pre-open to flat block width + preopen_margin_mm via calibrated width map (§6),
+            # and strictly verify the gripper actually opened BEFORE descending!
+            preopen_ok, preopen_w_m, preopen_note = self._command_gripper_mm(
+                preopen_mm, stop_event=stop_event, verify_open_tol_mm=PREOPEN_VERIFY_TOL_MM
+            )
+            if not preopen_ok:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"refused descent: {preopen_note}",
+                    error_kind="gripper_preopen_failed",
+                    last_gripper_width_m=preopen_w_m,
+                    elapsed_s=time.monotonic() - t0,
+                )
+            if _stopped():
+                return StageResult(
+                    ok=False, reason="stopped before approach", error_kind="stopped", elapsed_s=time.monotonic() - t0
+                )
+            self._safe_move_l(
+                above,
+                grasp_quat,
+                stop_event,
+                check_walls=pick_check_walls,
+                opening_mm=preopen_mm,
+                color=target_color,
+                label="approach",
+                should_stop=should_stop,
+            )
+            if _stopped():
+                return StageResult(
+                    ok=False, reason="stopped before descent", error_kind="stopped", elapsed_s=time.monotonic() - t0
+                )
+            desc_ok, desc_reason = self._guarded_descend(
+                grasp,
+                grasp_quat,
+                stop_event,
+                opening_mm=preopen_mm,
+                color=target_color,
+                check_walls=pick_check_walls,
+                should_stop=should_stop,
+            )
+            if not desc_ok:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=desc_reason,
+                    error_kind="descent_contact",
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if _stopped():
+                return StageResult(
+                    ok=False, reason="stopped before close", error_kind="stopped", elapsed_s=time.monotonic() - t0
+                )
+            self._check_not_stopped(stop_event)
+            close_stop_mm = self.close_stop_actual_mm(target_color, width_mm=grasp_w_mm)
+            close_cmd_m = self.close_stop_command_m(target_color, width_mm=grasp_w_mm)
+            if self.dry_run_motions:
+                self._planned_motions.append(
+                    f"dry-run: gripper_move(close={close_cmd_m:.4f} m <- {close_stop_mm:.1f} mm, force={self.gripper_force_n})"
+                )
+                w_close: float | None = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
+                ok_a, note_a = True, "dry-run ok"
+                measured_grasp_tcp_z: float | None = float(grasp_z)
+            else:
+                self.cell.gripper_move(close_cmd_m, self.gripper_force_n)
+                gs_a = self.cell.gripper_state()
+                w_close = gs_a.get("width") if isinstance(gs_a, dict) else None
+                ok_a, note_a = self.check_grasp_width(w_close, color=target_color)
+                st_close = self.cell.state()
+                tcp_close = st_close.get("tcp_pose") if isinstance(st_close, dict) else None
+                measured_grasp_tcp_z = (
+                    float(tcp_close[2])
+                    if isinstance(tcp_close, (list, tuple, np.ndarray))
+                    and len(tcp_close) >= 3
+                    and math.isfinite(float(tcp_close[2]))
+                    else None
+                )
+
+            # #132.2: Refuse fail-closed if actual grasp TCP z deviates > 10 mm from planned grasp_z!
+            if (
+                not self.dry_run_motions
+                and measured_grasp_tcp_z is not None
+                and abs(measured_grasp_tcp_z - float(grasp_z)) > 0.010
+            ):
+                self._open_gripper_for_release(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=(
+                        f"refused grasp: measured grasp_tcp_z={measured_grasp_tcp_z:.4f} m differs from "
+                        f"planned grasp_z={float(grasp_z):.4f} m by "
+                        f"{(measured_grasp_tcp_z - float(grasp_z)) * 1000:+.1f} mm (> 10 mm)"
+                    ),
+                    error_kind="grasp_z_mismatch",
+                    min_gripper_width_m=w_close,
+                    last_gripper_width_m=w_close,
+                    steps=4,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            grasp_floor_z = (
+                max(self.staging_pad_z_m(), self.floor_under_m(float(hit[0]), float(hit[1])))
+                if from_staging
+                else self.floor.z_at(float(hit[0]), float(hit[1]))
+            )
+            self._last_grasp_tcp_z_m = measured_grasp_tcp_z
+            self._last_grasp_floor_z_m = float(grasp_floor_z)
+
+            ckpt_a = f"close={_fmt_w(w_close, ok_a)}"
+            # Step A verification: BEFORE lifting out of bin or transiting!
+            if verify_grasp and not ok_a:
+                self._open_gripper_for_release(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"missed grasp after close: {ckpt_a} ({note_a})",
+                    error_kind="missed_grasp",
+                    min_gripper_width_m=w_close,
+                    last_gripper_width_m=w_close,
+                    steps=4,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Credit calibrated post-close tip rise so monotonic straight-up lifts clear FK safely.
+            lift_tip_rise: float | None = None
+            lift_tip_floor: float | None = None
+            if self.gripper_calib.has_width_map:
+                if w_close is not None and math.isfinite(float(w_close)):
+                    actual_held_mm = self.gripper_calib.actual_mm_for_reading_m(float(w_close))
+                else:
+                    actual_held_mm = close_stop_mm
+                lift_tip_rise = min(0.013, max(0.0, self.gripper_calib.delta_m(actual_held_mm)))
+                if lift_tip_rise > 0.0:
+                    lift_tip_floor = MIN_CLOSE_STOP_FLOOR_CLEARANCE_M
+
+            if _stopped():
+                return StageResult(
+                    ok=False,
+                    reason="stopped before lift",
+                    error_kind="stopped",
+                    min_gripper_width_m=w_close,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Step B: explicit initial +3 cm straight-up test lift & live grasp verification BEFORE full transit!
+            self._safe_move_l(
+                [float(grasp[0]), float(grasp[1]), test_lift_z],
+                grasp_quat,
+                stop_event,
+                check_walls=pick_check_walls,
+                opening_mm=preopen_mm,
+                color=target_color,
+                monotonic_z_dir="up",
+                label="post-grasp +3cm test lift",
+                gripper_tip_rise_m=lift_tip_rise,
+                min_fingertip_floor_m=lift_tip_floor,
+                should_stop=should_stop,
+            )
+            if self.dry_run_motions:
+                w_lift3: float | None = w_close
+                ok_b, note_b = True, "dry-run ok"
+            else:
+                gs_b = self.cell.gripper_state()
+                w_lift3 = gs_b.get("width") if isinstance(gs_b, dict) else None
+                ok_b, note_b = self.check_grasp_width(w_lift3, color=target_color)
+
+            ckpt_b = f"lift3cm={_fmt_w(w_lift3, ok_b)}"
+            if verify_grasp and not ok_b:
+                self._open_gripper_for_release(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"dropped block on +3cm test lift: {ckpt_a}, {ckpt_b} ({note_b})",
+                    error_kind="dropped_on_lift",
+                    min_gripper_width_m=w_lift3,
+                    last_gripper_width_m=w_lift3,
+                    steps=5,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if _stopped():
+                return StageResult(
+                    ok=False,
+                    reason="stopped before transit lift",
+                    error_kind="stopped",
+                    min_gripper_width_m=w_close,
+                    last_gripper_width_m=w_lift3,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Finish lifting clear above bin rim before sideways transit (§6)
+            if test_lift_z < transit_z - 1e-4:
+                self._safe_move_l(
+                    lift,
+                    grasp_quat,
+                    stop_event,
+                    check_walls=pick_check_walls,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    monotonic_z_dir="up",
+                    label="post-grasp lift",
+                    gripper_tip_rise_m=lift_tip_rise,
+                    min_fingertip_floor_m=lift_tip_floor,
+                    should_stop=should_stop,
+                )
+
+            self._last_grasp_checkpoints = (ckpt_a, ckpt_b, w_close, w_lift3)
+            valid_ws = [float(w_v) for w_v in (w_close, w_lift3) if w_v is not None]
+            min_held = min(valid_ws) if valid_ws else w_close
+            return StageResult(
+                ok=True,
+                reason=f"grasped and lifted {target_color or 'block'} to transit z={transit_z:.3f}m ({ckpt_a}, {ckpt_b})",
+                min_gripper_width_m=min_held,
+                last_gripper_width_m=w_lift3,
+                steps=5,
+                elapsed_s=time.monotonic() - t0,
+            )
+        except Exception as exc:
+            if not self._soft_stopped.is_set() and not stop_event.is_set():
+                self.emergency_stop()
+            return StageResult(ok=False, reason=f"grasp_and_lift_from_bin failed: {exc}", elapsed_s=time.monotonic() - t0)
+        finally:
+            self._target_xyz = None
+            self._staging_target_xyz = None
+            self._target_candidate = None
+            self._target_short_yaw_rad = None
 
     def run_stage2(
         self,
@@ -1306,93 +6110,396 @@ class FallbackPolicyRunner:
         decision: RouteDecision,
         stop_event: threading.Event,
         expected_color: str | None = None,
+        from_staging: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> StageResult:
-        """Pre-open via width map, guarded descent, grasp, lift above rim before transit, place/flip."""
+        """Pre-open via width map, guarded descent, step-by-step grasp verification, lift above rim, place/flip."""
         t0 = time.monotonic()
+
+        def _stopped() -> bool:
+            return (
+                self._estop_latched.is_set()
+                or self._soft_stopped.is_set()
+                or stop_event.is_set()
+                or (should_stop is not None and bool(should_stop()))
+            )
+
+        def _fmt_w(w_val: float | None, ok_flag: bool) -> str:
+            tag = "ok" if ok_flag else "FAIL"
+            return f"{w_val * 1000:.1f}mm({tag})" if w_val is not None else f"None({tag})"
+
         if self._estop_latched.is_set():
             return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
-        if self._soft_stopped.is_set() or stop_event.is_set():
+        if _stopped():
             return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
         calib_err = self._require_live_calibration()
         if calib_err:
             return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+
+        use_rim_flip = decision == RouteDecision.FLIP and self.flip_mode == "rim"
+        if (decision == RouteDecision.FLIP and not use_rim_flip) or from_staging:
+            plat_err = self._require_staging_platform_calibration()
+            if plat_err:
+                return StageResult(ok=False, reason=plat_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+        if use_rim_flip:
+            sb = self.floor.source_bin
+            if sb is None or not sb.has_wall_top_z:
+                return StageResult(
+                    ok=False,
+                    reason=(
+                        "refused stage 2 (rim flip): floor.json missing measured source_bin / wall_top_z_m "
+                        "(run scripts/touch_off.py rim)"
+                    ),
+                    error_kind="uncalibrated",
+                    elapsed_s=time.monotonic() - t0,
+                )
+
         if decision == RouteDecision.KIT:
             dest_pose = self.kit_pose
         elif decision == RouteDecision.FLIP:
             dest_pose = self.staging_pose
         else:
             dest_pose = self.reject_pose
+        target_color = expected_color or (self._target_candidate.color if self._target_candidate is not None else None)
+        grasp_w_mm = self.grasp_width_mm_for_color(target_color)
+        preopen_mm = self.preopen_actual_mm(target_color)
         try:
-            hit = self._target_xyz
-            if hit is None:
-                # Learned Stage 1 + Scripted Stage 2: acquire a fresh target directly beneath hover (never reuse stale!)
-                hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
-                if hit is None:
-                    self.lift_straight_up(0.25)
+            from forgis.cell import load_pose
+
+            # Fail closed BEFORE any motion if required named pose (kit/reject, or staging_above for tilt flip!)
+            # is missing, or if staging_above is still saved too low for a raised flip platform!
+            if not self.dry_run_motions and not use_rim_flip:
+                try:
+                    dest_pose_deg = load_pose(dest_pose)
+                except KeyError as exc:
                     return StageResult(
                         ok=False,
-                        reason="no fresh target under hover inside source_bin for scripted stage 2",
-                        error_kind="no_target",
+                        reason=f"refused stage 2 ({decision.value}): {exc.args[0] if exc.args else exc}",
+                        error_kind="missing_pose",
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if decision == RouteDecision.FLIP and self._has_raised_platform() and len(dest_pose_deg) >= 6:
+                    from forgis import fk
+
+                    q_st = np.radians(np.asarray(dest_pose_deg[:6], dtype=np.float64))
+                    st_z = float(fk.fk(q_st)[2, 3])
+                    min_st_z = self.staging_pad_z_m() + FINGERTIP_BELOW_TCP_M + MIN_RAISED_PAD_STAGING_TIPS_CLEARANCE_M
+                    if st_z < min_st_z - 1e-6:
+                        return StageResult(
+                            ok=False,
+                            reason=(
+                                f"refused stage 2 (flip) over raised platform (H={self.staging_pad_height_m:.3f} m, "
+                                f"pad_top_z={self.staging_pad_z_m():.3f} m): {dest_pose} TCP z={st_z:.3f} m < minimum "
+                                f"safe {min_st_z:.3f} m; re-save {dest_pose} at TCP z ~0.40 m via "
+                                f"scripts/touch_off.py pose {dest_pose}"
+                            ),
+                            error_kind="unsafe_pose",
+                            elapsed_s=time.monotonic() - t0,
+                        )
+
+            grasp_res = self.grasp_and_lift_from_bin(
+                stop_event,
+                expected_color=target_color,
+                survey_if_needed=False,
+                from_staging=from_staging,
+                verify_grasp=True,
+                prompt=prompt,
+                should_stop=should_stop,
+            )
+            if not grasp_res.ok:
+                return grasp_res
+            ckpts = self._last_grasp_checkpoints
+            if ckpts is not None:
+                ckpt_a, ckpt_b, w_close, w_lift3 = ckpts
+            else:
+                w_close = grasp_res.min_gripper_width_m
+                w_lift3 = grasp_res.last_gripper_width_m
+                ckpt_a = f"close={_fmt_w(w_close, True)}"
+                ckpt_b = f"lift3cm={_fmt_w(w_lift3, True)}"
+            held_width = grasp_res.min_gripper_width_m
+            transit_z = self._effective_transit_z_m()
+
+            if use_rim_flip:
+                return self.rim_ledge_flip_held_block(
+                    stop_event,
+                    color=target_color,
+                    held_width_m=held_width,
+                    grasp_tcp_z_m=self._last_grasp_tcp_z_m,
+                    grasp_floor_z_m=self._last_grasp_floor_z_m,
+                    exclude_xy=self._last_grasp_hit_xy,
+                    should_stop=should_stop,
+                )
+
+            if decision in (RouteDecision.KIT, RouteDecision.REJECT):
+                self._last_rim_flip_xy = None
+
+            self._move_pose(dest_pose, stop_event=stop_event)
+            if _stopped():
+                return StageResult(
+                    ok=False,
+                    reason="stopped before release",
+                    error_kind="stopped",
+                    min_gripper_width_m=w_lift3,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Step C: verify block is STILL held at destination right BEFORE release descent / opening!
+            if self.dry_run_motions:
+                w_pre_rel: float | None = w_lift3
+                ok_c, note_c = True, "dry-run ok"
+            else:
+                gs_c = self.cell.gripper_state()
+                w_pre_rel = gs_c.get("width") if isinstance(gs_c, dict) else None
+                ok_c, note_c = self.check_grasp_width(w_pre_rel, color=target_color)
+
+            ckpt_c = f"pre_release={_fmt_w(w_pre_rel, ok_c)}"
+            ckpt_summary = f"{ckpt_a}, {ckpt_b}, {ckpt_c}"
+            held_vals = [float(v) for v in (w_close, w_lift3, w_pre_rel) if v is not None]
+            held_width = min(held_vals) if held_vals else w_close
+            if not ok_c:
+                return StageResult(
+                    ok=False,
+                    reason=f"dropped block in transit to {dest_pose}: {ckpt_summary} ({note_c})",
+                    error_kind="dropped_in_transit",
+                    min_gripper_width_m=w_pre_rel,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if decision == RouteDecision.FLIP:
+                # Any prior staging target is invalidated as soon as a new flip executes.
+                self._staging_target_xyz = None
+                self._last_flip_pad_kind = None
+                self._check_not_stopped(stop_event)
+                st_stage = self.cell.state()
+                if not self.dry_run_motions and st_stage.get("mode") != "ready":
+                    err_kind = "protective_stop" if "protective" in str(st_stage.get("mode", "")).lower() else "not_ready"
+                    return StageResult(
+                        ok=False,
+                        reason=f"arm not ready before flip ({st_stage.get('mode')})",
+                        error_kind=err_kind,
+                        min_gripper_width_m=held_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                # Capture empty-pad reference frame at staging_above before dropping the block (non-fatal if unavailable)
+                has_cam = self.cell is not None and (hasattr(self.cell, "image") or "cam2" in self.cam_cells)
+                empty_pad_ref_bgr: np.ndarray | None = None
+                if has_cam and not self.dry_run_motions and self.push_over_standing:
+                    try:
+                        empty_pad_ref_bgr, _, _ = self.capture_settled_cam2(stop_event, retries=1)
+                    except Exception:  # noqa: BLE001
+                        empty_pad_ref_bgr = None
+                staging_tcp = list(st_stage["tcp_pose"])
+                q_stage = st_stage.get("position")
+                flip_wps = self.plan_tilt_release_flip(
+                    staging_tcp,
+                    q_start=q_stage if isinstance(q_stage, (list, tuple, np.ndarray)) else None,
+                    require_fk=(not self.dry_run_motions),
+                )
+                self._last_flip_waypoints = list(flip_wps)
+                after_width: float | None = None
+                for wp in flip_wps:
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason=f"stopped before flip step {wp.name}",
+                            error_kind="stopped",
+                            min_gripper_width_m=held_width,
+                            last_gripper_width_m=after_width,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    mono_dir = (
+                        "down"
+                        if wp.name == "release_tilted"
+                        else ("up" if wp.name == "retreat_tilted" else None)
+                    )
+                    self._safe_move_l(
+                        list(wp.xyz),
+                        list(wp.quat),
+                        stop_event,
+                        check_walls=False,
+                        check_platform=False,
+                        monotonic_z_dir=mono_dir,
+                        label=f"flip:{wp.name}",
+                        should_stop=should_stop,
+                    )
+                    if wp.gripper_action == "open":
+                        if _stopped():
+                            return StageResult(
+                                ok=False,
+                                reason="stopped before flip release open",
+                                error_kind="stopped",
+                                min_gripper_width_m=held_width,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+                        self._check_not_stopped(stop_event)
+                        if self.dry_run_motions:
+                            self._planned_motions.append("dry-run: gripper_open() (flip release)")
+                            after_width = self.gripper_calib.open_width_m
+                        else:
+                            self.cell.gripper_open()
+                            gs_after = self.cell.gripper_state()
+                            after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
+                reopened = after_width is not None and after_width >= 0.08
+                push_note = ""
+                if reopened and has_cam and not self.dry_run_motions and self.push_over_standing and not _stopped():
+                    # Align back to staging_tcp XY at restore_z so ref_bgr and post-drop photo share exact camera pose
+                    up_wp = flip_wps[-1]
+                    if (
+                        empty_pad_ref_bgr is not None
+                        and math.hypot(up_wp.xyz[0] - staging_tcp[0], up_wp.xyz[1] - staging_tcp[1]) > 0.005
+                    ):
+                        self._safe_move_l(
+                            [float(staging_tcp[0]), float(staging_tcp[1]), max(float(staging_tcp[2]), float(up_wp.xyz[2]))],
+                            list(up_wp.quat),
+                            stop_event,
+                            check_walls=False,
+                            label="post-flip look pose",
+                            should_stop=should_stop,
+                        )
+                    kind, drop_xy, _ = self.look_at_staging_pad(stop_event, ref_bgr=empty_pad_ref_bgr)
+                    self._last_flip_pad_kind = kind
+                    if kind == "standing":
+                        try:
+                            pushed = self.push_over_standing_block(
+                                flip_wps,
+                                stop_event,
+                                at_xy=drop_xy,
+                                should_stop=should_stop,
+                            )
+                            if pushed:
+                                push_note = "; pushed standing block over"
+                                # Return above pad centre so post-flip hover starts cleanly
+                                up_wp = flip_wps[-1]
+                                self._safe_move_l(
+                                    list(up_wp.xyz),
+                                    list(up_wp.quat),
+                                    stop_event,
+                                    check_walls=False,
+                                    label="post-push return",
+                                    should_stop=should_stop,
+                                )
+                        except ValueError as pexc:
+                            # Unsafe push-over geometry (e.g. north bounce near reject box): fail closed without crashing!
+                            self._last_flip_pad_kind = "standing_refused"
+                            push_note = f"; push-over refused ({pexc})"
+                return StageResult(
+                    ok=reopened,
+                    reason=(
+                        f"flipped on {dest_pose} (tilt {self.flip_tilt_deg:g} deg){push_note} ({ckpt_summary})"
+                        if reopened
+                        else f"gripper did not reopen on flip ({after_width}; {ckpt_summary})"
+                    ),
+                    min_gripper_width_m=held_width,
+                    last_gripper_width_m=after_width,
+                    steps=5 + len(flip_wps),
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            dest_tcp: list[float] | None = None
+            dest_quat: list[float] | None = None
+            release_xy: tuple[float, float] | None = None
+            lift_back_z: float | None = None
+            descended_for_release = False
+            if decision in (RouteDecision.KIT, RouteDecision.REJECT):
+                self._check_not_stopped(stop_event)
+                st_dest = self.cell.state()
+                if not self.dry_run_motions and st_dest.get("mode") != "ready":
+                    err_kind = "protective_stop" if "protective" in str(st_dest.get("mode", "")).lower() else "not_ready"
+                    return StageResult(
+                        ok=False,
+                        reason=f"arm not ready before release ({st_dest.get('mode')})",
+                        error_kind=err_kind,
+                        min_gripper_width_m=held_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                dest_tcp = list(st_dest["tcp_pose"])
+                dest_quat = dest_tcp[3:7]
+                rx, ry = float(dest_tcp[0]), float(dest_tcp[1])
+                release_z = self.safe_release_z_m(rx, ry, decision)
+                dx_off, dy_off = self._release_xy_offset_m(decision)
+                cand_x, cand_y = rx + dx_off, ry + dy_off
+                if (abs(dx_off) > 1e-6 or abs(dy_off) > 1e-6) and self.workspace.contains([cand_x, cand_y, release_z]):
+                    rx, ry = cand_x, cand_y
+                    self._safe_move_l(
+                        [rx, ry, float(dest_tcp[2])],
+                        dest_quat,
+                        stop_event,
+                        check_walls=False,
+                        label=f"{decision.value} spread offset",
+                        should_stop=should_stop,
+                    )
+                release_xy = (rx, ry)
+                lift_back_z = max(float(dest_tcp[2]), transit_z)
+                if release_z < float(dest_tcp[2]):
+                    self._safe_move_l(
+                        [rx, ry, release_z],
+                        dest_quat,
+                        stop_event,
+                        check_walls=False,
+                        monotonic_z_dir="down",
+                        label="release descent",
+                        should_stop=should_stop,
+                    )
+                    descended_for_release = True
+                if _stopped():
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before release",
+                        error_kind="stopped",
+                        min_gripper_width_m=held_width,
                         elapsed_s=time.monotonic() - t0,
                     )
 
-            from forgis.cell import load_pose
-
-            if not self.dry_run_motions:
-                load_pose(dest_pose)
             self._check_not_stopped(stop_event)
-            st = self.cell.state()
-            if not self.dry_run_motions and st.get("mode") != "ready":
-                err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
-                return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
-                                   elapsed_s=time.monotonic() - t0)
-            quat = list(st["tcp_pose"][3:])
+            after_width = self._open_gripper_for_release(preopen_mm, stop_event=stop_event)
 
-            grasp_z = self.safe_grasp_z_m(float(hit[0]), float(hit[1]))
-            transit_z = self._effective_transit_z_m()
-            above = [float(hit[0]), float(hit[1]), max(grasp_z + self.approach_height_m, transit_z)]
-            grasp = [float(hit[0]), float(hit[1]), grasp_z]
-            lift = [float(hit[0]), float(hit[1]), transit_z]
-
-            # Pre-open to block width + 12-16 mm actual via width map (§6)
-            self._command_gripper_mm(self.block_grasp_width_mm + self.preopen_margin_mm, stop_event=stop_event)
-            self._safe_move_l(above, quat, stop_event)
-            self._guarded_descend(grasp, quat, stop_event)
-
-            self._check_not_stopped(stop_event)
-            if self.dry_run_motions:
-                self._planned_motions.append(f"dry-run: gripper_move(close, force={self.gripper_force_n})")
-                held_width = self.gripper_calib.actual_mm_to_command_m(self.block_grasp_width_mm)
+            if self.gripper_calib.has_width_map:
+                reopen_cut_m = min(0.08, self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm + 4.0))
             else:
-                # cell-api 0.4.0: gripper_close() takes no args; gripper_move(width, force) gives force-limited close
-                self.cell.gripper_move(self.gripper_calib.empty_close_m, self.gripper_force_n)
-                gs = self.cell.gripper_state()
-                held_width = gs.get("width") if isinstance(gs, dict) else None
+                reopen_cut_m = 0.08
+            reopened = after_width is not None and after_width >= reopen_cut_m
+            if reopened:
+                if decision == RouteDecision.KIT:
+                    self._kit_drop_count += 1
+                elif decision == RouteDecision.REJECT:
+                    self._reject_drop_count += 1
 
-            # Always lift clear above bin rim before moving sideways (§6)
-            self._safe_move_l(lift, quat, stop_event)
+            if (
+                dest_tcp is not None
+                and dest_quat is not None
+                and lift_back_z is not None
+                and (descended_for_release or float(dest_tcp[2]) < lift_back_z)
+            ):
+                if _stopped():
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before post-release lift",
+                        error_kind="stopped",
+                        min_gripper_width_m=held_width,
+                        last_gripper_width_m=after_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                lx, ly = release_xy if release_xy is not None else (float(dest_tcp[0]), float(dest_tcp[1]))
+                self._safe_move_l(
+                    [lx, ly, lift_back_z],
+                    dest_quat,
+                    stop_event,
+                    check_walls=False,
+                    monotonic_z_dir="up",
+                    label="post-release lift",
+                    should_stop=should_stop,
+                )
 
-            self._move_pose(dest_pose, stop_event=stop_event)
-            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                return StageResult(ok=False, reason="stopped before release", error_kind="stopped",
-                                   min_gripper_width_m=held_width, elapsed_s=time.monotonic() - t0)
-
-            self._check_not_stopped(stop_event)
-            if self.dry_run_motions:
-                self._planned_motions.append("dry-run: gripper_open()")
-                after_width = self.gripper_calib.open_width_m
-            else:
-                self.cell.gripper_open()
-                gs_after = self.cell.gripper_state()
-                after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
-
-            reopened = after_width is not None and after_width >= 0.08
             return StageResult(
                 ok=reopened,
-                reason=f"placed in {dest_pose}" if reopened else f"gripper did not reopen ({after_width})",
+                reason=(
+                    f"placed in {dest_pose} ({ckpt_summary})"
+                    if reopened
+                    else f"gripper did not reopen ({after_width}; {ckpt_summary})"
+                ),
                 min_gripper_width_m=held_width,
                 last_gripper_width_m=after_width,
-                steps=6,
+                steps=9 if descended_for_release else 7,
                 elapsed_s=time.monotonic() - t0,
             )
         except Exception as exc:
@@ -1400,9 +6507,13 @@ class FallbackPolicyRunner:
                 self.emergency_stop()
             return StageResult(ok=False, reason=f"fallback stage 2 failed: {exc}", elapsed_s=time.monotonic() - t0)
         finally:
-            # Always clear target after Stage 2 so the next cycle can NEVER reuse a stale target!
+            # Always clear targets after Stage 2 so neither next cycle nor flip retry can reuse a stale target!
             self._target_xyz = None
+            self._staging_target_xyz = None
             self._target_candidate = None
+            self._target_short_yaw_rad = None
+            self._last_grasp_tcp_z_m = None
+            self._last_grasp_floor_z_m = None
 
     def soft_stop(self) -> str:
         """Stop active motion without latching E-STOP; aborts any in-flight go_home/_move_pose RPC."""

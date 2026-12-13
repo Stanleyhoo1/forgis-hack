@@ -1,0 +1,112 @@
+{
+ "_about": "Fixed wide-angle camera cam1 on UR12e_2 (mounted upside down). NOT hand-measured: fitted 2026-12-13 from recorded episodes (14 episodes of 2026-12-12 17:21-19:02 local, 2714 frames: the two pink fingertips' blob centroids in cam1's 640x480 dataset frames vs forgis/fk.py's tool0 pose from the recorded joints, finger model tool0 + a*z +- b*x, a and b fitted too; plus the source bin's 4 inner rim corners clicked in the image, with a common outward offset). Finger residuals median 0.53 px, p90 1.04 px; hold-out (episode UR12e_2-20261213-004902, 108 frames, not in the fit): median 0.95 px, max 1.64 px, so cam1 had not moved by 2026-12-13 00:49. LENS: model 'fisheye' = OpenCV cv2.fisheye.* (D = [k1, k2, k3, k4]); K is at the RAW 640x480 frame (the dataset size). For another size scale by s = width / 640 (1.6 for 1024x768, 3.2 for 2048x1536): fx*s, fy*s, c' = (c + 0.5)*s - 0.5, D unchanged. POSE: rvec/tvec map base-frame points into the camera (X_cam = R(rvec) X_base + tvec, as cv2.fisheye.projectPoints takes them; base = forgis/fk.py's / the controller's tcp_pose frame); base_T_camera is the camera's optical frame (x right, y down, z forward, in the RAW image) in the base frame. UPRIGHT: cam1 is upside down; the upright view is the raw frame rotated 180 deg (u_up = W - 1 - u, v_up = H - 1 - v), as config/cameras.json's needs_flip. UNCERTAINTY (fit + 40 bootstrap resamples over episodes and click noise, and the spread between lens models): optical centre +-1 cm in x and y, +-1.5 cm in z (about 2 sigma; bootstrap sd 0.9/2.8/4.6 mm), axis +-1.5 deg, focal length +-2 px at 640 px. D is cam2's (config/calibration/cam2.json: the same camera and lens type), not fitted for cam1; only K and the pose were. The finger observations covered upright u 160-382, v 76-312 px (at 640x480), including the presenting poses' pixels (~(319, 130)), at 0.36-0.63 m from the lens; outside that pixel region the lens model is extrapolated, and nearer the lens a centre error moves the image more (1 cm at 0.25 m: ~11 px). VALID ONLY while cam1 has not moved or been re-aimed since those recordings: after any bump or re-aim refit it (overlay the projected fingertips on a fresh frame first: scripts/cam1_present_test.py does). Source: the cam1 presenting feasibility study, 2026-12-13 (pose fit 'mode 1': pinhole K free, cam2's fisheye D kept); used by scripts/cam1_present_test.py.",
+ "camera": "cam1",
+ "model": "fisheye",
+ "image_size": [
+  640,
+  480
+ ],
+ "K": [
+  [
+   268.616139,
+   0.0,
+   320.268626
+  ],
+  [
+   0.0,
+   268.616139,
+   232.36948
+  ],
+  [
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "D": [
+  -0.012864,
+  0.02209,
+  -0.025181,
+  0.008997
+ ],
+ "rvec": [
+  -0.012734,
+  -2.640981,
+  -1.6765
+ ],
+ "tvec": [
+  0.296744,
+  -0.416812,
+  0.078473
+ ],
+ "base_T_camera": [
+  [
+   -0.999877,
+   -0.000308,
+   0.015675,
+   0.295349
+  ],
+  [
+   0.014054,
+   0.425546,
+   0.904828,
+   0.102197
+  ],
+  [
+   -0.006949,
+   0.904937,
+   -0.425489,
+   0.41264
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "centre_m": [
+  0.295349,
+  0.102197,
+  0.41264
+ ],
+ "optical_axis_base": [
+  0.015675,
+  0.904828,
+  -0.425489
+ ],
+ "upright_rotate_deg": 180,
+ "uncertainty": {
+  "centre_m": [
+   0.01,
+   0.01,
+   0.015
+  ],
+  "axis_deg": 1.5,
+  "focal_px_at_640": 2.0,
+  "bootstrap_sd_centre_m": [
+   0.0009,
+   0.0028,
+   0.0046
+  ]
+ },
+ "fit": {
+  "fitted": "2026-12-13",
+  "frames": 2714,
+  "episodes": 14,
+  "recorded": "2026-12-12 17:21-19:02 local",
+  "residual_px_median": 0.53,
+  "residual_px_p90": 1.04,
+  "holdout": {
+   "episode": "UR12e_2-20261213-004902",
+   "frames": 108,
+   "residual_px_median": 0.95,
+   "residual_px_max": 1.64
+  },
+  "finger_blob_model_m": {
+   "a": 0.199514,
+   "b": 0.062535,
+   "_about": "a pink finger's visible blob centroid = tool0 + a * tool_z +- b * tool_x"
+  }
+ }
+}

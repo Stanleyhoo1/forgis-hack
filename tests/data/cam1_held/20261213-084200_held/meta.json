@@ -1,0 +1,54 @@
+{
+ "source": "data/cam1_present/20261213-084200_held (scripts/cam1_present_test.py, live, 2026-12-13)",
+ "note": "black block, 0.25 m, phone torch next to cam1: shot 0 shifted ~14 mm and motion-blurred (stale / settling frame)",
+ "step": "held",
+ "distance_m": 0.25,
+ "state_at_target": {
+  "position": [
+   -2.1825383345233362,
+   -1.156470612888672,
+   1.532116715108053,
+   -0.37490351617846684,
+   -2.166135613118307,
+   -1.574829403554098
+  ],
+  "position_deg": [
+   -125.05,
+   -66.261,
+   87.784,
+   -21.48,
+   -124.11,
+   -90.231
+  ]
+ },
+ "gripper_at_capture": {
+  "reading_m": 0.060941176470588235,
+  "opening_mm": 39.0
+ },
+ "captures_cam1": [
+  {
+   "file": "cam1_0.jpg",
+   "latency_s": 3.168,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_1.jpg",
+   "latency_s": 2.665,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_2.jpg",
+   "latency_s": 0.157,
+   "size": [
+    1024,
+    768
+   ]
+  }
+ ]
+}
