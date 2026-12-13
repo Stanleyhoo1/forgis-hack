@@ -624,6 +624,7 @@ class LiveCellPolicyRunner:
         hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
         hover_max_tilt_deg: float = HOVER_MAX_TILT_DEG,
         hover_max_misses: int = 2,
+        stage1_min_tcp_z_m: float = 0.0,
         hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
         stop_and_go: bool = False,
         stop_and_go_steps: int = 16,
@@ -642,6 +643,9 @@ class LiveCellPolicyRunner:
         # settled hovers at hover height without the named block under cam2 before handing to scripted stage 1
         # (0: wait for the timeout). Live, run 2 settles over remembered spots, not the named block.
         self.hover_max_misses = int(hover_max_misses)
+        # learned stage 1 never sends a chunk whose FK takes the TCP under this z (0: off); it hands to scripted
+        # instead. A policy that keeps descending past the hover meets this before the tips' floor fence E-stops.
+        self.stage1_min_tcp_z_m = float(stage1_min_tcp_z_m)
         self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -822,12 +826,12 @@ class LiveCellPolicyRunner:
 
         return apply_view(recorded, view)
 
-    def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
+    def _observe_for_policy(self, at_rest: bool = False) -> tuple[dict[str, Any], float | None, str]:
         import cv2
 
         at = time.monotonic()
         if self.frame_source is not None:
-            if self.stop_and_go:
+            if self.stop_and_go or at_rest:
                 # The state first, then both cameras in one request for frames that reached the Jetson after the
                 # request did: they show the arm where it stands still, and the loop refuses the chunk if the arm
                 # moved after this state was read.
@@ -1069,6 +1073,7 @@ class LiveCellPolicyRunner:
                 self.cell.servo_start()
                 servo_started = True
             hover_misses = 0
+            streaming_from_rest = False  # streaming restarts after a hover check: time the batch like stop-and-go
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
@@ -1088,6 +1093,62 @@ class LiveCellPolicyRunner:
                         reopened_after_grasp = True
                 if start_pos is None:
                     start_pos = obs["position"].copy()
+                if stop_on_pause and self.stage1_handover == "hover" and self._hover_gates(obs) is None:
+                    # In the hover band, tool near vertical: check at rest now, not only after a pause (a policy that
+                    # keeps descending never pauses). Stop-and-go stands still between chunks; streaming stops here.
+                    if servo_started and not self.stop_and_go:
+                        try:
+                            self.cell.servo_stop()
+                        except Exception as first:
+                            try:
+                                self.estop_cell.servo_stop()
+                            except Exception as second:
+                                self.emergency_stop()
+                                return StageResult(
+                                    ok=False,
+                                    reason=f"servo_stop before the hover check failed: {first}; retry: {second}",
+                                    error_kind="error",
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                        servo_started = False
+                        streaming_from_rest = True
+                        settle_end = time.monotonic() + self.stop_and_go_settle_s
+                        while time.monotonic() < settle_end and not (
+                            stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                        ):
+                            time.sleep(0.02)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        obs, width_m, mode = self._observe_for_policy(at_rest=True)  # frames from after the stop
+                        if "protective" in mode.lower():
+                            return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
+                                               steps=steps, elapsed_s=time.monotonic() - t0)
+                    done, why = self._stage1_done(obs, prompt)
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
+                    if done:
+                        keep_servo_alive = servo_started
+                        return StageResult(
+                            ok=True,
+                            reason=f"hover reached ({why})",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    hover_misses += 1
+                    if self.hover_max_misses and hover_misses >= self.hover_max_misses:
+                        # a clean end at rest like the timeout's: the orchestrator lifts and runs scripted stage 1
+                        return StageResult(
+                            ok=False,
+                            reason=f"checked at rest at hover height {hover_misses}x without the named block ({why})",
+                            error_kind="timeout",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
 
                 targets, grip_act = self.policy_fn(obs, prompt)
                 if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1113,6 +1174,7 @@ class LiveCellPolicyRunner:
                         elapsed_s=time.monotonic() - t0,
                     )
                 elapsed = time.monotonic() - obs["at"]
+                from_rest = self.stop_and_go or streaming_from_rest
 
                 times, positions = [], []
                 for idx, row in enumerate(targets_arr):
@@ -1123,8 +1185,8 @@ class LiveCellPolicyRunner:
                             break
                         t_rel = (idx + 1) * self.step_s
                     else:
-                        t_rel = (idx + 1) * self.step_s - elapsed
-                    if (t_rel <= 0.02 and not self.stop_and_go) or t_rel > 2.95:
+                        t_rel = (idx + 1) * self.step_s - (0.0 if from_rest else elapsed)
+                    if (t_rel <= 0.02 and not from_rest) or t_rel > 2.95:
                         continue
                     clamped = np.clip(row, low, high)
                     times.append(round(t_rel, 4))
@@ -1160,7 +1222,7 @@ class LiveCellPolicyRunner:
                         times,
                         max_speed_rad_s=self.max_servo_speed_rad_s,
                         max_first_jump_rad=self.max_servo_jump_rad,
-                        obs_latency_s=0.0 if self.stop_and_go else elapsed,
+                        obs_latency_s=0.0 if from_rest else elapsed,
                         q_send=q_send,
                     )
                     if not spd_ok:
@@ -1172,13 +1234,31 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
+                    if stop_on_pause and self.stage1_min_tcp_z_m > 0.0:
+                        from forgis.fk import fk as _tcp_fk
+
+                        low_z = min(float(_tcp_fk(q)[2, 3]) for q in positions)
+                        if low_z < self.stage1_min_tcp_z_m:
+                            # before the fences that E-STOP (the tips' floor): not sent, a clean end like the timeout's;
+                            # the orchestrator lifts and runs scripted
+                            return StageResult(
+                                ok=False,
+                                reason=f"next chunk would take the TCP to z {low_z:.3f} m, under learned stage 1's "
+                                       f"{self.stage1_min_tcp_z_m:g} m floor",
+                                error_kind="timeout",
+                                min_gripper_width_m=min_width,
+                                last_gripper_width_m=last_width,
+                                steps=steps,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+
                     active_fk = self.fk_checker if self.fk_checker is not None else self._builtin_fk
                     # Per forgis/fk.py check_batch docstring: when passing `current`, `times` must count from when
                     # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
                     # obs["position"] + [t + elapsed for t in times] so inference latency doesn't cause false refusals).
                     arm_moved = float(np.max(np.abs(q_send - obs["position"]))) > 1e-4
-                    fk_current = q_send if (arm_moved or self.stop_and_go) else obs["position"]
-                    fk_times = times if (arm_moved or self.stop_and_go) else [round(t + max(0.0, elapsed), 4) for t in times]
+                    fk_current = q_send if (arm_moved or from_rest) else obs["position"]
+                    fk_times = times if (arm_moved or from_rest) else [round(t + max(0.0, elapsed), 4) for t in times]
                     try:
                         fk_ok, fk_reason = active_fk(positions, current=fk_current, times=fk_times)
                     except TypeError:
@@ -1192,7 +1272,6 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
-
                 if times:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
@@ -1201,6 +1280,14 @@ class LiveCellPolicyRunner:
                             break  # stopped before the chunk was sent
                         servo_started = True
                         policy_s += float(times[-1])
+                    elif not servo_started:
+                        # resuming after a hover check at rest: servo_start, stop re-check and the 'not servoing' retry
+                        if not time_left():
+                            break  # the deadline passed during inference: no new motion from rest
+                        if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
+                            break
+                        servo_started = True
+                        streaming_from_rest = False
                     else:
                         self.cell.servo(times, positions)
                 if grip_act is not None and not (
@@ -1248,48 +1335,25 @@ class LiveCellPolicyRunner:
                 disp = float(np.max(np.abs(obs["position"] - start_pos)))
                 cmd_speed = float(np.max(np.abs(targets_arr[0] - obs["position"]))) / self.step_s
                 if stop_on_pause:
-                    # the whole chunk, not just its first step: stop-and-go has already run it from this obs
-                    sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
-                    steps_s = self.step_s * np.arange(1, len(sent) + 1)
-                    chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
-                    if disp >= 0.05 and chunk_speed < self.still_rad_s:
-                        still_since = still_since or time.monotonic()
-                        if time.monotonic() - still_since >= self.still_hold_s:
-                            # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
-                            settled = self.stop_and_go and self.stage1_handover == "hover"
-                            chk = self._observe_for_policy()[0] if settled else obs
-                            done, why = self._stage1_done(chk, prompt)
-                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                                break
-                            if not done and self.stage1_handover == "hover" and self._hover_gates(chk) is None:
-                                hover_misses += 1
-                                if self.hover_max_misses and hover_misses >= self.hover_max_misses:
-                                    # a clean, settled end like the timeout's: the orchestrator lifts and runs scripted
-                                    return StageResult(
-                                        ok=False,
-                                        reason=f"settled at hover height {hover_misses}x without the named block "
-                                               f"({why})",
-                                        error_kind="timeout",
-                                        min_gripper_width_m=min_width,
-                                        last_gripper_width_m=last_width,
-                                        steps=steps,
-                                        elapsed_s=time.monotonic() - t0,
-                                    )
-                            if not done:
-                                still_since = None  # a pause on the way: keep servoing
-                                time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
-                                continue
-                            keep_servo_alive = True
-                            return StageResult(
-                                ok=True,
-                                reason=f"inspection pause reached ({why})",
-                                min_gripper_width_m=min_width,
-                                last_gripper_width_m=last_width,
-                                steps=steps,
-                                elapsed_s=time.monotonic() - t0,
-                            )
-                    else:
-                        still_since = None
+                    if self.stage1_handover == "pause":
+                        # the whole chunk, not just its first step: stop-and-go has already run it from this obs
+                        sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
+                        steps_s = self.step_s * np.arange(1, len(sent) + 1)
+                        chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
+                        if disp >= 0.05 and chunk_speed < self.still_rad_s:
+                            still_since = still_since or time.monotonic()
+                            if time.monotonic() - still_since >= self.still_hold_s:
+                                keep_servo_alive = True
+                                return StageResult(
+                                    ok=True,
+                                    reason="inspection pause reached (pause)",
+                                    min_gripper_width_m=min_width,
+                                    last_gripper_width_m=last_width,
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                        else:
+                            still_since = None
                 else:
                     # Stage 2 succeeds ONLY once gripper grasped AND reopened AND arm settled (Item 3).
                     if reopened_after_grasp and cmd_speed < self.still_rad_s:

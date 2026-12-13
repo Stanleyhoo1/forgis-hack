@@ -113,6 +113,7 @@ def run_trial(
     frame_source: Any = None,
     cam_cells: dict[str, Any] | None = None,
     stop_and_go: bool = False,
+    min_tcp_z_m: float = 0.085,
     dry_run: bool = False,
     from_here: bool = False,
     stop_event: threading.Event | None = None,
@@ -141,6 +142,7 @@ def run_trial(
         frame_source=frame_source,
         stop_and_go=stop_and_go,
         stage1_timeout_s=timeout_s,
+        stage1_min_tcp_z_m=min_tcp_z_m,
         still_hold_s=1e9,  # never end on a pause (see the docstring)
         camera_views=camera_views,
     )
@@ -216,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         "during the observe+infer latency, so its first batch jumps that far ahead in one 1/15 s step)",
     )
     ap.add_argument("--timeout", type=float, default=60.0, help="seconds of policy motion (default 60)")
+    ap.add_argument("--min-tcp-z", type=float, default=0.085,
+                    help="end the trial instead of sending a chunk whose FK takes the TCP under this z, m (0: off)")
     ap.add_argument("--dry-run", action="store_true", help="no motion: servo commands only printed")
     ap.add_argument("--from-here", action="store_true", help="don't go home first")
     ap.add_argument("--yes", action="store_true", help="skip the e-stop confirmation (someone IS at the e-stop)")
@@ -256,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, on_sigint)
     run_trial(
         ctrl_cell, estop_cell, policy, args.colour, args.timeout, frame_source=frame_source, cam_cells=cam_cells,
-        stop_and_go=not args.continuous, dry_run=args.dry_run, from_here=args.from_here, stop_event=stop_event,
+        stop_and_go=not args.continuous, min_tcp_z_m=args.min_tcp_z, dry_run=args.dry_run, from_here=args.from_here, stop_event=stop_event,
         out_dir=Path(args.out),
     )
     return 0
