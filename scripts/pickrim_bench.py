@@ -1883,7 +1883,7 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
     Returns (blob, press_xy, theta, end_xy, dest) or None."""
     best = None
     for b in blobs:
-        if any(math.dist(b["c"], f) < 0.010 for f in NUDGE_FAILS):
+        if any(math.dist(b["c"], f) < 0.015 for f in NUDGE_FAILS):
             continue
         own = b["pts"]
         others = BIN_POINTS
@@ -2678,7 +2678,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             return False
         try:  # look at it right where it now lies on its own, and finish it in this cycle
             route, part, colour = inspect_at_hover(cell, runner, stop, dict(part, c=np.asarray(dest), nbrs=[]))
-            if route == "UNKNOWN" or part.get("refined") or part.get("split"):
+            if route == "UNKNOWN" or ((part.get("refined") or part.get("split") or part.get("touching_any")) and route != "KIT"):
                 print(f"   still no clean look ({route}): leaving it for the next cycle")
                 return True
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
@@ -2697,9 +2697,19 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
 def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
     """Our survey; when nothing is pickable, nudge (press-and-drag) and look again from the bin-wide view only -
     no full survey/hover in between - staying at the same block until something is pickable. (part, ref)."""
-    prefer = None
+    prefer = nudged_from = None
     for k in range(max_nudges + 1):
         ranked, parts = survey2(cell, runner, colour, ref)
+        if prefer is not None and not any(math.dist(p["c"], prefer) < 0.025 for p in ranked):
+            # the nudged block still isn't pickable: no progress - don't nudge it again this run (Yubo's run 09:2x: two
+            # stacked blues dragged 2 cm back and forth, cycles 18-19, 21 nudges; the blocks at the walls never got one)
+            NUDGE_FAILS.append((float(prefer[0]), float(prefer[1])))
+            if nudged_from is not None:
+                NUDGE_FAILS.append(nudged_from)
+            near = [p for p in parts if math.dist(p["c"], prefer) < 0.03]
+            if near:
+                NUDGE_FAILS.append((float(near[0]["c"][0]), float(near[0]["c"][1])))
+            print("   the nudge didn't make it pickable: a different block next")
         if ranked:
             if prefer is not None:  # the block just nudged into a pickable spot goes first (Yubo: it moved on to
                 near = [p for p in ranked if math.dist(p["c"], prefer) < 0.025]  # another block after nudging)
@@ -2727,6 +2737,7 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
             NUDGE_FAILS.append(tuple(float(v) for v in plan[0]["c"]))  # felt nothing / refused: another block next
             continue
         prefer = plan[4]
+        nudged_from = (float(plan[0]["c"][0]), float(plan[0]["c"][1]))
         ref = empty_reference(cell, runner, stop)
     return [], ref
 
