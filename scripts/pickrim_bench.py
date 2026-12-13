@@ -2443,7 +2443,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             return False
         try:  # look at it right where it now lies on its own, and finish it in this cycle
             route, part, colour = inspect_at_hover(cell, runner, stop, dict(part, c=np.asarray(dest), nbrs=[]))
-            if route == "UNKNOWN" or part.get("refined") or part.get("split"):
+            if route == "UNKNOWN" or ((part.get("refined") or part.get("split") or part.get("touching_any")) and route != "KIT"):
                 print(f"   still no clean look ({route}): leaving it for the next cycle")
                 return True
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
