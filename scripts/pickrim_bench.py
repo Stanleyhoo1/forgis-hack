@@ -2845,19 +2845,40 @@ def capture_block(cell, runner, stop, args) -> bool:
     return saved > 0
 
 
+CYCLE_T = {"t0": 0.0, "last": 0.0, "phases": {}}  # per-cycle phase seconds, printed by kit_until_empty
+
+
+def _mark(name: str) -> None:
+    now = time.time()
+    CYCLE_T["phases"][name] = CYCLE_T["phases"].get(name, 0.0) + now - CYCLE_T["last"]
+    CYCLE_T["last"] = now
+
+
+def cycle_times() -> str:
+    """'64 s: photo 3, survey 4, nudge 0, inspect 12, grip 15, place 30' for the cycle that just ended."""
+    total = time.time() - CYCLE_T["t0"]
+    ph = dict(CYCLE_T["phases"])
+    ph["place"] = ph.get("place", 0.0) + max(0.0, time.time() - CYCLE_T["last"])
+    order = ("photo", "survey", "nudge", "inspect", "grip", "place")
+    return f"{total:.0f} s: " + ", ".join(f"{k} {ph.get(k, 0.0):.0f}" for k in order)
+
+
 def kit_cycle(cell, runner, stop, args, n: int) -> bool:
     """The task: survey (touching blocks split) -> nudge if nothing is pickable -> hover -> INSPECT -> grip -> kit box
     (open, intact) / reject box (defect) / rim flip (closed side up; a later cycle inspects it open side up)."""
     global GRIP
     print(f"\n===== kit cycle {n} ({args.colour}) =====")
+    CYCLE_T.update(t0=time.time(), last=time.time(), phases={})
     GRIP = args.grip
     empty_ref = empty_reference(cell, runner, stop)
+    _mark("photo")
     route, tcp_over_underside, ref, colour = None, None, None, args.colour
     SKIPPED.clear()
     grip_tries = 0
     for attempt in range(1, 7):
         part = None
         ranked, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
+        _mark("survey")
         if not ranked:
             if IN_BIN_COUNT == 0:
                 print(f"   no {args.colour if args.colour != 'any' else ''} blocks left in the bin")
@@ -2869,6 +2890,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             return False
         try:
             route, part, colour = choose_and_inspect(cell, runner, stop, ranked[:4])
+            _mark("inspect")
             if part.get("refined") or part.get("split") or part.get("touching_any"):
                 if route in ("REJECT", "UNKNOWN"):
                     print(f"   it touches another block: a cut-out outline looks damaged, so no {route} on it")
@@ -2899,6 +2921,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                       "nudging the others frees one)")
                 continue
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
+            _mark("grip")
             break
         except RuntimeError as e:
             retryable(cell, stop, e)
@@ -2989,7 +3012,10 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
         print(f"   nothing pickable: nudge {k + 1}/{max_nudges}")
         STATS["nudge"] += 1
         try:
+            _t_n = time.time()
             ok = nudge(cell, runner, stop, plan)
+            CYCLE_T["phases"]["nudge"] = CYCLE_T["phases"].get("nudge", 0.0) + time.time() - _t_n
+            CYCLE_T["phases"]["survey"] = CYCLE_T["phases"].get("survey", 0.0) - (time.time() - _t_n)
         except ValueError as e:  # a guarded move refused it (walls): nothing moved; another block next
             print(f"   nudge refused before moving ({str(e)[:90]}): another block")
             ok = False
@@ -3101,6 +3127,7 @@ def kit_until_empty(cell, runner, stop, args) -> int:
     while n < 60:
         n += 1
         res = kit_cycle(cell, runner, stop, args, n)
+        print(f"   cycle {n} took {cycle_times()}")
         print(f"   so far: kit {STATS['kit']}, reject {STATS['reject']}, flips {STATS['flip']}, "
               f"set apart {STATS['isolate']}, nudges {STATS['nudge']}")
         if getattr(cell, "halted", None) or stop.is_set():
@@ -3221,6 +3248,7 @@ def main() -> int:
         if args.fast_descent is not None:
             FAST["descent"], FAST["pre_tips_m"] = True, max(0.04, float(args.fast_descent))
         runner.move_j_speed = 0.25
+        FAST["log"] = []  # every move, checked after the run (fast_log_report)
         print(f"--fast: free-space move_l {FAST['lin']:.2f} m/s (tips >= {FAST['clear_m'] * 100:.0f} cm over the rims), "
               f"move_j {runner.move_j_speed:.2f} rad/s - review build")
     if args.detector:
@@ -3315,6 +3343,32 @@ def main() -> int:
     except Exception as e:  # a refused or guarded move: report, stop, stay put
         print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop_once()}")
         return 1
+    finally:
+        if FAST["on"]:
+            fast_log_report(runner)
+
+
+def fast_log_report(runner) -> None:
+    """--fast: every move of the run (speed, start, end) to OUT/fast_moves_<time>.json, and Yubo's after-run check:
+    the lowest fingertips (and held block) of the fast move_l legs against the threshold; none below it."""
+    from forgis import tool as _T
+    log = FAST["log"] or []
+    ref = max(float(runner.floor.source_bin.wall_top_z_m), FAST["rim_ref_m"])
+    thr = ref + FAST["clear_m"]
+    fast = [m for m in log if m["kind"] == "move_l" and m.get("speed") == FAST["lin"] and m.get("start")
+            and m.get("label") != "fast:pre-descent"]
+    lows = [min(float(m["start"][2]), float(m["end"][2])) - _T.FINGERTIP_BELOW_TCP_M - FAST["held_m"] for m in fast]
+    bad = [m for m, lo in zip(fast, lows) if lo < thr - 1e-4]
+    pre = [m for m in log if m.get("label") == "fast:pre-descent"]
+    OUT.mkdir(parents=True, exist_ok=True)
+    f = OUT / f"fast_moves_{time.strftime('%H%M%S')}.json"
+    f.write_text(json.dumps(log, default=float))
+    print(f"\n--fast check: {len(log)} moves logged -> {f}")
+    print(f"  fast move_l legs {len(fast)}: lowest tips (held block incl.) {min(lows, default=float('nan')) - ref:.3f} m over "
+          f"the reference rim {ref:.3f} (rule >= {FAST['clear_m']:.3f}); below the rule: {len(bad)}"
+          + (f" -> {[m.get('label') for m in bad]}" if bad else " (none)"))
+    print(f"  fast grasp descents: {len(pre)} ({'--fast-descent on' if FAST['descent'] else 'off'}); "
+          f"move_j at {runner.move_j_speed} rad/s")
 
 
 if __name__ == "__main__":
