@@ -1,0 +1,54 @@
+{
+ "source": "data/cam1_present/20261213-084537_held-near (scripts/cam1_present_test.py, live, 2026-12-13)",
+ "note": "black block, 0.20 m, no torch (the held-near pose): all 3 shots consistent",
+ "step": "held-near",
+ "distance_m": 0.2,
+ "state_at_target": {
+  "position": [
+   -2.2207725683795374,
+   -1.2282164853862305,
+   1.6344741026507776,
+   -0.405616359119751,
+   -2.2043331305133265,
+   -1.574801270161764
+  ],
+  "position_deg": [
+   -127.241,
+   -70.372,
+   93.648,
+   -23.24,
+   -126.299,
+   -90.229
+  ]
+ },
+ "gripper_at_capture": {
+  "reading_m": 0.060941176470588235,
+  "opening_mm": 39.0
+ },
+ "captures_cam1": [
+  {
+   "file": "cam1_0.jpg",
+   "latency_s": 2.097,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_1.jpg",
+   "latency_s": 0.106,
+   "size": [
+    1024,
+    768
+   ]
+  },
+  {
+   "file": "cam1_2.jpg",
+   "latency_s": 0.143,
+   "size": [
+    1024,
+    768
+   ]
+  }
+ ]
+}
