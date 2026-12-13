@@ -1051,9 +1051,18 @@ def hover_over(cell, runner, stop, xy, colour: str) -> None:
     x, y = float(xy[0]), float(xy[1])
     fz = float(runner.floor.z_at(x, y))
     pre = runner.preopen_actual_mm(colour)
+    hx, hy = x - float(cam[0]), y - float(cam[1])
+    hz = fz + runner.inspect_height_m
+    # cam2 is 5.4 cm off the claw: over a block near a wall the claw sits nearer that wall, its tips below the rim at
+    # the usual height (live 03:5x: refused). Rise until it clears (as #34's survey does); else skip this block.
+    while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
+        hz += 0.01
+        if hz > fz + runner.inspect_height_m + 0.10:
+            raise RuntimeError("no hover height over this block clears the walls")
+    if hz > fz + runner.inspect_height_m + 1e-6:
+        print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
     open_gripper_mm(runner, pre, stop)
-    move_l(runner, [x - float(cam[0]), y - float(cam[1]), fz + runner.inspect_height_m], qs, stop, check_walls=True,
-           opening_mm=pre, label="hover")
+    move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
     time.sleep(0.5)
     runner._target_xyz = [x, y, fz]
 
@@ -1905,7 +1914,13 @@ def choose_and_inspect(cell, runner, stop, ranked: list):
         route, part, colour = inspect_at_hover(cell, runner, stop, ranked[0])
         return route, part, colour
     for k, cand in enumerate(untried):
-        route, part, colour = inspect_at_hover(cell, runner, stop, cand)
+        try:
+            route, part, colour = inspect_at_hover(cell, runner, stop, cand)
+        except (RuntimeError, ValueError) as e:
+            if k == len(untried) - 1:
+                raise RuntimeError(f"no candidate could be looked at ({e})") from e
+            print(f"   can't look at this one ({e}): next candidate")
+            continue
         if route == "FLIP" and k < len(untried) - 1:
             DEFERRED.append((float(part["c"][0]), float(part["c"][1])))
             print("   closed side up: later - first the blocks that can go into a box")
