@@ -35,14 +35,14 @@ def runner(inner_ok=True):
 
 def test_low_moves_near_the_near_wall_are_refused():
     r, calls = runner()
-    for x, y in ((0.25, SB.y_min + 0.01), (0.17, SB.y_min + 0.05), (0.34, SB.y_min + 0.099)):
+    for x, y in ((0.25, SB.y_min + 0.01), (0.17, SB.y_min + 0.05), (0.34, SB.y_min + 0.069)):
         ok, why = r.check_bin_wall_clearance(x, y, LOW, opening_mm=0.0, quat=[1, 0, 0, 0])
         assert not ok and "cam1 keep-out" in why
     assert calls == []
 
 
 @pytest.mark.parametrize("x, y, z", [
-    (0.25, SB.y_min + 0.101, LOW),                        # 10 cm out
+    (0.25, SB.y_min + 0.071, LOW),                        # 7 cm out
     (0.165, SB.y_min + 0.02, LOW),                        # west of the camera box
     (0.25, SB.y_min + 0.02, SB.wall_top_z_m + 0.021 + 0.032),  # tips 2 cm over the rim
 ])
@@ -85,10 +85,10 @@ def test_rim_flips_go_to_the_east_wall(monkeypatch):
 
 
 def test_no_rim_spot_in_the_zone(monkeypatch):
-    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.09, 0.59)))
+    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.06, 0.59)))
     monkeypatch.setattr(pb, "BIN_POINTS", np.empty((0, 2)))
     assert pb.free_rim_along("east", None) == (0.59, True)
-    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.09,)))
+    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.06,)))
     assert pb.free_rim_along("east", None)[1] is False
 
 
@@ -101,3 +101,18 @@ def test_kit_cycle_ends_when_only_keep_out_blocks_are_left(monkeypatch):
     assert pb.kit_cycle(None, None, None, args, 1) == "cam1"
     monkeypatch.setattr(pb, "CAM1_LEFT", 1)
     assert pb.kit_cycle(None, None, None, args, 1) is False
+
+
+def test_no_knock_off_while_the_keep_out_is_on(monkeypatch):
+    knocks = []
+    monkeypatch.setattr(pb, "check_pose", lambda: ([0.24, 0.5, 0.3], [1, 0, 0, 0]))
+    monkeypatch.setattr(pb, "move_l", lambda *a, **k: None)
+    monkeypatch.setattr(pb.time, "sleep", lambda s: None)
+    monkeypatch.setattr(pb, "jaws_stuck", lambda *a: 1)
+    monkeypatch.setattr(pb, "knock_off", lambda *a: knocks.append(a))
+    cell = SimpleNamespace(gripper_open=lambda: None)
+    assert pb.release_check(cell, None, None, b"") is False
+    assert knocks == []
+    monkeypatch.setattr(pb, "CAM1_WALL_M", 0.0)
+    pb.release_check(cell, None, None, b"")
+    assert len(knocks) == 2

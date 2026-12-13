@@ -1132,7 +1132,7 @@ OUTER_REACH_M = 0.045  # --outer-reach: the widest part past the tips' gap. Stan
 # x 0.19). Until the bench checks its planned poses against fk's keep-out: no TCP xy within CAM1_WALL_M of the near
 # wall at x >= CAM1_X_MIN_M with the tips under the rim (grasps, nudge presses and drags, set-downs, and so their
 # descent columns). --cam1-wall 0 turns it off.
-CAM1_WALL_M = 0.10
+CAM1_WALL_M = 0.07
 CAM1_X_MIN_M = 0.17
 CAM1_LEFT = 0  # blocks the last survey skipped for it
 
@@ -2051,6 +2051,9 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     cell.gripper_open()
     time.sleep(0.8)
     side = jaws_stuck(cell, empty_ref, "after_release", runner, stop)
+    if side in (-1, 1) and CAM1_WALL_M > 0:
+        print("   knock-off is in cam1's keep-out (the forearm reaches cam1's stack at the near wall): not knocking")
+        return False
     for k, above in enumerate((0.012, 0.006)):
         if side == 0:
             return True
@@ -2879,7 +2882,7 @@ def main() -> int:
     ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
                     help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
-    ap.add_argument("--cam1-wall", type=float, default=0.10,
+    ap.add_argument("--cam1-wall", type=float, default=0.07,
                     help="no low move within this many m of the bin's near wall at x >= 0.17 (cam1's stack; 0: off)")
     ap.add_argument("--nudges", type=int, default=3, help="press-and-drag nudges toward the middle when nothing is pickable")
     ap.add_argument("--wall-model", choices=("runner", "height"), default="runner",
@@ -2937,6 +2940,9 @@ def main() -> int:
     add_cam1_keep_out(runner)
     print(f"cam1 keep-out: no low move within {CAM1_WALL_M * 100:.0f} cm of the near wall at x >= {CAM1_X_MIN_M}"
           if CAM1_WALL_M > 0 else "cam1 keep-out: OFF (--cam1-wall 0)")
+    if CAM1_WALL_M > 0 and args.mode == "rim" and args.rim_wall == "near":
+        print("not moving: the near wall's rim is in cam1's keep-out; use --rim-wall east or west (or --cam1-wall 0)")
+        return 1
     if args.air_margin is not None:
         print(f"wall check air margin {runner.finger_pad_margin_m * 1000:.0f} -> {args.air_margin * 1000:.0f} mm (operator)")
         runner.finger_pad_margin_m = float(args.air_margin)
