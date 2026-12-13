@@ -2136,6 +2136,414 @@ class TestResilientCell(unittest.TestCase):
             # 6. Verify test harness isolation: FORGIS_STOP_LATCH is never leaked into TestResilientCell tests
             self.assertNotIn("FORGIS_STOP_LATCH", os.environ)
 
+    @staticmethod
+    def _wait_until(pred, *, timeout: float = 2.0, poll_s: float = 0.005) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(poll_s)
+        return bool(pred())
+
+    def _wait_watcher_done(self, rc: ResilientCell, *, timeout: float = 2.0) -> None:
+        ok = self._wait_until(
+            lambda: (not rc._inflight_watcher_running)
+            and (rc._inflight_watcher_thread is None or not rc._inflight_watcher_thread.is_alive()),
+            timeout=timeout,
+        )
+        self.assertTrue(ok, "ResilientCell in-flight watcher thread did not exit cleanly!")
+
+    def test_365_delayed_move_j_stopped_by_rc_stop_across_timing_offsets(self) -> None:
+        # Reproduce Yubo's #365 race: move_j passes _check_not_stopped(), blocks in connect/POLLOUT,
+        # rc.stop() fires while blocked, then move_j finally reaches the cell AFTER the initial stop().
+        # Verify 0/N trials end with an unstopped moving arm across timing offsets & failing primary stop()!
+        trials = [
+            # (connect_delay_s, stop_delay_s, blocking_move, fail_first_stop)
+            (0.06, 0.005, False, False),
+            (0.08, 0.015, True, False),
+            (0.12, 0.025, False, False),
+            (0.16, 0.040, True, False),
+            (0.22, 0.050, False, False),
+            (0.28, 0.080, True, False),
+            (0.18, 0.030, False, True),   # primary rc.stop() raises Unreachable!
+            (0.24, 0.060, True, True),    # primary rc.stop() raises Unreachable + blocking move!
+        ]
+        for idx, (connect_delay_s, stop_delay_s, blocking_move, fail_first_stop) in enumerate(trials):
+            with self.subTest(
+                trial=idx,
+                connect_delay_s=connect_delay_s,
+                stop_delay_s=stop_delay_s,
+                blocking_move=blocking_move,
+                fail_first_stop=fail_first_stop,
+            ):
+                class _DelayedMoveCell:
+                    def __init__(self) -> None:
+                        self.lock = threading.Lock()
+                        self.move_entered = threading.Event()
+                        self.stop_ev = threading.Event()
+                        self.arm_moving = False
+                        self.events: list[tuple[float, str]] = []
+                        self.stop_attempts = 0
+
+                    def move_j(self, joints, **_kw) -> str:
+                        self.move_entered.set()
+                        # Simulate cell_api connect/POLLOUT wait before packet reaches cell
+                        time.sleep(connect_delay_s)
+                        with self.lock:
+                            self.arm_moving = True
+                            self.stop_ev.clear()
+                            self.events.append((time.monotonic(), "move_j_delivered"))
+                        if blocking_move:
+                            if self.stop_ev.wait(timeout=1.5):
+                                raise CellError("stopped by follow-up")
+                        return "ok"
+
+                    def stop(self) -> str:
+                        with self.lock:
+                            self.stop_attempts += 1
+                            if fail_first_stop and self.stop_attempts == 1:
+                                raise Unreachable("transient drop on initial stop")
+                            self.arm_moving = False
+                            self.events.append((time.monotonic(), "stop"))
+                        self.stop_ev.set()
+                        return "stopped"
+
+                raw = _DelayedMoveCell()
+                rc = ResilientCell(
+                    raw,
+                    inflight_poll_interval_s=0.02,
+                    inflight_stop_interval_s=0.04,
+                    max_move_retries=0,
+                )
+                move_err: list[BaseException] = []
+
+                def _run_move() -> None:
+                    try:
+                        rc.move_j([0.0] * 6)
+                    except BaseException as exc:
+                        move_err.append(exc)
+
+                mt = threading.Thread(target=_run_move, daemon=True)
+                mt.start()
+                self.assertTrue(raw.move_entered.wait(timeout=1.0))
+                time.sleep(stop_delay_s)
+
+                if fail_first_stop:
+                    with self.assertRaises(Unreachable):
+                        rc.stop()
+                else:
+                    self.assertEqual(rc.stop(), "stopped")
+
+                mt.join(timeout=2.0)
+                self.assertFalse(mt.is_alive())
+                self._wait_watcher_done(rc, timeout=2.0)
+
+                with raw.lock:
+                    self.assertFalse(raw.arm_moving, f"Trial {idx}: arm left moving unstopped! events={raw.events}")
+                    ev_names = [e[1] for e in raw.events]
+                    self.assertIn("move_j_delivered", ev_names)
+                    last_move_idx = max(i for i, name in enumerate(ev_names) if name == "move_j_delivered")
+                    stops_after_move = [i for i, name in enumerate(ev_names) if name == "stop" and i > last_move_idx]
+                    self.assertTrue(
+                        stops_after_move,
+                        f"Trial {idx}: no follow-up stop() landed AFTER late move_j! events={ev_names}",
+                    )
+                self.assertTrue(rc.stop_latched)
+
+    def test_365_delayed_move_j_stopped_by_external_monitor_stop_latch_without_rc_stop(self) -> None:
+        # External monitor writes stop_latch (controls.stop() simulation; rc.stop() is NEVER called!).
+        # Covers BOTH short flight (< 50 ms poll tick, caught at exit) and long flight (> 50 ms poll tick).
+        with tempfile.TemporaryDirectory() as td:
+            for label, connect_delay_s, latch_delay_s, blocking_move in (
+                ("short_lt_poll", 0.025, 0.005, False),
+                ("medium_nonblocking", 0.16, 0.02, False),
+                ("long_blocking", 0.22, 0.03, True),
+            ):
+                with self.subTest(case=label):
+                    latch = Path(td) / f"stop_latch_{label}"
+                    start_wall = 1_700_005_000.0
+
+                    class _MonitorRaceCell:
+                        def __init__(self) -> None:
+                            self.lock = threading.Lock()
+                            self.move_entered = threading.Event()
+                            self.stop_ev = threading.Event()
+                            self.arm_moving = False
+                            self.events: list[str] = []
+
+                        def move_j(self, joints, **_kw) -> str:
+                            self.move_entered.set()
+                            time.sleep(connect_delay_s)
+                            with self.lock:
+                                self.arm_moving = True
+                                self.stop_ev.clear()
+                                self.events.append("move_j_delivered")
+                            if blocking_move:
+                                if self.stop_ev.wait(timeout=1.5):
+                                    raise CellError("stopped by monitor-latch watcher")
+                            return "ok"
+
+                        def stop(self) -> str:
+                            with self.lock:
+                                self.arm_moving = False
+                                self.events.append("stop")
+                            self.stop_ev.set()
+                            return "stopped"
+
+                    raw = _MonitorRaceCell()
+                    rc = ResilientCell(
+                        raw,
+                        stop_latch_path=latch,
+                        wall_time_fn=lambda: start_wall,
+                        inflight_poll_interval_s=0.04,
+                        inflight_stop_interval_s=0.05,
+                        max_move_retries=0,
+                    )
+
+                    def _run_move() -> None:
+                        try:
+                            rc.move_j([0.0] * 6)
+                        except BaseException:
+                            pass
+
+                    mt = threading.Thread(target=_run_move, daemon=True)
+                    mt.start()
+                    self.assertTrue(raw.move_entered.wait(timeout=1.0))
+                    time.sleep(latch_delay_s)
+
+                    # Simulate external monitor controls.stop(): writes stop_latch + sends early stop on its own cell
+                    latch.write_text(f"{start_wall + 1.0:.6f}\n", encoding="utf-8")
+                    raw.stop()  # early monitor stop while move_j is still blocked in POLLOUT!
+
+                    mt.join(timeout=2.0)
+                    self.assertFalse(mt.is_alive())
+                    self._wait_watcher_done(rc, timeout=2.0)
+
+                    with raw.lock:
+                        self.assertFalse(raw.arm_moving, f"{label}: arm left moving! events={raw.events}")
+                        last_move = max(i for i, name in enumerate(raw.events) if name == "move_j_delivered")
+                        self.assertTrue(
+                            any(name == "stop" and i > last_move for i, name in enumerate(raw.events)),
+                            f"{label}: watcher missed post-delivery stop! events={raw.events}",
+                        )
+                    self.assertTrue(rc.stop_latched)
+
+    def test_365_delayed_gripper_freedrive_jog_servo_targeted_followup_stops(self) -> None:
+        # Verify targeted follow-up stops fire for gripper_move, freedrive(True), jog_start, and servo
+        # even when underlying stop() raises!
+        with tempfile.TemporaryDirectory() as td:
+            for kind in ("gripper", "freedrive", "jog", "servo"):
+                with self.subTest(kind=kind):
+                    latch = Path(td) / f"latch_{kind}"
+                    start_wall = 1_700_006_000.0
+
+                    class _ActuatorCell:
+                        def __init__(self) -> None:
+                            self.lock = threading.Lock()
+                            self.entered = threading.Event()
+                            self.gripper_moving = False
+                            self.freedrive_on = False
+                            self.jogging = False
+                            self.servoing = False
+                            self.events: list[str] = []
+
+                        def gripper_move(self, width, force) -> dict[str, Any]:
+                            self.entered.set()
+                            time.sleep(0.14)
+                            with self.lock:
+                                self.gripper_moving = True
+                                self.events.append("gripper_move_delivered")
+                            return {"width": width}
+
+                        def freedrive(self, on: bool) -> str:
+                            if on:
+                                self.entered.set()
+                                time.sleep(0.14)
+                                with self.lock:
+                                    self.freedrive_on = True
+                                    self.events.append("freedrive_on_delivered")
+                                return "on"
+                            with self.lock:
+                                self.freedrive_on = False
+                                self.events.append("freedrive_off")
+                            return "off"
+
+                        def jog_start(self, *_a, **_kw) -> str:
+                            self.entered.set()
+                            time.sleep(0.14)
+                            with self.lock:
+                                self.jogging = True
+                                self.events.append("jog_start_delivered")
+                            return "jogging"
+
+                        def servo(self, times, positions) -> str:
+                            self.entered.set()
+                            time.sleep(0.14)
+                            with self.lock:
+                                self.servoing = True
+                                self.events.append("servo_delivered")
+                            return "ok"
+
+                        def stop(self) -> str:
+                            with self.lock:
+                                self.events.append("stop_err")
+                            # Force stop() to fail so we also prove per-RPC try/except isolation!
+                            raise Unreachable("arm stop blipped")
+
+                        def gripper_stop(self) -> str:
+                            with self.lock:
+                                self.gripper_moving = False
+                                self.events.append("gripper_stop")
+                            return "stopped"
+
+                        def jog_stop(self) -> str:
+                            with self.lock:
+                                self.jogging = False
+                                self.events.append("jog_stop")
+                            return "stopped"
+
+                        def servo_stop(self) -> str:
+                            with self.lock:
+                                self.servoing = False
+                                self.events.append("servo_stop")
+                            return "stopped"
+
+                    raw = _ActuatorCell()
+                    rc = ResilientCell(
+                        raw,
+                        stop_latch_path=latch,
+                        wall_time_fn=lambda: start_wall,
+                        inflight_poll_interval_s=0.02,
+                        inflight_stop_interval_s=0.04,
+                    )
+
+                    def _invoke() -> None:
+                        try:
+                            if kind == "gripper":
+                                rc.gripper_move(0.05, 40.0)
+                            elif kind == "freedrive":
+                                rc.freedrive(True)
+                            elif kind == "jog":
+                                rc.jog_start()
+                            else:
+                                rc.servo([0.1], [[0.0] * 6])
+                        except BaseException:
+                            pass
+
+                    mt = threading.Thread(target=_invoke, daemon=True)
+                    mt.start()
+                    self.assertTrue(raw.entered.wait(timeout=1.0))
+                    time.sleep(0.02)
+
+                    if kind == "freedrive":
+                        # Test monitor latch path for freedrive(True)
+                        latch.write_text(f"{start_wall + 1.0:.6f}\n", encoding="utf-8")
+                    else:
+                        with self.assertRaises(Unreachable):
+                            rc.stop()
+
+                    mt.join(timeout=2.0)
+                    self.assertFalse(mt.is_alive())
+                    self._wait_watcher_done(rc, timeout=2.0)
+
+                    with raw.lock:
+                        if kind == "gripper":
+                            self.assertFalse(raw.gripper_moving, raw.events)
+                            d_idx = raw.events.index("gripper_move_delivered")
+                            self.assertTrue(any(e == "gripper_stop" for e in raw.events[d_idx + 1 :]), raw.events)
+                        elif kind == "freedrive":
+                            self.assertFalse(raw.freedrive_on, raw.events)
+                            d_idx = raw.events.index("freedrive_on_delivered")
+                            self.assertTrue(any(e == "freedrive_off" for e in raw.events[d_idx + 1 :]), raw.events)
+                        elif kind == "jog":
+                            self.assertFalse(raw.jogging, raw.events)
+                            d_idx = raw.events.index("jog_start_delivered")
+                            self.assertTrue(any(e == "jog_stop" for e in raw.events[d_idx + 1 :]), raw.events)
+                        else:
+                            self.assertFalse(raw.servoing, raw.events)
+                            d_idx = raw.events.index("servo_delivered")
+                            self.assertTrue(any(e == "servo_stop" for e in raw.events[d_idx + 1 :]), raw.events)
+
+    def test_365_watcher_exits_cleanly_zero_leaked_threads_and_no_lock_deadlock(self) -> None:
+        # 1. Normal unstopped move: watcher exits cleanly, 0 leaked threads, 0 spurious stop() calls!
+        class _CleanCell:
+            def __init__(self) -> None:
+                self.stop_calls = 0
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self.stop_seen_free_lock: list[bool] = []
+                self.rc_ref: ResilientCell | None = None
+
+            def move_l(self, pose, **_kw) -> str:
+                self.entered.set()
+                self.release.wait(timeout=2.0)
+                return "ok"
+
+            def stop(self) -> str:
+                self.stop_calls += 1
+                rc = self.rc_ref
+                if rc is not None:
+                    # Verify neither _lock nor _inflight_lock is held during follow-up stop()!
+                    res: list[bool] = []
+
+                    def _probe() -> None:
+                        a1 = rc._lock.acquire(blocking=False)
+                        if a1:
+                            rc._lock.release()
+                        a2 = rc._inflight_lock.acquire(blocking=False)
+                        if a2:
+                            rc._inflight_lock.release()
+                        res.append(a1 and a2)
+
+                    pt = threading.Thread(target=_probe)
+                    pt.start()
+                    pt.join(timeout=1.0)
+                    self.stop_seen_free_lock.append(bool(res and res[0]))
+                return "stopped"
+
+        raw = _CleanCell()
+        rc = ResilientCell(raw, inflight_poll_interval_s=0.02, inflight_stop_interval_s=0.03)
+        raw.rc_ref = rc
+        raw.release.set()
+
+        self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+        self._wait_watcher_done(rc, timeout=2.0)
+        self.assertEqual(raw.stop_calls, 0)
+
+        # 2. Stopped move: watcher calls stop() outside both _lock and _inflight_lock and exits cleanly!
+        raw.release.clear()
+        raw.entered.clear()
+        mt = threading.Thread(target=lambda: rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), daemon=True)
+        mt.start()
+        self.assertTrue(raw.entered.wait(timeout=1.0))
+
+        # Even if a caller holds _lock while watcher sends follow-up stop(), watcher never deadlocks!
+        rc.stop()
+        self.assertTrue(self._wait_until(lambda: raw.stop_calls >= 2, timeout=1.0))
+        self.assertTrue(raw.stop_seen_free_lock and all(raw.stop_seen_free_lock))
+
+        raw.release.set()
+        mt.join(timeout=2.0)
+        self._wait_watcher_done(rc, timeout=2.0)
+
+        # 3. Watcher is strictly bounded by move_timeout_s even if a wedged motion never returns quickly!
+        raw_wedged = _CleanCell()
+        rc_bounded = ResilientCell(
+            raw_wedged,
+            move_timeout_s=0.12,
+            inflight_poll_interval_s=0.02,
+            inflight_stop_interval_s=0.03,
+        )
+        wt = threading.Thread(target=lambda: rc_bounded.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), daemon=True)
+        wt.start()
+        self.assertTrue(raw_wedged.entered.wait(timeout=1.0))
+        self._wait_watcher_done(rc_bounded, timeout=1.5)
+        raw_wedged.release.set()
+        wt.join(timeout=2.0)
+        self._wait_watcher_done(rc_bounded, timeout=1.5)
+        watcher_threads = [t for t in threading.enumerate() if t.name == "ResilientCell-inflight-watcher"]
+        self.assertEqual(watcher_threads, [], f"Leaked watcher threads: {watcher_threads}")
+
 
 if __name__ == "__main__":
     unittest.main()

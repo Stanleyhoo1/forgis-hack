@@ -90,6 +90,8 @@ DEFAULT_STOP_BACKOFF_S = 0.25
 DEFAULT_POLL_INTERVAL_S = 0.5
 DEFAULT_STILL_SETTLE_S = 0.25
 DEFAULT_STILL_TIMEOUT_S = 30.0
+DEFAULT_INFLIGHT_POLL_INTERVAL_S = 0.05
+DEFAULT_INFLIGHT_STOP_INTERVAL_S = 0.10
 STILL_MAX_DQ_RAD = 0.002
 STILL_MAX_DP_M = 0.001
 GRIPPER_AT_TARGET_TOL_M = 0.002
@@ -261,6 +263,8 @@ class ResilientCell:
         stop_event: Any = None,
         stop_latch_path: str | Path | None = None,
         use_monitor_stop_latch: bool = DEFAULT_USE_MONITOR_STOP_LATCH,
+        inflight_poll_interval_s: float = DEFAULT_INFLIGHT_POLL_INTERVAL_S,
+        inflight_stop_interval_s: float = DEFAULT_INFLIGHT_STOP_INTERVAL_S,
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         wall_time_fn: Callable[[], float] | None = None,
@@ -319,6 +323,21 @@ class ResilientCell:
         self._stop_latched = False
         self._wrapper_stop_latched = False
         self._file_stop_latched = False
+
+        # Dedicated in-flight motion tracker & active STOP/monitor-latch watcher state.
+        # _inflight_lock is NEVER held during RPCs or filesystem I/O and NEVER nested with _lock.
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_calls: dict[int, str] = {}
+        self._inflight_next_id = 0
+        self._inflight_stop_triggered = False
+        self._stopped_flight_kinds: set[str] = set()
+        self._inflight_watcher_running = False
+        self._inflight_watcher_thread: threading.Thread | None = None
+        self._inflight_wake_gen = 0
+        self._inflight_latest_start_mono = 0.0
+        self._inflight_poll_interval_s = _positive_float(inflight_poll_interval_s, "inflight_poll_interval_s")
+        self._inflight_stop_interval_s = _positive_float(inflight_stop_interval_s, "inflight_stop_interval_s")
 
         # Telemetry counters
         self._retries = 0
@@ -392,6 +411,10 @@ class ResilientCell:
             self._wrapper_stop_latched = False
             self._file_stop_latched = False
             self._start_time = float(self._wall_time())
+        with self._inflight_lock:
+            if not self._inflight_calls:
+                self._inflight_stop_triggered = False
+                self._stopped_flight_kinds.clear()
 
     @property
     def retries(self) -> int:
@@ -449,6 +472,229 @@ class ResilientCell:
                     set_fn()
                 except Exception:
                     pass
+        # If any motion/actuator call is already in flight (e.g. blocked in ZMQ connect/POLLOUT),
+        # activate/wake the in-flight watcher immediately so follow-up stops land after it connects.
+        t_to_start: threading.Thread | None = None
+        with self._inflight_lock:
+            if self._inflight_calls:
+                self._inflight_stop_triggered = True
+                self._stopped_flight_kinds.update(self._inflight_calls.values())
+                if not self._inflight_watcher_running:
+                    self._inflight_watcher_running = True
+                    t_to_start = threading.Thread(
+                        target=self._inflight_watcher_loop,
+                        name="ResilientCell-inflight-watcher",
+                        daemon=True,
+                    )
+                    self._inflight_watcher_thread = t_to_start
+                else:
+                    self._inflight_wake_gen += 1
+                    self._inflight_cond.notify_all()
+        if t_to_start is not None:
+            try:
+                t_to_start.start()
+            except BaseException:
+                with self._inflight_lock:
+                    self._inflight_watcher_running = False
+                    self._inflight_cond.notify_all()
+
+    @staticmethod
+    def _inflight_cmd_kind(name: str) -> str:
+        if name.startswith("gripper"):
+            return "gripper"
+        if name == "freedrive":
+            return "freedrive"
+        if name.startswith("jog"):
+            return "jog"
+        if name.startswith("servo"):
+            return "servo"
+        return "arm"
+
+    def _enter_inflight(self, name: str) -> int:
+        """Register a motion/actuator call in-flight with Dekker STOP re-check and active watcher."""
+        kind = self._inflight_cmd_kind(name)
+        t_to_start: threading.Thread | None = None
+        now_mono = time.monotonic()
+        with self._inflight_lock:
+            self._inflight_next_id += 1
+            call_id = self._inflight_next_id
+            self._inflight_calls[call_id] = kind
+            self._inflight_latest_start_mono = now_mono
+            if self._inflight_stop_triggered:
+                self._stopped_flight_kinds.add(kind)
+        # Dekker re-check AFTER registering in-flight (OUTSIDE all locks so latch file I/O never holds a lock).
+        try:
+            self._check_not_stopped(name)
+        except BaseException:
+            self._exit_inflight(call_id, aborted_before_send=True)
+            raise
+        with self._inflight_lock:
+            if call_id in self._inflight_calls:
+                if not self._inflight_watcher_running:
+                    self._inflight_watcher_running = True
+                    t_to_start = threading.Thread(
+                        target=self._inflight_watcher_loop,
+                        name="ResilientCell-inflight-watcher",
+                        daemon=True,
+                    )
+                    self._inflight_watcher_thread = t_to_start
+                else:
+                    self._inflight_wake_gen += 1
+                    self._inflight_cond.notify_all()
+        if t_to_start is not None:
+            try:
+                t_to_start.start()
+            except BaseException:
+                with self._inflight_lock:
+                    self._inflight_watcher_running = False
+                    self._inflight_cond.notify_all()
+                raise
+        return call_id
+
+    def _exit_inflight(self, call_id: int, *, aborted_before_send: bool = False) -> None:
+        """Remove a completed motion/actuator call and wake watcher for post-drain stop or clean exit."""
+        # Fast catch outside all locks: if STOP / monitor stop_latch tripped while a short call was in flight
+        # (before the watcher's next 50 ms poll tick), ensure the post-drain stop pass still fires.
+        stopped_at_exit = (not aborted_before_send) and self._is_stop_latched()
+        t_to_start: threading.Thread | None = None
+        with self._inflight_lock:
+            kind = self._inflight_calls.pop(call_id, None)
+            if not aborted_before_send and kind is not None and (stopped_at_exit or self._inflight_stop_triggered):
+                self._inflight_stop_triggered = True
+                self._stopped_flight_kinds.add(kind)
+                if not self._inflight_watcher_running:
+                    self._inflight_watcher_running = True
+                    t_to_start = threading.Thread(
+                        target=self._inflight_watcher_loop,
+                        name="ResilientCell-inflight-watcher",
+                        daemon=True,
+                    )
+                    self._inflight_watcher_thread = t_to_start
+            if not self._inflight_calls or stopped_at_exit:
+                self._inflight_wake_gen += 1
+                self._inflight_cond.notify_all()
+        if t_to_start is not None:
+            try:
+                t_to_start.start()
+            except BaseException:
+                with self._inflight_lock:
+                    self._inflight_watcher_running = False
+                    self._inflight_cond.notify_all()
+
+    def _send_inflight_followup_stops(self, kinds: set[str]) -> None:
+        """Send targeted underlying stop commands directly outside ``_lock`` / ``_inflight_lock``."""
+        calls: list[tuple[str, tuple[Any, ...]]] = [("stop", ())]
+        if "gripper" in kinds:
+            calls.append(("gripper_stop", ()))
+        if "freedrive" in kinds:
+            calls.append(("freedrive", (False,)))
+        if "jog" in kinds:
+            calls.append(("jog_stop", ()))
+        if "servo" in kinds:
+            calls.append(("servo_stop", ()))
+        for method_name, call_args in calls:
+            fn = getattr(self._cell, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                fn(*call_args)
+            except Exception as exc:
+                self._log.warning("ResilientCell in-flight follow-up %s failed: %s", method_name, exc)
+
+    def _inflight_watcher_loop(self) -> None:
+        """Daemon watcher active ONLY while in-flight motion/actuator calls exist or post-drain stops remain."""
+        stop_active_for_flight = False
+        try:
+            while True:
+                # 1. Inspect in-flight state FIRST so an already-drained normal flight exits cleanly
+                #    without doing unnecessary post-flight stop_latch filesystem I/O.
+                with self._inflight_lock:
+                    gen = self._inflight_wake_gen
+                    active_kinds = set(self._inflight_calls.values())
+                    latest_start = self._inflight_latest_start_mono
+                    triggered = self._inflight_stop_triggered
+                    if not active_kinds:
+                        if (triggered or stop_active_for_flight) and self._stopped_flight_kinds:
+                            send_kinds = set(self._stopped_flight_kinds)
+                            self._stopped_flight_kinds.clear()
+                            self._inflight_stop_triggered = False
+                            stop_active_for_flight = False
+                            do_post_drain = True
+                        else:
+                            self._inflight_stop_triggered = False
+                            self._stopped_flight_kinds.clear()
+                            self._inflight_watcher_running = False
+                            self._inflight_cond.notify_all()
+                            return
+                    else:
+                        do_post_drain = False
+                        # If not yet triggered by rc.stop() / previous poll, wait one poll tick first:
+                        # Dekker just verified not-stopped at call entry, rc.stop() wakes us immediately
+                        # via _inflight_cond, and fast unstopped calls exit here with zero extra file I/O.
+                        if not triggered and not stop_active_for_flight:
+                            elapsed = time.monotonic() - latest_start if latest_start > 0.0 else 0.0
+                            if elapsed >= self._move_timeout_s:
+                                self._inflight_watcher_running = False
+                                self._inflight_cond.notify_all()
+                                return
+                            self._inflight_cond.wait(timeout=self._inflight_poll_interval_s)
+                            if not self._inflight_calls:
+                                continue
+                            gen = self._inflight_wake_gen
+                            active_kinds = set(self._inflight_calls.values())
+                            latest_start = self._inflight_latest_start_mono
+                            triggered = self._inflight_stop_triggered
+
+                # 2. Final post-drain stop pass right after all in-flight calls return (outside all locks).
+                if do_post_drain:
+                    self._send_inflight_followup_stops(send_kinds)
+                    continue
+
+                # 3. Call(s) ARE still in flight! Check stop latch OUTSIDE all locks.
+                stopped = self._is_stop_latched()
+                elapsed = time.monotonic() - latest_start if latest_start > 0.0 else 0.0
+                if stopped or triggered or stop_active_for_flight:
+                    with self._inflight_lock:
+                        # Re-check under lock: if all calls drained cleanly before stop fired, don't spuriously stop!
+                        if (
+                            not self._inflight_calls
+                            and not self._inflight_stop_triggered
+                            and not self._stopped_flight_kinds
+                        ):
+                            continue
+                        self._inflight_stop_triggered = True
+                        self._stopped_flight_kinds.update(self._inflight_calls.values())
+                        if not self._stopped_flight_kinds:
+                            self._stopped_flight_kinds.update(active_kinds)
+                        send_kinds = set(self._stopped_flight_kinds)
+                    stop_active_for_flight = True
+                    self._send_inflight_followup_stops(send_kinds)
+                    with self._inflight_lock:
+                        if not self._inflight_calls:
+                            continue
+                    if elapsed >= self._move_timeout_s:
+                        self._log.warning(
+                            "ResilientCell in-flight STOP watcher reached move_timeout_s=%.1fs bound; exiting",
+                            self._move_timeout_s,
+                        )
+                        with self._inflight_lock:
+                            self._inflight_watcher_running = False
+                            self._inflight_cond.notify_all()
+                        return
+                    with self._inflight_lock:
+                        if self._inflight_wake_gen == gen and self._inflight_calls:
+                            self._inflight_cond.wait(timeout=self._inflight_stop_interval_s)
+                else:
+                    if elapsed >= self._move_timeout_s:
+                        with self._inflight_lock:
+                            self._inflight_watcher_running = False
+                            self._inflight_cond.notify_all()
+                        return
+        except BaseException:
+            with self._inflight_lock:
+                self._inflight_watcher_running = False
+                self._inflight_cond.notify_all()
+            raise
 
     def _latch_file_trip(self, observed_start_time: float) -> bool:
         """Stickily latch a monitor stop-latch file trip unless ``clear_stop_latch()`` already advanced ``_start_time``."""
@@ -620,8 +866,11 @@ class ResilientCell:
     def _guarded_passthrough(
         self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        self._check_not_stopped(name)
-        return fn(*args, **kwargs)
+        call_id = self._enter_inflight(name)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._exit_inflight(call_id)
 
     def run_motion(
         self,
@@ -748,9 +997,12 @@ class ResilientCell:
     def _fail_closed_servo(
         self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        self._check_not_stopped(name)
+        call_id = self._enter_inflight(name)
         try:
-            return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._exit_inflight(call_id)
         except Exception as exc:
             self._record_error(name, exc)
             if is_transient_error(exc):
@@ -949,8 +1201,12 @@ class ResilientCell:
         while True:
             self._check_not_stopped(name)
             t_call_start = self._monotonic()
+            call_id = self._enter_inflight(name)
             try:
-                return fn(*args, **kwargs)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    self._exit_inflight(call_id)
             except Exception as exc:
                 t_err = self._monotonic()
                 self._record_error(name, exc)
@@ -1091,8 +1347,12 @@ class ResilientCell:
         while True:
             self._check_not_stopped(name)
             t_call_start = self._monotonic()
+            call_id = self._enter_inflight(name)
             try:
-                return fn(*args, **kwargs)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    self._exit_inflight(call_id)
             except Exception as exc:
                 t_err = self._monotonic()
                 self._record_error(name, exc)
@@ -1244,6 +1504,8 @@ def wrap_resilient_cell(
 __all__ = [
     "DEFAULT_ALLOW_UNANSWERED_MOVE_RESUME",
     "DEFAULT_BUDGET_S",
+    "DEFAULT_INFLIGHT_POLL_INTERVAL_S",
+    "DEFAULT_INFLIGHT_STOP_INTERVAL_S",
     "DEFAULT_MAX_AUTO_RESUME_OUTAGE_S",
     "DEFAULT_MAX_MOVE_RETRIES",
     "DEFAULT_MAX_STOP_RETRIES",
