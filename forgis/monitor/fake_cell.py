@@ -169,13 +169,16 @@ class FakeCell:
             return b"\xff\xd8\xff\xd9"  # a bare JPEG marker pair
         img = np.zeros((480, 640, 3), np.uint8)
         img[:] = (30, 40, 60) if camera == "cam1" else (20, 60, 40)
+        # a mild vertical gradient so consecutive rows differ smoothly (no torn rows)
+        img += (np.linspace(0, 20, 480)[:, None, None]).astype(np.uint8)
+        if random.random() < 0.1:  # a torn band: stale block of contrasting stripes
+            row = random.randint(50, 380)
+            r = np.arange(60)
+            img[row:row + 60] = (((r // 8) % 2) * 255).astype(np.uint8)[:, None, None]
         cv2.putText(img, f"{camera} {time.time():.2f}", (10, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (140, 140, 140), 1)
         if camera == "cam1":            # mounted upside down, like the real one
             img = cv2.rotate(img, cv2.ROTATE_180)
-        if random.random() < 0.1:  # a torn band of rows
-            row = random.randint(50, 400)
-            img[row:row + 20] = np.roll(img[row:row + 20], random.randint(-200, 200), axis=1)
         ok, buf = cv2.imencode(".jpg", img)
         return buf.tobytes() if ok else b""
 
