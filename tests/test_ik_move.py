@@ -558,10 +558,9 @@ class TestMoveLWithIKFallback(unittest.TestCase):
         for color in ("blue", "beige"):
             w_blk = fb.grasp_width_mm_for_color(color)
             w_pre = fb.preopen_actual_mm(color)
-            w_stop = fb.close_stop_actual_mm(color)
             gz = fb.safe_grasp_z_m(cx, cy, width_mm=w_blk)
             d_pre = gc.delta_m(w_pre)
-            d_stop = gc.delta_m(w_stop)
+            d_blk = gc.delta_m(w_blk)
 
             # Pre-open descent succeeds (>= 5 mm actual tips) with gripper_tip_rise_m=delta(preopen)
             plan_desc = plan_segmented_ik_path(
@@ -587,7 +586,7 @@ class TestMoveLWithIKFallback(unittest.TestCase):
                     gripper_tip_rise_m=d_pre,
                 )
 
-            # Monotonic-up lift from close-stop (>= 1 mm actual tips) PASSES; < 1 mm actual tips is REFUSED!
+            # Monotonic-up lift from held grasp (+2.5 mm actual tips >= 1 mm) PASSES; < 1 mm actual tips is REFUSED!
             q_grasp = np.asarray(plan_desc.joint_waypoints[-1], dtype=float)
             plan_up = plan_segmented_ik_path(
                 q_grasp,
@@ -596,11 +595,11 @@ class TestMoveLWithIKFallback(unittest.TestCase):
                 floor=fk_floor,
                 min_fingertip_floor_m=0.001,
                 workspace_x_m=ws_x,
-                gripper_tip_rise_m=d_stop,
+                gripper_tip_rise_m=d_blk,
             )
             self.assertGreaterEqual(len(plan_up.joint_waypoints), 3)
 
-            q_sub_1mm = solve_pose_ik(q_grasp, [cx, cy, gz - 0.001] + q_down_y, max_joint_jump_rad=0.5)
+            q_sub_1mm = solve_pose_ik(q_grasp, [cx, cy, gz - 0.002] + q_down_y, max_joint_jump_rad=0.5)
             with self.assertRaises(MoveRefused):
                 plan_segmented_ik_path(
                     q_sub_1mm,
@@ -609,7 +608,7 @@ class TestMoveLWithIKFallback(unittest.TestCase):
                     floor=fk_floor,
                     min_fingertip_floor_m=0.001,
                     workspace_x_m=ws_x,
-                    gripper_tip_rise_m=d_stop,
+                    gripper_tip_rise_m=d_blk,
                 )
 
         # gripper_tip_rise_m outside [0.0, 0.013] or non-finite is strictly rejected

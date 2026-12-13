@@ -57,13 +57,13 @@ DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
 DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
 CORRUPT_FLOOR_FALLBACK_Z_M = 0.35
 # Recoverable per-block Stage-2 outcomes where the arm is healthy and safe to lift & re-survey on the next cycle.
-# Fatal kinds (gripper_preopen_failed, gripper_fault, estopped, uncalibrated, not_ready, wrist3_cable_wrap,
-# fk_violation, fk_missing, unconfigured, timeout, no_target, unhandled "") still halt in Stage.ERROR.
+# Fatal kinds (gripper_preopen_failed, cam2_verify_failed, block_stuck_on_tip, dropped_in_transit, gripper_fault,
+# estopped, uncalibrated, not_ready, wrist3_cable_wrap, fk_violation, fk_missing, unconfigured, timeout, no_target,
+# unhandled "") still halt in Stage.ERROR.
 RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
     {
         "missed_grasp",
         "dropped_on_lift",
-        "dropped_in_transit",
         "descent_contact",
         "wall_clearance",
         "tilted_hover",
@@ -94,6 +94,7 @@ class StageResult:
     steps: int = 0
     elapsed_s: float = 0.0
     error_kind: str = ""  # "", "timeout", "protective_stop", "gripper_fault", "empty_survey", "fk_violation", "stopped"
+    verified_by_camera: bool = False
 
 
 @dataclass
@@ -935,20 +936,18 @@ class LiveCellPolicyRunner:
             or (stop_event is not None and stop_event.is_set())
         )
         try:
+            # Unconditionally end any active servo stream before reading state / issuing move_l or IK move_j:
+            # the real UR cell can report mode == "ready" even while servoing (Yubo 01:09 #162).
+            self._safe_servo_stop()
+            if stop_pred():
+                if raise_on_error:
+                    self._check_not_stopped(stop_event)
+                return "skipped lift: stopped / E-STOP latched"
             st = self.cell.state()
             if stop_pred():
                 if raise_on_error:
                     self._check_not_stopped(stop_event)
                 return "skipped lift: stopped / E-STOP latched"
-            if st.get("mode") == "servo":
-                # Learned Stage 1 exits with keep_servo_alive=True (and hold_and_inspect holds in servo mode);
-                # stop servo cleanly before issuing straight-up move_l / IK move_j (hover_only, SKIP, recovery, home).
-                self._safe_servo_stop()
-                if stop_pred():
-                    if raise_on_error:
-                        self._check_not_stopped(stop_event)
-                    return "skipped lift: stopped / E-STOP latched"
-                st = self.cell.state()
             if st.get("mode") != "ready":
                 if raise_on_error:
                     raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
@@ -976,14 +975,23 @@ class LiveCellPolicyRunner:
             return f"lift error: {exc}"
 
     def _safe_servo_stop(self) -> None:
-        try:
-            self.estop_cell.servo_stop()
-        except Exception:
-            if self.cell is not None and self.cell is not self.estop_cell:
-                try:
-                    self.cell.servo_stop()
-                except Exception:
-                    pass
+        for target in (self.estop_cell, self.cell):
+            if target is None:
+                continue
+            fn = getattr(target, "servo_stop", None)
+            if not callable(fn):
+                continue
+            try:
+                fn()
+                return
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(tok in msg for tok in ("not servoing", "no servo", "already stopped", "not active")):
+                    return
+                # Try fallback cell handle if distinct; otherwise swallow safely so recovery lift still runs.
+                if target is self.estop_cell and self.cell is not None and self.cell is not self.estop_cell:
+                    continue
+                return
 
     def _send_chunk_from_rest(self, times: list[float], positions: list[list[float]], q_send: np.ndarray,
                               stop_event: threading.Event) -> bool:
@@ -2107,7 +2115,19 @@ class KittingOrchestrator:
         judge_dropped = bool(judge_dropped_override) if judge_dropped_override is not None else False
         while attempt <= 2:
             self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting {label} (attempt {attempt})...")
-            verdict, inspect_jpeg = inspect_runner.hold_and_inspect(self._stop_event, self.inspector.inspect)
+            cand_pre = getattr(inspect_runner, "_target_candidate", None)
+            expected_col = getattr(cand_pre, "color", None)
+            if expected_col:
+                def _inspect_with_color(img_bytes: bytes, _col: str = str(expected_col)) -> InspectionVerdict:
+                    try:
+                        return self.inspector.inspect(img_bytes, expected_color=_col)
+                    except TypeError:
+                        return self.inspector.inspect(img_bytes)
+
+                inspect_fn = _inspect_with_color
+            else:
+                inspect_fn = self.inspector.inspect
+            verdict, inspect_jpeg = inspect_runner.hold_and_inspect(self._stop_event, inspect_fn)
             if self._stop_event.is_set() or self._estop_latched.is_set():
                 return None, inspect_jpeg, None, judge_dropped
             cand = getattr(inspect_runner, "_target_candidate", None)
@@ -2444,9 +2464,13 @@ class KittingOrchestrator:
                         return
 
                     self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking flip grasp & release...")
-                    flip_grasp_ok, flip_grasp_note = self._check_stage2_grasp_width(
-                        s2_flip.min_gripper_width_m, verdict.normalized_color()
-                    )
+                    if s2_flip.verified_by_camera:
+                        flip_grasp_ok = True
+                        flip_grasp_note = f"verified by cam2 ({s2_flip.reason})"
+                    else:
+                        flip_grasp_ok, flip_grasp_note = self._check_stage2_grasp_width(
+                            s2_flip.min_gripper_width_m, verdict.normalized_color()
+                        )
                     flip_reopened_ok = self._is_stage2_reopened_ok(
                         s2_flip.last_gripper_width_m, verdict.normalized_color()
                     )
@@ -2647,9 +2671,13 @@ class KittingOrchestrator:
                     return
 
                 self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking grasp & gripper release...")
-                grasp_ok, grasp_note = self._check_stage2_grasp_width(
-                    s2.min_gripper_width_m, verdict.normalized_color()
-                )
+                if s2.verified_by_camera:
+                    grasp_ok = True
+                    grasp_note = f"verified by cam2 ({s2.reason})"
+                else:
+                    grasp_ok, grasp_note = self._check_stage2_grasp_width(
+                        s2.min_gripper_width_m, verdict.normalized_color()
+                    )
                 reopened_ok = self._is_stage2_reopened_ok(
                     s2.last_gripper_width_m, verdict.normalized_color()
                 )
