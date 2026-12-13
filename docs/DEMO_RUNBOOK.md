@@ -22,7 +22,7 @@
 | GR00T N1.7 Server (Stage 1) | `gpu-a:5560` (real-only `run 3b`, primary) / `gpu-a:5559` (`run 3`, fallback) | Tunnel over SSH (`-L 5560:127.0.0.1:5560`); auth via `GROOT_API_TOKEN` |
 | Bin Geometry Calibration | `config/floor.json` — `git hash-object` must be **`e29c980...`** | PR #55 (`2026-12-13 06:52 CET` re-measure after `~1 cm` west bin shift) |
 | Inspector Model | `data/inspector/model_live.json` (fallback `data/inspector/model.json`) | Overridable via `FORGIS_DEFECT_MODEL` or `--inspector-model` |
-| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Must be on the same machine** running the Cell Monitor & bench/ResilientCell |
+| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Must be on the same machine** running the Cell Monitor & bench/ResilientCell (halts `pickrim_bench.py` once PR #53 is merged into `claude/pickrim-bench` — until then, use the hardware E-stop or `Ctrl-C` in the bench terminal) |
 
 ---
 
@@ -53,7 +53,7 @@ Bring components up in this exact sequence so cameras, safety latches, and polic
 
 ### Step 1.2 — Cell Monitor (Same Machine as Bench / Orchestrator)
 
-Run the Cell Monitor on the **same operator laptop** that runs `pickrim_bench.py` or `operator_ui.py` so its **STOP** button writes the local latch file (`~/.forgis/stop_latch`, overridable via `FORGIS_STOP_LATCH`) **before** sending `cell.stop()` (PR #53: `≤ 50 ms` latch write, halting any bench/ResilientCell process between moves).
+Run the Cell Monitor on the **same operator laptop** that runs `pickrim_bench.py` or `operator_ui.py` so its **STOP** button writes the local latch file (`~/.forgis/stop_latch`, overridable via `FORGIS_STOP_LATCH`) **before** sending `cell.stop()` (PR #53: `≤ 50 ms` latch write, halting any bench/ResilientCell process between moves — **once PR #53 is merged into `claude/pickrim-bench`; until then, use the hardware E-stop or `Ctrl-C` in the bench terminal**).
 
 - **Recommended (read-only telemetry + STOP button only):**
   ```bash
@@ -112,7 +112,7 @@ Skip this step if running an all-scripted demo.
     --frame-server http://192.168.252.41:5570
   ```
 
-- **Path C — Live Bench Fallback (`scripts/pickrim_bench.py`, `claude/pickrim-bench` + PR #53 stop handling):**
+- **Path C — Live Bench Fallback (`scripts/pickrim_bench.py`, `claude/pickrim-bench` + PR #53 stop handling once merged):**
   ```bash
   FORGIS_REPO=~/forgis-hack venv/bin/python scripts/pickrim_bench.py \
     --mode kit --colour any --rim-wall east --auto --air-margin 0.010 --repeat 10
@@ -166,7 +166,7 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 
 ### Critical Note on PR #53 STOP Latch (`~/.forgis/stop_latch`)
 - Clicking **STOP** in `scripts/cell_monitor.py` writes `time.time()` to `~/.forgis/stop_latch` (within `≤ 50 ms`) *before* sending `cell.stop()`.
-- Any `pickrim_bench.py` or `ResilientCell` run started *before* that timestamp immediately raises `RunAborted` / `StopRequested` and refuses all further arm or gripper commands — even if the STOP landed in the gap between two moves.
+- Any `pickrim_bench.py` or `ResilientCell` run started *before* that timestamp immediately raises `RunAborted` / `StopRequested` and refuses all further arm or gripper commands — even if the STOP landed in the gap between two moves *(for `pickrim_bench.py`, **once PR #53 is merged into `claude/pickrim-bench` — until then, use the hardware E-stop or `Ctrl-C` in the bench terminal**)*.
 - Because the latch is a local file, the Cell Monitor and the active bench/orchestrator **must run on the same host** (or share `FORGIS_STOP_LATCH`).
 
 ---
