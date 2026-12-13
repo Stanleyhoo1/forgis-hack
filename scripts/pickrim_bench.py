@@ -901,6 +901,7 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
     cm = _main_defect().colour_masks(img)
     blk = {"blue": cm["blue"], "black": cm["black"] & ~cm["blue"], "beige": cm["beige"]}
     keep = gripper_free_mask(h, w).astype(bool)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     cands = []
     for m in masks:
         m = (m > 0) & keep
@@ -909,10 +910,19 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
             continue
         fr = {k: float(v[m].mean()) for k, v in blk.items()}
         col = max(fr, key=fr.get)
-        if fr[col] < 0.35:
+        hh, ss, vv = (float(np.median(hsv[..., i][m])) for i in range(3))
+        warm = 8 <= hh <= 38 and 12 <= ss <= 110 and vv >= 45 and fr["blue"] < 0.2
+        if fr[col] < 0.35 and not warm:
             continue
         inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
         if inf is None:
+            continue
+        if warm and is_single("beige", inf[1], inf[2]):
+            # the WTN 4 under the cell's light: beige thresholds caught 34 % of one, the other (in the wall's shadow)
+            # read 45 % 'black' - but its outline is the WTN 4's size and its median hue warm (H 19-24, S 30-37;
+            # black/blue blocks H 112-120, the grey bin ~110): beige (Yubo's run 05:58, both missed)
+            col = "beige"
+        elif fr[col] < 0.35:
             continue
         single = is_single(col, inf[1], inf[2])
         err = abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col))
@@ -1695,12 +1705,17 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
     return fallback  # only the short grip fits anywhere near: better than nothing
 
 
+NUDGE_FAILS: list = []  # where a nudge felt nothing (missed the block): not planned again this run
+
+
 def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0):
     """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
     destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
     Returns (blob, press_xy, theta, end_xy, dest) or None."""
     best = None
     for b in blobs:
+        if any(math.dist(b["c"], f) < 0.010 for f in NUDGE_FAILS):
+            continue
         own = b["pts"]
         others = BIN_POINTS
         if len(others):
@@ -1716,21 +1731,38 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
         if dist < 0.015:
             continue
         d = vec / dist
-        th = math.atan2(d[1], d[0]) + math.pi / 2  # closing axis across the drag: the claw's narrow side leads
-        q = vertical_quat_tool_x(th)
-        press = None
-        # on the block (its own floor points), nearest its centre first; the closed claw must clear the walls there
-        for pt in sorted(own[::4], key=lambda t: math.dist(t, b["c"])):
-            z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
-            if runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]:
-                press = np.asarray(pt, float)
+        th0 = math.atan2(d[1], d[0]) + math.pi / 2  # closing axis across the drag: the claw's narrow side leads
+        # Yubo's run 05:58: 5 blocks against the walls, none nudgeable - the drags ran diagonally off the wall, so the
+        # closed claw's WIDE side (needs 50 mm to the wall's foot; the narrow side 24-26 mm) faced it. Pressing works
+        # at any claw angle: try them, the narrow-side-leading one first.
+        yaws = [th0 + math.radians(t) for t in (0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90)]
+        import cv2
+        hull = cv2.convexHull(np.asarray(own, np.float32).reshape(-1, 1, 2))
+        depth = lambda t: cv2.pointPolygonTest(hull, (float(t[0]), float(t[1])), True)
+        # on the block, at least 7 mm inside its outline (two presses 3-6 mm from the edge felt nothing: missed it),
+        # nearest its centre first; the closed claw must clear the walls there and at the end of the drag
+        press = th = None
+        for min_depth in (0.007, 0.004):
+            for pt in sorted(own[::4], key=lambda t: math.dist(t, b["c"])):
+                if depth(pt) < min_depth:
+                    continue
+                z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
+                end = np.asarray(pt, float) + vec
+                z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
+                for t in yaws:
+                    q = vertical_quat_tool_x(t)
+                    if (runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]
+                            and runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0,
+                                                                quat=q)[0]):
+                        press, th = np.asarray(pt, float), t
+                        break
+                if press is not None:
+                    break
+            if press is not None:
                 break
         if press is None:
             continue
         end = press + vec
-        z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
-        if not runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0, quat=q)[0]:
-            continue
         key = math.dist(b["c"], prefer) if prefer is not None else dist  # keep at the block nudged last
         if best is None or key < best[0]:
             best = (key, b, press, th, end, dest)
@@ -2103,6 +2135,16 @@ def decide(res: dict, colour: str) -> str:
     return "KIT" if intact else "REJECT"
 
 
+KIT_MARGIN = 0.85  # --kit-margin: a KIT needs every inspector score under this x tau (else a second look)
+
+
+def worst_ratio(res: dict) -> float:
+    """The inspector's worst score (outline / appearance / features, x tau) from its explanation; 0 if absent."""
+    import re
+    m = re.findall(r"(outline|appearance|features) ([0-9.]+)", res.get("explanation", "") or "")
+    return max((float(v) for _, v in m), default=0.0)
+
+
 ISOLATE_CLEAR_M = 0.045  # an isolated block: no other block within this of its centre
 
 
@@ -2203,6 +2245,24 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
         route = decide(res, colour)
     print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
           f"(conf {res.get('confidence')}) {res.get('defect_reason') or ''} -> {route}")
+    if route == "KIT" and worst_ratio(res) >= KIT_MARGIN:
+        # Yubo's run 05:51: a defective black went into the kit with scores up to 0.90 x tau (the good blacks that
+        # run: 0.56-0.82). Near the line, look again re-centred; KIT only if that look is clearly good. A good block
+        # in the reject box costs less than a defect in a kit.
+        print(f"   borderline KIT (worst score {worst_ratio(res):.2f} x tau >= {KIT_MARGIN:.2f}): a second look")
+        hover_over(cell, runner, stop, part["c"], colour)
+        part2 = block_at_hover(cell, runner, colour, runner._target_xyz, expect=dict(cand, c=part["c"]))
+        part2["survey_pts"] = cand.get("pts")
+        res2 = inspect_part(part2)
+        route2 = decide(res2, colour)
+        w2 = worst_ratio(res2)
+        print(f"   SECOND LOOK: {res2.get('explanation', '')[-60:]} | intact {res2.get('intact')} -> {route2}")
+        if route2 == "KIT" and w2 < KIT_MARGIN:
+            return "KIT", part2, colour
+        if route2 in ("KIT", "REJECT"):
+            print(f"   still borderline / defective (worst {w2:.2f} x tau): REJECT")
+            return "REJECT", part2, colour
+        return route2, part2, colour
     if route == "REJECT" and not (part.get("refined") or part.get("split")):
         # a reject wastes a block if it's wrong (live 04:53: a good black block rejected): confirm it from a hover
         # re-centred on the block as measured; disagreement -> set aside for this cycle
@@ -2396,7 +2456,8 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
         print(f"   nothing pickable: nudge {k + 1}/{max_nudges}")
         STATS["nudge"] += 1
         if not nudge(cell, runner, stop, plan):
-            break
+            NUDGE_FAILS.append(tuple(float(v) for v in plan[0]["c"]))  # felt nothing: another block next
+            continue
         prefer = plan[4]
         ref = empty_reference(cell, runner, stop)
     return [], ref
@@ -2515,6 +2576,8 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
+    ap.add_argument("--kit-margin", type=float, default=0.85, help="kit mode: KIT only with every inspector score "
+                    "under this x tau, else a second look; still borderline -> REJECT (1.0: the inspector's own line)")
     ap.add_argument("--squeeze-short", type=float, default=28.0, help="short grip: close this many mm inside the block")
     ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
@@ -2549,6 +2612,7 @@ def main() -> int:
         return 1
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
+    globals()["KIT_MARGIN"] = float(args.kit_margin)
     global SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N
     SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N = float(args.squeeze_short), float(args.grip_force_short)
     if args.grasp_lower is not None:
