@@ -20,10 +20,20 @@ DETECTOR = None  # --model PATH: our trained block detector (YOLO-seg, classes c
 CLASSES = ["blue_open", "blue_closed", "black_open", "black_closed", "beige_open", "beige_closed"]
 
 
+def _class_name(names, cid: int) -> str:
+    if isinstance(names, dict):
+        return str(names.get(cid, ""))
+    if isinstance(names, (list, tuple)) and 0 <= cid < len(names):
+        return str(names[cid])
+    return ""
+
+
 def model():
     global MODEL
     if MODEL is None:
         if DETECTOR:
+            if not Path(DETECTOR).is_file():
+                raise FileNotFoundError(f"detector model not found: {DETECTOR}")
             from ultralytics import YOLO
             MODEL = YOLO(DETECTOR)
         else:
@@ -34,17 +44,24 @@ def model():
 
 
 def masks_for(img_path: str, conf: float = 0.25, iou: float = 0.7, imgsz: int = 1024):
-    """(masks N x H x W uint8, classes N int or None, confidences N or None)."""
+    """(masks N x H x W uint8, classes N int or None, confidences N or None, class names N str or None)."""
     if DETECTOR:
-        res = model()(img_path, device=0, retina_masks=True, imgsz=imgsz, conf=0.4, iou=0.6, verbose=False)[0]
+        res = model()(img_path, device=0, retina_masks=True, imgsz=imgsz, conf=0.4, iou=0.6,
+                      agnostic_nms=True, verbose=False)[0]
         if res.masks is None:
-            return np.zeros((0, 1, 1), np.uint8), np.zeros(0, np.int32), np.zeros(0, np.float32)
-        return ((res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), res.boxes.cls.cpu().numpy().astype(np.int32),
-                res.boxes.conf.cpu().numpy().astype(np.float32))
+            return (np.zeros((0, 1, 1), np.uint8), np.zeros(0, np.int32),
+                    np.zeros(0, np.float32), np.zeros(0, dtype=str))
+        cls_arr = res.boxes.cls.cpu().numpy().astype(np.int32)
+        conf_arr = res.boxes.conf.cpu().numpy().astype(np.float32)
+        names_map = getattr(res, "names", None)
+        if not names_map:
+            names_map = getattr(model(), "names", None) or {}
+        names_arr = np.array([_class_name(names_map, int(c)) for c in cls_arr], dtype=str)
+        return (res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), cls_arr, conf_arr, names_arr
     res = model()(img_path, device=0, retina_masks=True, imgsz=imgsz, conf=conf, iou=iou, verbose=False)[0]
     if res.masks is None:
-        return np.zeros((0, 1, 1), np.uint8), None, None
-    return (res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), None, None
+        return np.zeros((0, 1, 1), np.uint8), None, None, None
+    return (res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), None, None, None
 
 
 def main(argv: list[str]) -> int:
@@ -63,20 +80,21 @@ def main(argv: list[str]) -> int:
             if not p:
                 continue
             t0 = time.time()
-            m, cls, conf = masks_for(p)
+            m, cls, conf, names = masks_for(p)
             out = out_dir / (Path(p).stem + ".npz")
             if cls is None:
                 np.savez_compressed(out, masks=m)
             else:
-                np.savez_compressed(out, masks=m, cls=cls, conf=conf)
+                np.savez_compressed(out, masks=m, cls=cls, conf=conf, names=names)
             print(f"{out} {len(m)} {time.time() - t0:.2f}", flush=True)
         return 0
     out_dir = Path(argv[0])
     out_dir.mkdir(parents=True, exist_ok=True)
     for p in argv[1:]:
         t0 = time.time()
-        m, cls, conf = masks_for(p)
-        np.savez_compressed(out_dir / (Path(p).stem + ".npz"), masks=m, **({} if cls is None else {"cls": cls, "conf": conf}))
+        m, cls, conf, names = masks_for(p)
+        np.savez_compressed(out_dir / (Path(p).stem + ".npz"), masks=m,
+                            **({} if cls is None else {"cls": cls, "conf": conf, "names": names}))
         print(f"{Path(p).name}: {len(m)} masks in {time.time() - t0:.2f} s", flush=True)
     return 0
 
