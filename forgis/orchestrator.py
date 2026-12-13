@@ -56,6 +56,19 @@ DEFAULT_RIM_WALL = "near"
 DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
 DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
 CORRUPT_FLOOR_FALLBACK_Z_M = 0.35
+# Recoverable per-block Stage-2 outcomes where the arm is healthy and safe to lift & re-survey on the next cycle.
+# Fatal kinds (gripper_preopen_failed, gripper_fault, estopped, uncalibrated, not_ready, wrist3_cable_wrap,
+# fk_violation, fk_missing, unconfigured, timeout, no_target, unhandled "") still halt in Stage.ERROR.
+RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
+    {
+        "missed_grasp",
+        "dropped_on_lift",
+        "dropped_in_transit",
+        "descent_contact",
+        "wall_clearance",
+        "tilted_hover",
+    }
+)
 
 
 class Stage(str, Enum):
@@ -837,6 +850,15 @@ class LiveCellPolicyRunner:
                 if raise_on_error:
                     self._check_not_stopped(stop_event)
                 return "skipped lift: stopped / E-STOP latched"
+            if st.get("mode") == "servo":
+                # Learned Stage 1 exits with keep_servo_alive=True (and hold_and_inspect holds in servo mode);
+                # stop servo cleanly before issuing straight-up move_l / IK move_j (hover_only, SKIP, recovery, home).
+                self._safe_servo_stop()
+                if stop_pred():
+                    if raise_on_error:
+                        self._check_not_stopped(stop_event)
+                    return "skipped lift: stopped / E-STOP latched"
+                st = self.cell.state()
             if st.get("mode") != "ready":
                 if raise_on_error:
                     raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
@@ -867,7 +889,11 @@ class LiveCellPolicyRunner:
         try:
             self.estop_cell.servo_stop()
         except Exception:
-            pass
+            if self.cell is not None and self.cell is not self.estop_cell:
+                try:
+                    self.cell.servo_stop()
+                except Exception:
+                    pass
 
     def _run_servo_loop(
         self, prompt: str, stop_event: threading.Event, stop_on_pause: bool, timeout_s: float
@@ -1575,12 +1601,26 @@ class KittingOrchestrator:
 
     def _set_state(self, stage: Stage, message: str, prompt: str | None = None, source: str | None = None) -> None:
         with self._lock:
+            # Never let a late wrap-up transition (e.g. VERIFYING) overwrite STOPPED once Stop / E-STOP fired.
+            if (self._stop_event.is_set() or self._estop_latched.is_set()) and stage not in (
+                Stage.STOPPED,
+                Stage.ERROR,
+            ):
+                return
             self._stage = stage
             self._status_message = message
             if prompt is not None:
                 self._active_prompt = prompt
             if source is not None:
                 self._active_stage_source = source
+
+    def _ensure_stopped_state(self, message: str) -> None:
+        with self._lock:
+            if self._stage != Stage.STOPPED:
+                self._stage = Stage.STOPPED
+                self._status_message = message
+                self._active_prompt = ""
+                self._active_stage_source = ""
 
     def _invoke_lift_fail_closed(self, lift_fn: Callable[..., Any], min_z_m: float) -> Any:
         import inspect
@@ -1598,8 +1638,9 @@ class KittingOrchestrator:
         return lift_fn(min_z_m, **kwargs)
 
     def _post_cycle_lift(self, active_runner: PolicyRunner, cycle: int, label: str) -> bool:
-        """Fail-closed straight-up lift after hover_only / SKIP before starting the next cycle."""
+        """Fail-closed straight-up lift after hover_only / SKIP / recoverable Stage 2 before the next cycle."""
         if self._stop_event.is_set() or self._estop_latched.is_set():
+            self._ensure_stopped_state(f"Stopped before {label}")
             return False
         lift_fn = getattr(active_runner, "lift_straight_up", None)
         if not callable(lift_fn):
@@ -1736,6 +1777,10 @@ class KittingOrchestrator:
         use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP and not from_staging
         primary = self.runner if use_learned else self.fallback_runner
         src = "learned" if use_learned else "scripted"
+        if not use_learned and self.stage1_mode == "learned":
+            safe_stop = getattr(self.runner, "_safe_servo_stop", None)
+            if callable(safe_stop):
+                safe_stop()
         stage_enum = Stage.FLIPPING if decision == RouteDecision.FLIP else Stage.STAGE2_PLACE
         self._set_state(stage_enum, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
         try:
@@ -1839,7 +1884,7 @@ class KittingOrchestrator:
         with self._lock:
             self.kit.clear_active_block()
         if self._stop_event.is_set() or self._estop_latched.is_set():
-            self._set_state(Stage.STOPPED, f"Stopped ({s2.reason})", "", "")
+            self._ensure_stopped_state(f"Stopped ({s2.reason})")
             return "return"
         if s2.error_kind == "protective_stop":
             if self._recover_protective_stop(s2.reason):
@@ -1907,6 +1952,29 @@ class KittingOrchestrator:
                             self._set_state(Stage.STOPPED, "Ended try: 2 consecutive surveys with no candidate.", "", "")
                             return
                         continue
+                    if s1.error_kind == "wall_clearance":
+                        consecutive_misses += 1
+                        self._log_recovery("wall_clearance", f"cycle {cycle} stage 1 miss #{consecutive_misses}: {s1.reason}")
+                        if not self._post_cycle_lift(active_runner, cycle, "post-wall_clearance lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state(f"Stopped ({s1.reason})")
+                            return
+                        if consecutive_misses > self.max_grasp_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_misses} consecutive failed picks ({s1.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        self._set_state(
+                            Stage.RECOVERING,
+                            f"Cycle {cycle}: {s1.reason} — re-surveying next cycle",
+                            "",
+                            "",
+                        )
+                        continue
                     if s1.error_kind == "protective_stop":
                         if self._recover_protective_stop(s1.reason):
                             if self.auto_recover_protective_stop:
@@ -1934,7 +2002,7 @@ class KittingOrchestrator:
                         self.recorder.end_cycle(success=False)
                     with self._lock:
                         self.kit.clear_active_block()
-                    self._set_state(Stage.STOPPED, "Stopped during inspection", "", "")
+                    self._ensure_stopped_state("Stopped during inspection")
                     return
 
                 if self.recorder is not None:
@@ -1965,12 +2033,18 @@ class KittingOrchestrator:
                             self._block_crops[ev.seq] = inspect_jpeg
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=True)
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped during hover wrap-up")
+                        return
                     self._set_state(
                         Stage.VERIFYING,
                         f"Cycle {cycle}/{self.max_cycles}: hover_only saved close-up (stage 2 skipped)",
                         "",
                     )
                     if not self._post_cycle_lift(active_runner, cycle, "post-hover lift"):
+                        return
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped after post-hover lift")
                         return
                     continue
 
@@ -1988,8 +2062,14 @@ class KittingOrchestrator:
                             self._block_crops[ev.seq] = inspect_jpeg
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=True)
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped during skip wrap-up")
+                        return
                     self._set_state(Stage.VERIFYING, f"Cycle {cycle}: skipped ({action.reason})", "")
                     if not self._post_cycle_lift(active_runner, cycle, "post-skip lift"):
+                        return
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped after post-skip lift")
                         return
                     continue
 
@@ -2016,7 +2096,14 @@ class KittingOrchestrator:
                         from_staging=on_staging,
                     )
                     if not s2_flip.ok:
-                        if s2_flip.error_kind in ("missed_grasp", "dropped_on_lift", "dropped_before_flip"):
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            self._ensure_stopped_state(f"Stopped ({s2_flip.reason})")
+                            return
+                        if s2_flip.error_kind in (RECOVERABLE_STAGE2_ERRORS | {"dropped_before_flip"}):
                             with self._lock:
                                 ev = self.kit.record_outcome(
                                     verdict,
@@ -2024,7 +2111,7 @@ class KittingOrchestrator:
                                     grasp_ok=False,
                                     grasp_note=s2_flip.reason,
                                     placed_ok=False,
-                                    note=f"flip aborted ({s2_flip.error_kind})",
+                                    note=f"flip aborted ({s2_flip.error_kind}); re-surveying",
                                     has_crop=bool(inspect_jpeg),
                                     faces_seen=sorted(block_state.faces_seen),
                                     flipped=(block_state.flip_attempts > 0),
@@ -2037,15 +2124,29 @@ class KittingOrchestrator:
                                 self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
                                 self.recorder.end_cycle(success=False)
                             consecutive_misses += 1
-                            self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {s2_flip.reason}")
+                            self._log_recovery(
+                                s2_flip.error_kind,
+                                f"cycle {cycle} flip miss #{consecutive_misses}: {s2_flip.reason}",
+                            )
+                            if not self._post_cycle_lift(active_runner, cycle, f"post-{s2_flip.error_kind} lift"):
+                                return
+                            if self._stop_event.is_set() or self._estop_latched.is_set():
+                                self._ensure_stopped_state(f"Stopped after {s2_flip.error_kind}")
+                                return
                             if consecutive_misses > self.max_grasp_retries:
                                 self._set_state(
                                     Stage.ERROR,
-                                    f"Aborted after {consecutive_misses} consecutive missed grasps ({s2_flip.reason})",
+                                    f"Aborted after {consecutive_misses} consecutive failed picks ({s2_flip.error_kind}: {s2_flip.reason})",
                                     "",
                                     "",
                                 )
                                 return
+                            self._set_state(
+                                Stage.RECOVERING,
+                                f"Cycle {cycle}: flip {s2_flip.error_kind} ({s2_flip.reason}) — re-surveying next cycle",
+                                "",
+                                "",
+                            )
                             flip_aborted_cycle = True
                             break
                         outcome_ctrl = self._handle_stage2_failure(s2_flip)
@@ -2127,6 +2228,9 @@ class KittingOrchestrator:
                                 self._block_crops[ev.seq] = inspect_jpeg
                         if self.recorder is not None:
                             self.recorder.end_cycle(success=True)
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped during rim-flip wrap-up")
+                            return
                         self._set_state(
                             Stage.VERIFYING,
                             f"Cycle {cycle}: flipped block over source bin rim ({self.rim_wall}); re-surveying next cycle",
@@ -2178,7 +2282,7 @@ class KittingOrchestrator:
                             self.recorder.end_cycle(success=False)
                         with self._lock:
                             self.kit.clear_active_block()
-                        self._set_state(Stage.STOPPED, "Stopped during post-flip inspection", "", "")
+                        self._ensure_stopped_state("Stopped during post-flip inspection")
                         return
                     if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
                         block_state.record_clean_face(verdict.normalized_face())
@@ -2197,7 +2301,14 @@ class KittingOrchestrator:
                     from_staging=on_staging,
                 )
                 if not s2.ok:
-                    if s2.error_kind in ("missed_grasp", "dropped_on_lift"):
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        with self._lock:
+                            self.kit.clear_active_block()
+                        self._ensure_stopped_state(f"Stopped ({s2.reason})")
+                        return
+                    if s2.error_kind in RECOVERABLE_STAGE2_ERRORS:
                         with self._lock:
                             ev = self.kit.record_outcome(
                                 verdict,
@@ -2205,7 +2316,7 @@ class KittingOrchestrator:
                                 grasp_ok=False,
                                 grasp_note=s2.reason,
                                 placed_ok=False,
-                                note=f"stage 2 aborted ({s2.error_kind})",
+                                note=f"stage 2 recoverable failure ({s2.error_kind}); re-surveying",
                                 has_crop=bool(inspect_jpeg),
                                 faces_seen=sorted(block_state.faces_seen),
                                 flipped=(block_state.flip_attempts > 0),
@@ -2218,15 +2329,29 @@ class KittingOrchestrator:
                             self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
                             self.recorder.end_cycle(success=False)
                         consecutive_misses += 1
-                        self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {s2.reason}")
+                        self._log_recovery(
+                            s2.error_kind,
+                            f"cycle {cycle} miss #{consecutive_misses}: {s2.reason}",
+                        )
+                        if not self._post_cycle_lift(active_runner, cycle, f"post-{s2.error_kind} lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state(f"Stopped after {s2.error_kind}")
+                            return
                         if consecutive_misses > self.max_grasp_retries:
                             self._set_state(
                                 Stage.ERROR,
-                                f"Aborted after {consecutive_misses} consecutive missed grasps ({s2.reason})",
+                                f"Aborted after {consecutive_misses} consecutive failed picks ({s2.error_kind}: {s2.reason})",
                                 "",
                                 "",
                             )
                             return
+                        self._set_state(
+                            Stage.RECOVERING,
+                            f"Cycle {cycle}: {s2.error_kind} ({s2.reason}) — re-surveying next cycle",
+                            "",
+                            "",
+                        )
                         continue
                     outcome_ctrl = self._handle_stage2_failure(s2)
                     if outcome_ctrl == "continue":
