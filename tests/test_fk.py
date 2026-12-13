@@ -470,9 +470,6 @@ class TestOrchestratorContract(unittest.TestCase):
 
 
 class TestKeepOut(unittest.TestCase):
-    def test_off_by_default(self):
-        self.assertFalse(fk.KEEP_OUT_ENABLED)
-
     def test_named_poses_clear(self):
         poses = json.loads((ROOT / "config/poses.json").read_text())
         for name, v in poses.items():
@@ -486,7 +483,8 @@ class TestKeepOut(unittest.TestCase):
         m = (a + b) / 2
         box = (("probe", tuple((float(v) - 0.01, float(v) + 0.01) for v in m)),)
         with mock.patch.object(fk, "KEEP_OUT_BOXES", box):
-            self.assertTrue(fk.check_batch([q.tolist()], floor=TABLE)[0])
+            with mock.patch.object(fk, "KEEP_OUT_ENABLED", False):
+                self.assertTrue(fk.check_batch([q.tolist()], floor=TABLE)[0])
             self.assertTrue(fk.check_batch([q.tolist()], floor=TABLE, keep_out=False)[0])
             ok, reason = fk.check_batch([q.tolist()], floor=TABLE, keep_out=True)
             self.assertFalse(ok)

@@ -6,6 +6,7 @@ Counts poses with any arm part inside a box over: the named poses (config/poses.
 pair of them (joint-linear, 2 deg steps), tool-down poses over the source bin (a 1 cm grid, 4 tool yaws, at
 grasp, nudge, mid and transit heights; IK from source_above, the branch the bench's move_l keeps) and, with
 --episodes, the measured joints of LeRobot v2 episodes (observation.state[:6]). No cell, no motion.
+Needs pyyaml and scipy in the venv (sim.twin.model's IK).
 """
 
 from __future__ import annotations
