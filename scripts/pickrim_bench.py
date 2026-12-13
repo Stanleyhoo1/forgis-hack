@@ -676,6 +676,12 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
             if float((cm_ & own).sum()) / max(1, int(cm_.sum())) < 0.5:
                 others |= cm_
         p["others_mask"] = others
+        # touching ANY other block (Yubo's run 09:15: a black one against a good blue - painted out, it cut the blue's
+        # outline straight: 'outline 2.41' -> REJECT; only same-colour neighbours counted as touching)
+        grown = cv2.dilate(own.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0
+        if int((grown & others).sum()) >= 40:
+            p["touching_any"] = True
+            print("   it touches another block in the close-up")
     return p
 
 
@@ -2312,7 +2318,7 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
             print(f"   still borderline / defective (worst {w2:.2f} x tau): REJECT")
             return "REJECT", part2, colour
         return route2, part2, colour
-    if route == "REJECT" and not (part.get("refined") or part.get("split")):
+    if route == "REJECT" and not (part.get("refined") or part.get("split") or part.get("touching_any")):
         # a reject wastes a block if it's wrong (live 04:53: a good black block rejected): confirm it from a hover
         # re-centred on the block as measured; disagreement -> set aside for this cycle
         hover_over(cell, runner, stop, part["c"], colour)
@@ -2447,9 +2453,9 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             return False
         try:
             route, part, colour = choose_and_inspect(cell, runner, stop, ranked[:4])
-            if part.get("refined") or part.get("split"):
+            if part.get("refined") or part.get("split") or part.get("touching_any"):
                 if route in ("REJECT", "UNKNOWN"):
-                    print(f"   it touches another {colour} block: a cut-out outline looks damaged, so no {route} on it - "
+                    print(f"   it touches another block: a cut-out outline looks damaged, so no {route} on it - "
                           "set it down on its own and look again")
                     route = "ISOLATE"
                 elif route == "KIT":
@@ -2526,6 +2532,11 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
     for k in range(max_nudges + 1):
         ranked, parts = survey2(cell, runner, colour, ref)
         if ranked:
+            if prefer is not None:  # the block just nudged into a pickable spot goes first (Yubo: it moved on to
+                near = [p for p in ranked if math.dist(p["c"], prefer) < 0.025]  # another block after nudging)
+                if near:
+                    ranked = [near[0]] + [p for p in ranked if p is not near[0]]
+                    print(f"   the nudged block first: ({near[0]['c'][0]:.3f}, {near[0]['c'][1]:.3f})")
             return ranked, ref
         if k == max_nudges:
             break
