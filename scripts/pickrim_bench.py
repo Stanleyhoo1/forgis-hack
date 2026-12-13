@@ -1144,10 +1144,23 @@ def cam1_zone(runner, x: float, y: float) -> bool:
 
 
 def cam1_crosses(runner, a, b) -> bool:
-    """A low straight move from xy a to xy b passes through the zone (5 mm steps): the wall check sees its ends only."""
+    """A low straight move from xy a to xy b passes through the zone (exact; the wall check sees its ends only)."""
+    if CAM1_WALL_M <= 0:
+        return False
     a, b = np.asarray(a, float), np.asarray(b, float)
-    n = max(2, int(math.ceil(float(np.linalg.norm(b - a)) / 0.005)) + 1)
-    return any(cam1_zone(runner, *(a + t * (b - a))) for t in np.linspace(0.0, 1.0, n))
+    y_max = (SOURCE_BIN_Y_MIN if runner is None else runner.floor.source_bin.y_min) + CAM1_WALL_M
+    lo, hi = 0.0, 1.0
+    for p0, dp, bound, ge in ((a[0], b[0] - a[0], CAM1_X_MIN_M, True), (a[1], b[1] - a[1], y_max, False)):
+        if abs(dp) < 1e-12:
+            if (p0 < bound) if ge else (p0 >= bound):
+                return False
+            continue
+        t = (bound - p0) / dp
+        if (dp > 0) == ge:
+            lo = max(lo, t)
+        else:
+            hi = min(hi, t)
+    return lo <= hi and any(cam1_zone(runner, *(a + t * (b - a))) for t in (lo, 0.5 * (lo + hi), hi))
 
 
 def cam1_refusal(runner, x: float, y: float, z: float) -> str | None:

@@ -91,6 +91,16 @@ def test_a_drag_across_the_zone_corner_counts():
     assert not pb.cam1_crosses(r, (0.20, SB.y_min + 0.11), (0.33, SB.y_min + 0.20))
 
 
+def test_crossing_catches_a_corner_clip_between_samples():
+    r, _ = runner()
+    c = (pb.CAM1_X_MIN_M, SB.y_min + pb.CAM1_WALL_M)
+    a, b = (c[0] - 0.05, c[1] - 0.0499), (c[0] + 0.0511, c[1] + 0.05)
+    assert pb.cam1_zone(r, c[0] + 0.0005, c[1] - 0.0004)
+    assert pb.cam1_crosses(r, a, b)
+    assert pb.cam1_crosses(r, b, a)
+    assert not pb.cam1_crosses(r, (c[0] - 0.05, c[1] - 0.049), (c[0] + 0.05, c[1] + 0.05))
+
+
 def test_nudges_never_drag_into_the_zone(monkeypatch):
     monkeypatch.setattr(pb, "evaluate_part", lambda *a, **k: ("long", 60.0, None))
     r, _ = runner()
