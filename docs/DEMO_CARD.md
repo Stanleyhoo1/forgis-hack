@@ -1,6 +1,6 @@
 # One-Page Presenter Demo Card — Switchgear Kitting (`UR12e_2`)
 
-*Forgis × NVIDIA Physical AI Hackathon — Challenge 3 (Switchgear Kitting) · Demo = GR00T `B3` opening (`yubo/groot-target-trial` @ `9ce5cdb`) + scripted kit bench `claude/bench-final` @ `ee1769b` (frozen 16:15; `--cam1` pass-only, black gate OFF), started from the kit launcher's **Candidate run (bench-final)** button (`:8095`); proven fallback `c66828e` via `~/forgis-bench/run_kit.sh`*
+*Forgis × NVIDIA Physical AI Hackathon — Challenge 3 (Switchgear Kitting) · Demo = GR00T `B3` opening (`yubo/groot-target-trial` @ `480df6d` (= `9ce5cdb` + read-only `scripts/groot_target/pick_target.py`)) + scripted kit bench `claude/bench-final` @ `ee1769b` (frozen 16:15; `--cam1` pass-only, black gate OFF), started from the kit launcher's **Candidate run (bench-final)** button (`:8095`); proven fallback `c66828e` via `~/forgis-bench/run_kit.sh`*
 
 ---
 
@@ -38,7 +38,7 @@
 | **Dress rehearsal (`14:00:38–14:17:47`)** `c66828e`, `--fast 0.15`, `25 N`, 9 random mixed blocks (5 closed-side up) | **2 sorted at 10 min, 5 at 16 min** (4 right, 1 known miss = `beige 1`); cleanly stopped after 3 empty cycles (4 left: 2 in `cam1` keep-out, 2 neighbour-blocked). **11/11 grips held** (`0–1 mm` drift), **6 rim flips**, **7 nudges**, **`--fast` PASS (135 legs)**, **0 halts**. |
 | **Pace breakdown (rehearsal)** | Open-side-up blocks in middle: **~55–70 s/block**. Closed-side-up blocks: **~3 min/block** (rim flip → wall nudge → 2nd pick). |
 | **25 N grip validation (`kit_force25`)** `c66828e`, `--fast 0.15` | **6/6 grips held** after lift, **4/4 still held** before box release (`0–1 mm` drift), **0 slips**, **`--fast` PASS (84 legs)**. *(Lowered from 50 N because 50 N bent blocks.)* |
-| **GR00T N1.7 `B3` (live trials, `FINAL` for the opening)** `UR12e_2`, 3 target placements (filmed) | Target-conditioned approach errors: **26 mm** (west), **21 mm** (east), **33 mm** (north); now opens the demo with the PR #75 bin-wall fence (merged into `yubo/groot-target-trial` @ `9ce5cdb`). |
+| **GR00T N1.7 `B3` (live trials, `FINAL` for the opening)** `UR12e_2`, 3 target placements (filmed) | Target-conditioned approach errors: **26 mm** (west), **21 mm** (east), **33 mm** (north); now opens the demo with the PR #75 bin-wall fence (merged into `yubo/groot-target-trial` @ `480df6d` (= `9ce5cdb` + read-only `scripts/groot_target/pick_target.py`)). |
 | **GR00T N1.7 `B4` (`TRIED` sim)** Isaac Sim 6.2, 30 rollouts (10 unseen scenes × 3 colours) | **30/30** within `30 mm` (vs `29/30` on `B3`); real-hover z drift cut from **`-31 mm`** (`B3`) to **`-3 mm/chunk`** (`B4`). |
 
 ---
@@ -49,7 +49,7 @@
   - **`black 3`** — hairline crack on the black housing ridge.
   - **`blue 3`** — closed-side scratches *(known miss: open-side `cam2` cannot see the underside, and `cam1` sees the OPEN face of a closed-side-up block, so `cam1` cannot catch `blue 3` either)*.
   - **`black 1`** — single missing clamp screw recessed down a dark shaft *(opt-in `--black-metal-gate` under review: `5/5` caught offline, `0/38` good false rejects)*.
-- **Workspace safety limit:** **`cam1` 7 cm keep-out corner** — the planner refuses picks/knock-offs inside `cam1`'s keep-out capsule to prevent camera collision; blocks resting there are safely left untouched. **During a judged run, do NOT move keep-out blocks by hand** *(outside a judged run, or only if judges explicitly ask after the run has stopped, slide them ~10 cm toward the middle with the arm idle and relaunch)*.
+- **Workspace safety limit:** **`cam1` 7 cm keep-out corner** — the planner refuses picks/knock-offs inside `cam1`'s keep-out capsule to prevent camera collision; blocks resting there are safely left untouched. **During a judged run, do NOT move keep-out blocks by hand** *(leave them where they are and tell the judges; never touch parts during the judged slot)*.
 
 ---
 
@@ -63,6 +63,6 @@
      ```
    - Already-boxed blocks stay put; counts & drop heights reset cleanly (`85 mm` kit / `145 mm` reject) and the bench continues on remaining blocks (~30 s total cost).
 3. **Block actually hooked on a pink fingertip:**
-   - **Never put a part in a box by hand** (touching parts into boxes can void a judged run). Only after the bench has exited and with a hand on the e-stop, take the block off the tip and **set it aside OUTSIDE the boxes**; tell the judges; then relaunch as above.
-4. **Clean stop (e.g. after 5 kitted blocks or end of demo slot):**
+   - **Never put a part in a box by hand** (touching parts into boxes can void a judged run). Stop the run and tell the judges: touching any part ends the judged run. Only after the judged run has ended, with a hand on the e-stop, take the block off the tip and **set it aside OUTSIDE the boxes**.
+4. **Clean stop (end of the demo slot):**
    - Click **STOP** in Cell Monitor (`:8090`, writes `~/.forgis/stop_latch`) or press **`Ctrl-C`** in the bench terminal, confirm jaws empty, and park with `venv/bin/python scripts/go_home.py --pose source_above` (or `home`).
