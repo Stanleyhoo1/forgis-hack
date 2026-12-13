@@ -17,12 +17,12 @@
 |---|---|---|
 | Cell Gateway (`UR12e_2`) | `CELL_HOST:CELL_PORT` (from `.env`, default port `5560`) | Auth via `CELL_TOKEN` in `.env` |
 | Jetson Frame Server | `http://192.168.252.41:5570` (`/health`, `/frames`) | Read-only ROS 2 JPEG server (`~118 ms/frame`); auth = gateway token |
-| Cell Monitor Dashboard | `http://127.0.0.1:8090` | Read-only by default; writes STOP latch `~/.forgis/stop_latch` on `main` (PR #59/#60; skipped on `--fake`) |
-| Operator Console & Judge View | `http://127.0.0.1:8080/` and `http://127.0.0.1:8080/present` | `/` = operator controls; `/present` = read-only 1920×1080 projector view |
-| GR00T N1.7 Server (Stage 1) | `gpu-a:5560` (real-only `run 3b`, primary) / `gpu-a:5559` (`run 3`, fallback) | Tunnel over SSH (`-L 5560:127.0.0.1:5560`); auth via `GROOT_API_TOKEN` |
-| Bin Geometry Calibration | `config/floor.json` — `git hash-object` must be **`e29c980...`** | PR #55 (`2026-12-13 06:52 CET` re-measure after `~1 cm` west bin shift) |
-| Inspector Model | `main`: `data/inspector/model.json` (`FORGIS_DEFECT_MODEL`); `claude/pickrim-bench`: `data/inspector/model_live.json` (fallback `model.json`) | `main` (`forgis/defect.py`) has no `model_live.json` lookup (`operator_ui.py` uses `--anomaly-model` for legacy `BlockAnomalyScorer`); `--inspector-model` + `model_live.json` live in `pickrim_bench.py` (`claude/pickrim-bench`, PR #48) |
-| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Same machine** as Cell Monitor. Written by `cell_monitor.py` on `main` (skipped on `--fake`); read by `pickrim_bench.py`'s built-in `ResilientCell` on `claude/pickrim-bench` (PR #48 + PR #53 merged) & PR #50 `forgis/resilient_cell.py` (`5121618`, not yet on `main`). Current `main` controllers do **not** read it yet |
+| Cell Monitor Dashboard | `http://127.0.0.1:8090` | Read-only by default; writes STOP latch `~/.forgis/stop_latch` in `~0.5 ms` on `main` (`6e98bdb`, PR #59/#60; skipped on `--fake`). Run with `--frame-server-url` or keep camera panels closed |
+| Operator Console & Judge View | `http://127.0.0.1:8080/` and `http://127.0.0.1:8080/present` | Secondary (not in the judged demo): `/` = operator controls; `/present` = read-only 1920×1080 projector view |
+| GR00T N1.7 Server (Stage 1) | `gpu-a:5560` (`run 3b` / `B3` trials, not in the judged demo) | Tunnel over SSH (`-L 5560:127.0.0.1:5560`); auth via `GROOT_API_TOKEN` |
+| Bin Geometry Calibration | `FLIP_WT/config/floor.json` — `git -C "$FLIP_WT" hash-object` must be **`e29c980...`** | PR #55 (`2026-12-13 06:52 CET` re-measure after `~1 cm` west bin shift) |
+| Inspector Model | Judged bench (`FORGIS_REPO = 6bc0c64`): `$FORGIS_REPO/data/inspector/model_live.json` (verify `inspector model:` startup line); `main` (`forgis/defect.py`): `data/inspector/model.json` (`FORGIS_DEFECT_MODEL`) | `main` (`forgis/defect.py`) has no auto-lookup for `model_live.json` (`operator_ui.py` uses `--anomaly-model` for legacy `BlockAnomalyScorer`); `--inspector-model` + `model_live.json` live in `pickrim_bench.py` |
+| Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Same host/WSL instance** as Cell Monitor. Written in `~0.5 ms` by `cell_monitor.py` on `main` (skipped on `--fake`); read by `pickrim_bench.py`'s built-in `ResilientCell` (`c66828e`, PR #53 merged) & PR #50 `forgis/resilient_cell.py` (`7174e0c`, not yet on `main`). Current `main` controllers do **not** read it yet |
 
 ---
 
@@ -51,19 +51,24 @@ Bring components up in this exact sequence so cameras, safety latches, and polic
    ```
    Confirm both `cam1` and `cam2` return non-empty JPEGs with `age_s < 0.5 s`.
 
-### Step 1.2 — Cell Monitor (Same Machine as Bench / Orchestrator)
+### Step 1.2 — Cell Monitor (Same Host / WSL Instance as the Bench)
 
-Run the Cell Monitor on the **same operator laptop** that runs `pickrim_bench.py` or `operator_ui.py` so its **STOP** button writes the local latch file (`~/.forgis/stop_latch`, overridable via `FORGIS_STOP_LATCH`, skipped on `--fake`) **before** sending `cell.stop()` (`≤ 50 ms` latch write, PR #59/#60 on `main`). On `claude/pickrim-bench` (PR #48, **PR #53 already merged**), `pickrim_bench.py`'s built-in `ResilientCell` (`budget_s=180 s`) reads this latch by default and halts between moves; `forgis/resilient_cell.py` in PR #50 (`antigravity/resilient-cell` @ `5121618`, `DEFAULT_USE_MONITOR_STOP_LATCH=True`, not yet on `main`) also reads it. **Current `main` controllers (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) do not read `~/.forgis/stop_latch` yet** — use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` to halt `main` runs cleanly.
+Run the Cell Monitor from `origin/main` (`6e98bdb`) in the **same host / WSL instance** that runs `~/forgis-bench/run_kit.sh` so its **STOP** button writes `~/.forgis/stop_latch` (overridable via `FORGIS_STOP_LATCH`, skipped on `--fake`) in **`~0.5 ms`** (`≤ 50 ms` join cap, PR #59/#60 on `main`) **before** sending `cell.stop()`. On `pickrim_bench.py` (`c66828e`, **PR #53 already merged**), its built-in `ResilientCell` (`budget_s=180 s`) reads `STOP_LATCH` before every arm/gripper command and via a `0.5 s` watcher; `forgis/resilient_cell.py` in PR #50 (`antigravity/resilient-cell` @ `7174e0c`, `DEFAULT_USE_MONITOR_STOP_LATCH=True`, not yet on `main`) also reads it. **Current `main` controllers (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) do not read `~/.forgis/stop_latch` yet** — use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` to halt `main` runs cleanly.
 
-- **Recommended (read-only telemetry + STOP button only):**
+> **Avoid gateway camera contention:** Always launch `cell_monitor.py` with **`--frame-server-url http://192.168.252.41:5570`** (if the Jetson frame server is up) **or keep its camera panels closed**, so the monitor does not compete with the bench over `cell.image()` (`0.3–6.6 s` gateway lock).
+
+- **Recommended for the judged demo (read-only telemetry + STOP button only):**
   ```bash
+  # With Jetson frame server (preferred):
+  venv/bin/python scripts/cell_monitor.py --frame-server-url http://192.168.252.41:5570
+  # Or without frame server (keep the UI camera panels CLOSED during bench runs!):
   venv/bin/python scripts/cell_monitor.py
   ```
 - **Only if dashboard motion controls are explicitly needed (hardware E-STOP attended):**
   ```bash
-  venv/bin/python scripts/cell_monitor.py --allow-motion
+  venv/bin/python scripts/cell_monitor.py --allow-motion --frame-server-url http://192.168.252.41:5570
   ```
-- Open `http://127.0.0.1:8090` and verify live joint telemetry, `mode == ready`, and camera feeds. *(Note: `--fake` mode never touches `~/.forgis/stop_latch`.)*
+- Open `http://127.0.0.1:8090` and verify live joint telemetry, `mode == ready`, and camera feeds (if using `--frame-server-url`; otherwise keep camera panels closed). *(Note: `--fake` mode never touches `~/.forgis/stop_latch`.)*
 
 ### Step 1.3 — GR00T N1.7 Inference Server (Only for Learned Stage 1)
 
@@ -84,41 +89,35 @@ Skip this step if running an all-scripted demo.
 
 ### Step 1.4 — Launch the Demo Path (Choose ONE Arm Controller)
 
-> **Never launch both `operator_ui.py` and `pickrim_bench.py` at the same time.**
+> **Never launch both `~/forgis-bench/run_kit.sh` (`pickrim_bench.py`) and `operator_ui.py` at the same time.**
 
-- **Path A — Workstream D Operator UI + Judge Presenter View (`scripts/operator_ui.py`):**
-  - *All-scripted demo (with rim-ledge flip on PR #34, awaiting re-check 7):*
+- **Primary (Judged Demo) — Scripted Kit Bench (`~/forgis-bench/run_kit.sh --repeat 0 --fast`):**
+  - Follow **[Kit bench demo](#kit-bench-demo)** below. Runs pinned `scripts/pickrim_bench.py` @ **`c66828e`** (with `--grip-force 25`, `--fast` ON, `--fast-descent` OFF, `--cam1-wall 0.07`, `--rim-wall east` with west fallback, `--wall-model height`, `--air-margin 0.010`), **`FLIP_WT = aa594ff`** + `e29c980` `config/floor.json`, and **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + `model_live.json`). Kits every intact block (`--colour any`) until the bin is empty or stopped — no NL order, no 5-block quota, no GR00T/Cosmos/`--detector`/`--cam1`.
+
+- **Secondary (Not in the Judged Demo) — Operator UI + Presenter View (`scripts/operator_ui.py`):**
+  - *All-scripted UI path (rim-ledge flip on PR #34 `@ d8569e6`, not in the demo pin):*
     ```bash
     venv/bin/python scripts/operator_ui.py --live --stage1 scripted --stage2 scripted \
       --instruction "2 blue, 2 black, 1 beige"
     # On PR #34 branch (origin/antigravity/fallback-pick-ready), also accepts: --flip-mode rim --rim-wall east
     ```
-  - *Hybrid learned Stage 1 (`run 3b`) + scripted Stage 2 (**NOT for the main demo**):* live today, `run 3b` ends in the same middle-east area whatever the scatter (hovering over empty floor once the middle is cleared), so learned + scripted mostly falls back to re-surveying. Use **only** after Yubo's `prepos` target-selection handoff passes a live trial:
+  - *Hybrid learned Stage 1 (`run 3b`) + scripted Stage 2 (**NOT for the main demo**):* live `run 3b` flies to remembered spots regardless of scatter (hovering empty floor once cleared), so learned + scripted mostly re-surveys.
     ```bash
     venv/bin/python scripts/operator_ui.py --live --stage1 learned --stage2 scripted \
       --groot-host 127.0.0.1 --groot-port 5560 \
       --frame-server http://192.168.252.41:5570 --stop-and-go \
       --instruction "2 blue, 2 black, 1 beige"
     ```
-  - Open Operator Console at **`http://127.0.0.1:8080/`** on the operator laptop and read-only Judge View at **`http://127.0.0.1:8080/present`** on the projector.
+  - Operator Console: `http://127.0.0.1:8080/`; Judge View: `http://127.0.0.1:8080/present`.
 
-- **Path B — Standalone Supervised Learned Stage-1 Demo (`scripts/try_learned_stage1.py`):**
+- **Secondary (TRIED, Not in the Judged Demo) — Standalone Supervised Learned Stage-1 Trial (`scripts/try_learned_stage1.py`):**
   ```bash
   # Dry-run rehearsal first (live cameras + GR00T + FK fences, ZERO arm motion):
   venv/bin/python scripts/try_learned_stage1.py --colour blue --groot-port 5560 \
     --frame-server http://192.168.252.41:5570 --dry-run
-  # Live supervised Stage-1 approach + hover (prompts "Type 'go'" unless --yes is passed):
+  # Live supervised Stage-1 trial (prompts "Type 'go'" unless --yes is passed):
   venv/bin/python scripts/try_learned_stage1.py --colour blue --groot-port 5560 \
     --frame-server http://192.168.252.41:5570
-  ```
-
-- **Path C — Live Bench (`scripts/pickrim_bench.py`, on `claude/pickrim-bench` PR #48 — NOT yet on `main`):**
-  *(Already includes PR #53 STOP latch / `RunAborted` / built-in `ResilientCell` `budget_s=180 s` AND PR #58/#61/#63 `cam1` near-wall keep-out `--cam1-wall 0.07` = `7 cm` default ON at `x ≥ 0.17 m`.)*
-  ```bash
-  FORGIS_REPO=~/forgis-hack venv/bin/python scripts/pickrim_bench.py \
-    --mode kit --colour any --rim-wall east --auto --air-margin 0.010 --repeat 10
-  # Optional height-aware wall model: add --wall-model height --outer-reach 0.045
-  # Continuous until empty: --repeat 0 (stops on 3 consecutive failed cycles or ANY RunAborted/STOP)
   ```
 
 ---
@@ -132,29 +131,25 @@ Complete **every** item before pressing **Start** or passing `--auto`:
   - Grey **source bin** taped down on its marked footprint (it shifted `~1 cm` west prior to PR #55).
   - Entire **`cam1` stack** (crate, tray, beige bucket, camera post) taped down and aligned on its marked footprint (do not bump `cam1` without retraining).
   - Green **kit tray** (`kit_above`) and blue **reject bin** (`reject_above`) seated on their marked spots and empty.
-- [ ] **Verify Exact Bin Geometry Hash (`config/floor.json`) in the Active Checkout (`FLIP_WT`):**
-  Check the exact checkout the bench or orchestrator actually loads (not only the repo root!):
+- [ ] **Verify Exact Bin Geometry Hash & Readiness Inside `FLIP_WT` (`aa594ff`):**
+  Check `FLIP_WT`'s `config/floor.json` directly and run `touch_off.py show` inside `FLIP_WT`:
   ```bash
-  git hash-object config/floor.json
-  # When running scripts/pickrim_bench.py from FLIP_WT, check FLIP_WT directly:
-  git -C "${FLIP_WT:-.}" hash-object config/floor.json
+  git -C "$FLIP_WT" hash-object config/floor.json   # must start with e29c980
+  (cd "$FLIP_WT" && venv/bin/python scripts/touch_off.py show | tail -n 5)   # must end with: READY
   ```
-  Both must start with **`e29c980`** (`e29c9806b31fd2bacdb71df0422c904507831fbf` — PR #55 re-measured `source_bin`: `x = [0.1164, 0.3470] m`, `y = [0.4230, 0.7547] m`, `wall_top_z = 0.1008 m`). Also confirm readiness:
-  ```bash
-  venv/bin/python scripts/touch_off.py show | tail -n 5   # must end with: READY
-  ```
+  Hash must start with **`e29c980`** (`e29c9806b31fd2bacdb71df0422c904507831fbf` — PR #55 re-measured `source_bin`: `x = [0.1164, 0.3470] m`, `y = [0.4230, 0.7547] m`, `wall_top_z = 0.1008 m`).
 - [ ] **Robot-Side Bin Wall Clearance & PR #56 FK Keep-Out:**
-  - On `claude/pickrim-bench` (PR #48): **PR #58/#61/#63 `--cam1-wall 0.07` (`7 cm` at `x ≥ 0.17 m`) is already merged and ON by default** (skipping near-wall low moves, disabling near-wall knock-offs, and forcing east rim flips); avoid placing blocks within `7 cm` of the grey source bin's robot-side (`y_min`) wall so they stay pickable.
-  - On `main` / PR #34 checkouts without `--cam1-wall`: **do NOT place blocks within `10 cm` of the grey source bin's robot-side (`y_min`) wall** (forearm vs `cam1` stack protection).
-  - **PR #56 FK `cam1` keep-out (`forgis/fk.py`, on `main`):** **OFF by default** unless `FORGIS_FENCE_KEEP_OUT=1` is exported — per Yubo, **keep `FORGIS_FENCE_KEEP_OUT` OFF for the bench** (rely on `--cam1-wall 0.07` on `claude/pickrim-bench`).
+  - On `pickrim_bench.py` (`c66828e` / `claude/pickrim-bench`): **PR #58/#61/#63 `--cam1-wall 0.07` (`7 cm` at `x ≥ 0.17 m`) is ON by default** (skipping near-wall low moves, disabling near-wall knock-offs, and using the **east wall first with west wall fallback** for rim flips — raw CLI default is `--rim-wall near`, overridden to `--rim-wall east` by `run_kit.sh`). Avoid placing blocks within `7 cm` of the grey source bin's robot-side (`y_min`) wall so they stay pickable.
+  - On `main` / PR #34 checkouts without `--cam1-wall`: **do NOT place blocks within `10 cm` of the grey source bin's robot-side (`y_min`) wall**.
+  - **PR #56 FK `cam1` keep-out (`forgis/fk.py`, on `main`):** **absent from `FLIP_WT = aa594ff`** and **OFF by default on `main`** unless `FORGIS_FENCE_KEEP_OUT=1` is exported — keep `FORGIS_FENCE_KEEP_OUT` OFF for the bench (rely on `--cam1-wall 0.07`).
 - [ ] **Arm State & Single-Controller Rule:**
   - Move arm cleanly to survey pose: `venv/bin/python scripts/go_home.py --pose source_above`
   - Confirm `mode == 'ready'`, freedrive OFF, gamepad jogging OFF, gripper jaws **empty** and undamaged (pink fingertips seated).
   - Confirm **only ONE process** is commanding the arm (`pgrep -af "operator_ui|pickrim_bench|jog_home|try_learned_stage1"`).
   - Clear any stale local STOP latch only **after** confirming the cell is clear (restarting `pickrim_bench.py` creates a fresh start timestamp; a latch newer than the run start immediately refuses motion).
 - [ ] **Inspector Model & Camera Health:**
-  - Verify the active model file exists: on `main`, `forgis/defect.py` defaults to `data/inspector/model.json` (`FORGIS_DEFECT_MODEL` overrides; `operator_ui.py` also accepts `--anomaly-model` for legacy `BlockAnomalyScorer`); on `claude/pickrim-bench`, `pickrim_bench.py` defaults to `data/inspector/model_live.json` (fallback `model.json`, override `--inspector-model`). Check `ls -lh data/inspector/model.json data/inspector/model_live.json`.
-  - Confirm both `cam1` (upright + cropped in policy view) and `cam2` (wrist) show crisp, untorn, well-exposed live frames (`TargetBrightness=72` lighting/canopy in place).
+  - For the judged bench (`FORGIS_REPO = 6bc0c64`): verify **`$FORGIS_REPO/data/inspector/model_live.json`** exists (`ls -lh "$FORGIS_REPO/data/inspector/model_live.json"`) and confirm the bench's **`inspector model:`** startup line prints that path! *(On `main`, `forgis/defect.py` defaults to `data/inspector/model.json` / `FORGIS_DEFECT_MODEL`, and `operator_ui.py` uses `--anomaly-model` for legacy `BlockAnomalyScorer`.)*
+  - Confirm both `cam1` and `cam2` show crisp, untorn, well-exposed live frames (`TargetBrightness=72` lighting/canopy in place).
 
 ---
 
@@ -166,16 +161,27 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 - Green kit box and blue reject box empty.
 - Arm in `'ready'` mode with jogging off.
 - Dedicated operator at the physical e-stop.
-- Cell monitor open (`http://127.0.0.1:8090`).
-  - **CHECK 2:** the cell monitor **must** run from a checkout whose `forgis/monitor/controls.py` has `STOP_LATCH` (`origin/main`) — `git pull` the monitor machine before `14:00` (otherwise a monitor STOP pressed while the bench is idle won't reach the bench via `~/.forgis/stop_latch`).
+- `$FORGIS_REPO/data/inspector/model_live.json` present (`ls -lh "$FORGIS_REPO/data/inspector/model_live.json"`).
+- `FLIP_WT` floor hash `e29c980...` and `(cd "$FLIP_WT" && venv/bin/python scripts/touch_off.py show | tail -n 5)` ends with `READY`.
+- Cell monitor open (`http://127.0.0.1:8090`), launched with **`--frame-server-url`** or with its **camera panels closed** (so it does not compete with the bench over `cell.image()`).
+  - **CHECK 2 (same-WSL `STOP_LATCH`):** the cell monitor **must** run in the **same WSL instance / host** as the bench from a checkout whose `forgis/monitor/controls.py` has `STOP_LATCH` (`origin/main`) — `git pull` the monitor checkout before `14:00` (otherwise a monitor STOP pressed while the bench is idle won't reach the bench via `~/.forgis/stop_latch`).
 
 ### 2. Run command
 
 ```bash
-~/forgis-bench/run_kit.sh --repeat 0 [--fast] [--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt] [--cam1] 2>&1 | tee ~/forgis-bench/logs/kit_run.log
+~/forgis-bench/run_kit.sh --repeat 0 --fast 2>&1 | tee ~/forgis-bench/logs/kit_run.log
 ```
 
-`~/forgis-bench/run_kit.sh` runs the pinned detached worktree of `claude/pickrim-bench` (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) and adds `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` itself. *(The optional bracketed flags `[--fast]`, `[--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt]`, and `[--cam1]` will be picked after the staged runs.)*
+`~/forgis-bench/run_kit.sh` runs the pinned detached worktree of `claude/pickrim-bench` at **`c66828e`** (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) with **`FLIP_WT = aa594ff`** (`e29c980` `floor.json`), **`FORGIS_REPO = 6bc0c64`** (`defect.py` + untracked `model_live.json`), **`--grip-force 25`**, and adds `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` itself (`--fast-descent` stays **off**).
+
+- **Do NOT pass `--detector` with `c66828e`:** M1/M2 obstacle-map and veto fixes landed later in PR #67 (`ac43bec`).
+- **Do NOT pass `--cam1` with `c66828e`:** `--cam1` was dropped from the live demo (requires `claude/bench-cam1` `980ea0d`; `c66828e` never presents).
+- **Confirm the pins from the bench's startup lines immediately on launch:**
+  - `forgis from …` (matches pinned `FLIP_WT = aa594ff`)
+  - `inspector model: …/data/inspector/model_live.json`
+  - `--fast: free-space move_l 0.15 m/s … move_j 0.25 rad/s` (no `--fast-descent`)
+  - `cam1 keep-out: no low move within 7 cm of the near wall at x >= 0.17`
+  - `wall model: height-aware … outer fingers 45 mm`
 
 ### 3. What the log shows per cycle
 
@@ -183,13 +189,15 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 - `INSPECTION` verdict
 - `KIT`/`REJECT` done
 - `cycle N took ...`
-- With `--fast`, the after-run `--fast check`
+- With `--fast`, the after-run `--fast check` (`PASS`/`FAIL`)
+- Summarize final counts and timings from the log with: `venv/bin/python scripts/summarize_kit_run.py ~/forgis-bench/logs/kit_run.log` (PR #71).
 
-### 4. Stopping & restart
+### 4. Stopping, auto-resume warning & restart
 
 - Cell monitor **STOP**, `Ctrl-C`, and hardware **e-stop** all end the run (`#53`).
-- The arm stays put where it stopped.
-- To restart, first return home with `jog_home.py h`, then re-run the command above.
+- **AUTO-RESUME WARNING (Wi-Fi drops):** During **`"!! connection problem (…); polling the cell for up to 180 s …"`**, the bench's built-in `ResilientCell` **can resume the arm or gripper by itself** once the cell answers (if the arm is still and `'ready'`). **Nobody reaches into the cell** — end the run with Cell Monitor **STOP** or the physical hardware **e-stop** first!
+- Once halted, the arm stays put where it stopped.
+- To restart, first return over the bin with **`venv/bin/python scripts/go_home.py --pose source_above`** (or interactive `venv/bin/python scripts/jog_home.py` → `h` → `q`), then re-run the command above.
 
 ### 5. If the run halts with `BLOCK STUCK ON THE ... FINGER`
 
@@ -216,17 +224,17 @@ Four defect types are too subtle for optical inspection:
 |---|---|---|---|
 | **Stuck / hooked block on pink fingertip (`STILL STUCK` / `StuckBlock`)** | Stop script (`Ctrl-C` or Cell Monitor STOP). Verify arm is completely motionless. | **Do NOT** auto-resume or command wide-open blindly while hooked. | 1. Confirm arm halted (`mode == 'ready'`, not moving; on `claude/pickrim-bench` PR #48, PR #53 + PR #58 immediately raise fatal `StuckBlock` with no near-wall knock-off while `--cam1-wall > 0`). 2. Clear block manually (or use teach pendant / safe jog if needed). 3. Visually verify jaws empty (`width` clean). 4. `go_home.py --pose source_above`. 5. Restart script manually. |
 | **Protective stop or hardware E-STOP** | **`Ctrl-C` the running script FIRST — BEFORE resetting the robot!** | **Do NOT** reset pendant while a script or retry loop is still alive. | 1. Press `Ctrl-C` on the terminal (on `claude/pickrim-bench` PR #48, PR #53 is already merged and latches `RunAborted`, never auto-resuming `--repeat 0`; on `main`, Operator UI latches E-STOP until Reset). 2. Inspect cell and clear physical obstruction. 3. Reset E-STOP / protective stop on teach pendant (`≥ 5.5 s` cool-down). 4. Confirm `mode == 'ready'`. 5. Run `venv/bin/python scripts/go_home.py --pose source_above`. 6. Click Reset Kit (if UI) and restart manually. |
-| **Jetson frame server death / `503` / Wi-Fi hiccup** | Check `FrameServerCams` error or `GET /health` on `:5570`. | **Do NOT** keep streaming learned servo chunks on stale frames. | 1. If `503` / 0 frames: run the 1 s throwaway `record_start`/`record_stop(keep=False)` (Step 1.1) to restore dataset mode. 2. If connection refused: restart `jetson_frame_server.py` on Jetson (Step 1.1). 3. If Jetson server cannot recover: drop `--frame-server` and use `--stop-and-go` (uses `cell.image()`), or switch Stage 1 to `scripted`. Note: `forgis/resilient_cell.py` lives in **PR #50 (`antigravity/resilient-cell` @ `5121618`, NOT yet on `main`)** (rides out `< 5 s` read drops, fails closed on unanswered moves `allow_unanswered_move_resume=False` and outages `≥ 5 s`, never retries servo streams, `DEFAULT_USE_MONITOR_STOP_LATCH=True`); `scripts/pickrim_bench.py` on `claude/pickrim-bench` (PR #48) has its own built-in `ResilientCell` (`--reconnect-s 180` / `budget_s=180 s`, reads `STOP_LATCH` by default). |
+| **Wi-Fi hiccup / `"!! connection problem … polling the cell for up to 180 s"` / Jetson frame server `503`** | **DO NOT reach into the cell!** During `pickrim_bench.py`'s 180 s reconnect poll, the arm or gripper can **resume by itself** if still and `'ready'`. End with Cell Monitor **STOP** or hardware **e-stop** if intervention is needed. | **Do NOT** reach into the cell during a connection drop, or stream learned servo chunks on stale frames. | 1. **Kit bench (`c66828e`):** wait clear of the cell for automatic recovery OR press Cell Monitor **STOP** / hardware **e-stop** to abort cleanly (`budget_s=180 s`, reads `STOP_LATCH` every 0.5 s). 2. **Frame server (`:5570`, if running):** on `503` / 0 frames, run the 1 s throwaway `record_start`/`record_stop(keep=False)` (Step 1.1); on connection refused, restart `jetson_frame_server.py` on Jetson. 3. *(Separate PR note: standalone `forgis/resilient_cell.py` lives in **PR #50 `antigravity/resilient-cell` @ `7174e0c`**, not yet on `main` — `< 5 s` read drops, `allow_unanswered_move_resume=False`, in-flight STOP watcher.)* |
 | **Cell gateway restart** | Stop all laptop clients (`Ctrl-C`); wait for gateway service to come back. | **Do NOT** immediately send a gripper command if a block is held (re-activation cycles full open/close!). | 1. Check `venv/bin/python -c "from forgis.cell import connect; c=connect(10); print(c.state()['mode'], c.gripper_state())"`. 2. Confirm `mode == 'ready'`, sane `position` / `tcp_pose`, and check whether jaws hold a block (if holding, move over `reject_above` or clear manually before any gripper call). 3. Re-trigger dataset mode (Step 1.1) and verify `jetson_frame_server.py`. 4. Run `go_home.py --pose source_above`, then restart demo script. |
 
 ### Critical Note on STOP Latch (`~/.forgis/stop_latch`)
-- Clicking **STOP** in `scripts/cell_monitor.py` (on `main`, PR #59/#60) writes `time.time()` to `~/.forgis/stop_latch` (within `≤ 50 ms`, skipped on `--fake`) *before* sending `cell.stop()`.
+- Clicking **STOP** in `scripts/cell_monitor.py` (on `main` `6e98bdb`, PR #59/#60) writes `time.time()` to `~/.forgis/stop_latch` in **`~0.5 ms`** (latch write latency, `≤ 50 ms` join cap, skipped on `--fake`) *before* sending `cell.stop()`.
 - **Who reads `~/.forgis/stop_latch`:**
-  - `scripts/pickrim_bench.py` on **`claude/pickrim-bench` (PR #48, PR #53 already merged)** — its built-in `ResilientCell` (`budget_s=180 s`) reads `STOP_LATCH` by default and raises `RunAborted` with zero further arm or gripper commands even if STOP landed between moves.
-  - `forgis/resilient_cell.py` on **PR #50 (`antigravity/resilient-cell` @ `5121618`, NOT yet on `main`)** — `DEFAULT_USE_MONITOR_STOP_LATCH=True`, raises `StopRequested`.
+  - `scripts/pickrim_bench.py` (`c66828e` / **`claude/pickrim-bench` PR #48, PR #53 already merged**) — its built-in `ResilientCell` (`budget_s=180 s`) reads `STOP_LATCH` before every arm/gripper command and via a `0.5 s` watcher, raising `RunAborted` with zero further commands even if STOP landed between moves.
+  - `forgis/resilient_cell.py` on **PR #50 (`antigravity/resilient-cell` @ `7174e0c`, NOT yet on `main`)** — `DEFAULT_USE_MONITOR_STOP_LATCH=True`, raises `StopRequested` (with in-flight STOP follow-up watcher).
   - **Current `main` controllers** (`operator_ui.py`, `orchestrator.py`, `fallback_pick.py`, `cell.py`, `try_learned_stage1.py`) **do NOT read `~/.forgis/stop_latch` yet** — until PR #50 / orchestrator latch checking lands on `main`, use the hardware E-STOP, Operator UI E-STOP, or `Ctrl-C` in the terminal.
 - **In-flight command caveat:** a command already in flight past the pre-send latch check is **not** refused pre-send — it is halted by STOP follow-up re-sends or the physical hardware E-STOP.
-- Because the latch is a local file, the Cell Monitor and the active bench / `ResilientCell` **must run on the same host** (or share `FORGIS_STOP_LATCH`).
+- Because the latch is a local file, the Cell Monitor and the active bench / `ResilientCell` **must run on the same host / WSL instance** (or share `FORGIS_STOP_LATCH`).
 
 ---
 
