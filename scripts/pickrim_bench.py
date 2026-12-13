@@ -3413,14 +3413,18 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
             # it in the bin; a fresh run nudged it 2 cm toward the middle and it was pickable. So, when nothing else
             # can be nudged: one more nudge of a block only the walls block, once per spot per run (start and aim
             # are remembered, so it can't drag back and forth)
-            last = [p for p in todo if p.get("by") == "walls"
+            # dress rehearsal (12-13): the run ended with 4 blocks left - 2 in cam1's keep-out (never reachable) and 2
+            # blacks blocked by NEIGHBOURS (one next to a keep-out block, which can't move), each nudged once already.
+            # A judge's random layout puts blocks there: neighbour-blocked ones get the same one last nudge (toward
+            # the middle, so away from an unmovable neighbour); still never for cam1's keep-out or failed grips
+            last = [p for p in todo if p.get("by") in ("walls", "neighbours")
                     and not any(math.dist(p["c"], f) < 0.02 for f in LAST_RESORT)]
             if last:
                 plan = plan_nudge(runner, last, None, float(st["position"][5]), math.atan2(R[1, 0], R[0, 0]),
                                   ignore_fails=True)
                 if plan is not None:
                     LAST_RESORT.extend([tuple(float(v) for v in plan[0]["c"]), tuple(float(v) for v in plan[4])])
-                    print(f"   last resort: the walls alone block ({plan[0]['c'][0]:.3f}, {plan[0]['c'][1]:.3f}), "
+                    print(f"   last resort: {plan[0].get('by')} block ({plan[0]['c'][0]:.3f}, {plan[0]['c'][1]:.3f}), "
                           "nudged before this run: one more nudge toward the middle")
         if plan is None:
             print(f"   no {colour} block the closed claw can nudge")

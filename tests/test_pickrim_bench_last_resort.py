@@ -1,6 +1,6 @@
-"""find_pickable's last-resort nudge (staged run 4, 12-13): a block nudged once (so in NUDGE_FAILS) that ends up
-blocked by the WALLS only gets one more nudge toward the middle when nothing else can be nudged; once per spot per
-run, never for blocks blocked by neighbours or cam1's keep-out. Stubs only: no motion, no camera."""
+"""find_pickable's last-resort nudge (staged run 4 + dress rehearsal, 12-13): a block nudged once (so in NUDGE_FAILS)
+that ends up blocked by the walls or a neighbour gets one more nudge toward the middle when nothing else can be
+nudged; once per spot per run, never for cam1's keep-out or failed grips. Stubs only: no motion, no camera."""
 from __future__ import annotations
 
 import math
@@ -85,8 +85,14 @@ def test_only_once_per_spot(world):
     assert ranked == [] and world["nudges"] == [B0]
 
 
-@pytest.mark.parametrize("by", ["neighbours", "cam1", "grip"])
-def test_not_for_blocks_the_walls_dont_block(world, by):
+def test_a_neighbour_blocked_block_gets_one_too(world):
+    world["by"] = "neighbours"
+    ranked, _ = _find()
+    assert [p["c"] for p in ranked] == [DEST] and world["nudges"] == [B0]
+
+
+@pytest.mark.parametrize("by", ["cam1", "grip"])
+def test_not_for_keep_out_or_failed_grips(world, by):
     world["by"] = by
     ranked, _ = _find()
     assert ranked == [] and world["nudges"] == []
