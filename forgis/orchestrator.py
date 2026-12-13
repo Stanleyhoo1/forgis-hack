@@ -1219,6 +1219,24 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
+                    if stop_on_pause and self.stage1_min_tcp_z_m > 0.0:
+                        from forgis.fk import fk as _tcp_fk
+
+                        low_z = min(float(_tcp_fk(q)[2, 3]) for q in positions)
+                        if low_z < self.stage1_min_tcp_z_m:
+                            # before the fences that E-STOP (the tips' floor): not sent, a clean end like the timeout's;
+                            # the orchestrator lifts and runs scripted
+                            return StageResult(
+                                ok=False,
+                                reason=f"next chunk would take the TCP to z {low_z:.3f} m, under learned stage 1's "
+                                       f"{self.stage1_min_tcp_z_m:g} m floor",
+                                error_kind="timeout",
+                                min_gripper_width_m=min_width,
+                                last_gripper_width_m=last_width,
+                                steps=steps,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+
                     active_fk = self.fk_checker if self.fk_checker is not None else self._builtin_fk
                     # Per forgis/fk.py check_batch docstring: when passing `current`, `times` must count from when
                     # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
@@ -1239,23 +1257,6 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
-                    if stop_on_pause and self.stage1_min_tcp_z_m > 0.0:
-                        from forgis.fk import fk as _tcp_fk
-
-                        low_z = min(float(_tcp_fk(q)[2, 3]) for q in positions)
-                        if low_z < self.stage1_min_tcp_z_m:
-                            # not sent; a clean end like the timeout's: the orchestrator lifts and runs scripted
-                            return StageResult(
-                                ok=False,
-                                reason=f"next chunk would take the TCP to z {low_z:.3f} m, under learned stage 1's "
-                                       f"{self.stage1_min_tcp_z_m:g} m floor",
-                                error_kind="timeout",
-                                min_gripper_width_m=min_width,
-                                last_gripper_width_m=last_width,
-                                steps=steps,
-                                elapsed_s=time.monotonic() - t0,
-                            )
-
                 if times:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
