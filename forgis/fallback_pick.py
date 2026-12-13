@@ -167,21 +167,26 @@ HELD_MIN_VALID_FRAC: float = 0.36             # >= 3456/9600 non-pink px (reject
 HELD_MIN_RATIO: float = 0.45                  # cur_frac / ref_frac minimum retention ratio
 HELD_MAX_RATIO_COLORED: float = 2.20          # upper cap for blue/beige (no upper cap for black)
 HELD_BLACK_MIN_GRAD_NCC: float = 0.38         # linear-exposure-invariant Sobel grad NCC (kills shadowed bin/dark table)
+HELD_BLACK_TEMPLATE_OVERRIDE_NCC: float = 0.55  # strong Sobel template match overrides v_p20>52 under 2.5x bright exposure (#221 #7)
 HELD_MIN_LIFT_FOR_CAM2_M: float = 0.15        # mandatory >= +15 cm lift before after_lift check so floor block clears slot
 HELD_UNCERTAIN_MIN_FRAC: float = 0.30         # unmatched colored slot mass -> "uncertain" (above floor-corner 0.18, below held 0.65)
 HELD_UNCERTAIN_MIN_LARGEST_FRAC: float = 0.25
 HELD_UNCERTAIN_MIN_G90: float = 12.0
 HELD_SINGLE_FRAME_MIN_FRAC: float = 0.45      # single-frame held blue/black threshold (above bin wall <=0.38 & floor <=0.26, below held >=0.65)
 HELD_SINGLE_FRAME_MIN_LARGEST_FRAC: float = 0.40
-HELD_SINGLE_FRAME_BLACK_MIN_G90: float = 20.0
-HELD_SINGLE_FRAME_BEIGE_MIN_FRAC: float = 0.25
-HELD_SINGLE_FRAME_BEIGE_MIN_LARGEST_FRAC: float = 0.16
+HELD_SINGLE_FRAME_BLACK_MIN_G90: float = 12.0 # lowered from 20 -> 12 to catch smooth closed-face held black 045236 (g90=15) while excluding wall 043835 (g90=9)
+HELD_SINGLE_FRAME_BEIGE_MIN_FRAC: float = 0.14
+HELD_SINGLE_FRAME_BEIGE_MIN_LARGEST_FRAC: float = 0.12
 HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768: int = 5500  # closed-jaw pink_contact color threshold (above floor blue 3784, below hooked 12391+)
-WIDE_OPEN_GRIPPER_RAW_M: float = 0.105        # raw gripper width >= 105 mm -> jaws already wide open (M2 start guard)
+WIDE_OPEN_GRIPPER_RAW_M: float = 0.105        # raw gripper width >= 105 mm -> jaws wide open (still tip-checked in #221 #2)
+HOLDING_GEOMETRY_MAX_RAW_M: float = 0.082     # raw gripper width <= 82 mm covers all held block axes (incl. 56.6 mm long axis = 79.9 mm)
+OPEN_PINK_TIP_GAP_MIN_NORM: float = 0.19      # normalized horizontal pink tip gap >= 0.19 separates open jaws (0.242..0.246) from holding jaws (0.059..0.130)
+HOVER_VERDICT_MAX_CENTER_OFFSET_M: float = 0.015  # max XY offset from inspected hover centre for Learned S1 + Scripted S2 (#221 #5)
 
 # Post-release open-jaw empty check + bounded shake-off recovery (#152 / #154; live 01:45 hooked-black incident).
 POST_RELEASE_STUCK_DIFF_THRESH: float = 45.0        # exposure-normalized gray absdiff threshold next to open pink tips
 POST_RELEASE_STUCK_PX_1024X768: int = 1500          # changed px next to either tip => hooked (real: 0..4 clean vs 3885 hooked)
+POST_RELEASE_TIP_BLUE_MIN_SAT: int = 105            # blue saturation floor in _check_pink_tip_contact (above grey bin floor S=53..56, below hooked blue S=180..225; #221 H)
 POST_RELEASE_TIP_BLOB_COLOR_PX_1024X768: int = 1500 # pose-free tip-touching blue/beige blob area threshold
 POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768: int = 4500 # pose-free tip-touching dark black blob area threshold (real: 8586 vs 2581)
 POST_RELEASE_SHAKE_CYCLES: int = 2                  # bounded low-speed gripper close/open shake cycles
@@ -2206,7 +2211,7 @@ def assess_held_slot_cam2(
         elif col_name == "black":
             raw_m = (cv_ <= 64) & (cs <= 100) & ~strong_blue & ~glare & ~pink
         else:
-            raw_m = (ch >= 15) & (ch <= 38) & (cs >= 18) & (cs <= 135) & (cv_ >= 60) & ~glare & ~pink
+            raw_m = (ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 60) & ~glare & ~pink
         m_u8 = raw_m.astype(np.uint8) * 255
         # CLOSE before OPEN preserves open-face WTN 4 beige ribs without losing blue/black core solidity.
         m_u8 = cv2.morphologyEx(m_u8, cv2.MORPH_CLOSE, k5)
@@ -2312,9 +2317,9 @@ def _check_pink_tip_contact(
     glare = (cv_ > 250) & (cs < 16)
     strong_blue = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 22) & ~glare & ~pink_dil
     col_masks = {
-        "blue": (ch >= 92) & (ch <= 138) & (cs >= 50) & (cv_ >= 22) & ~glare & ~pink_dil,
+        "blue": (ch >= 92) & (ch <= 138) & (cs >= POST_RELEASE_TIP_BLUE_MIN_SAT) & (cv_ >= 22) & ~glare & ~pink_dil,
         "black": (cv_ <= 48) & (cs <= 95) & ~strong_blue & ~glare & ~pink_dil,
-        "beige": (ch >= 15) & (ch <= 38) & (cs >= 18) & (cs <= 135) & (cv_ >= 60) & ~glare & ~pink_dil,
+        "beige": (ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 60) & ~glare & ~pink_dil,
     }
     norm_col = _normalize_held_color(color)
     check_cols = (norm_col,) if norm_col is not None else ("blue", "black", "beige")
@@ -2354,19 +2359,43 @@ def _check_pink_tip_contact(
     return True, f"empty_jaws(tips={len(wins)}, tip_contact=clear)", len(wins)
 
 
+def _pink_tip_gap_norm(bgr: np.ndarray) -> float | None:
+    """Return normalized horizontal gap `(right_tip_x - left_tip_right_x) / w` between the 2 pink tips, or None."""
+    h, w = bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    pink_m = (((ch >= 150) | (ch <= 7)) & (cs > 100) & (cv_ > 90)).astype(np.uint8)
+    pink_m[: int(0.4 * h)] = 0
+    k_sz = max(3, int(round(7.0 * min(w / 1024.0, h / 768.0))) | 1)
+    pink_m = cv2.morphologyEx(pink_m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)))
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(pink_m)
+    min_tip_area = max(60, int(round(1500.0 * (w * h) / (1024.0 * 768.0))))
+    tips = sorted(
+        [tuple(int(t) for t in stats[i, :4]) for i in range(1, n_cc) if int(stats[i, 4]) > min_tip_area],
+        key=lambda b: -(b[2] * b[3]),
+    )[:2]
+    if len(tips) < 2:
+        return None
+    tips.sort(key=lambda b: b[0])
+    return float(tips[1][0] - (tips[0][0] + tips[0][2])) / float(w)
+
+
 def _single_frame_slot_clearly_occupied(
     bgr: np.ndarray,
     *,
     color: str | None = None,
     stage: str = "before_release",
 ) -> tuple[bool, Cam2HeldSlot, str]:
-    """Single-frame held-block occupancy check calibrated against real bin walls & floor blocks (#198).
+    """Single-frame held-block occupancy check calibrated against real bin walls & floor blocks (#198/#221).
 
-    When no `bottom` reference frame exists (start-of-cycle jaw guard or cross-colour check in `_slot_has_ambiguous_occupancy`),
+    When no `bottom` reference frame exists (open-jaw start guard or cross-colour check in `_slot_has_ambiguous_occupancy`),
     requires true held-block `SLOT_CORE` coverage:
       - blue:  `frac >= 0.45, largest_frac >= 0.40, s_med >= 110` (real held 0.65..0.95 vs floor blue <= 0.26)
-      - black: `frac >= 0.45, largest_frac >= 0.40, v_p20 <= 52, g90 >= 20` (real held 0.68..0.83 vs bin wall <= 0.38)
-      - beige: `frac >= 0.25, largest_frac >= 0.16, g90 >= 45` (real empty <= 0.05)
+      - black: `frac >= 0.45, largest_frac >= 0.40, v_p20 <= 52, g90 >= 12` (real held 0.68..0.84 vs bin wall <= 0.38 or g90=9)
+               OR bright-exposure `2.5x` black (`frac >= 0.45, largest_frac >= 0.35, g90 >= 25` even when `v_p20 = 53..64`)
+      - beige: `frac >= 0.14, largest_frac >= 0.12, g90 >= 45` (catches 2.0x bright beige 0.17 vs real empty <= 0.05)
     """
     norm_col = _normalize_held_color(color)
     cols = (norm_col,) if norm_col is not None else ("blue", "beige", "black")
@@ -2375,7 +2404,17 @@ def _single_frame_slot_clearly_occupied(
         s = assess_held_slot_cam2(bgr, c, stage=stage)
         if best_slot is None or s.frac > best_slot.frac:
             best_slot = s
-        if not s.readable or not s.occupied:
+        if not s.readable:
+            continue
+        if c == "black":
+            # Also catch bright-exposure (2.5x) held black where v_p20 rises into 53..64 while frac>=0.45 & g90>=25 (#221 #1/#7).
+            if (
+                s.frac >= HELD_SINGLE_FRAME_MIN_FRAC
+                and s.largest_frac >= 0.16
+                and s.g90 >= 25.0
+            ):
+                return True, s, f"black frac={s.frac:.2f}, largest={s.largest_frac:.2f}, v_p20={s.v_p20:.0f}, g90={s.g90:.0f}"
+        if not s.occupied:
             continue
         if c == "blue":
             if s.frac >= HELD_SINGLE_FRAME_MIN_FRAC and s.largest_frac >= HELD_SINGLE_FRAME_MIN_LARGEST_FRAC and s.s_med >= 110.0:
@@ -2505,6 +2544,20 @@ def classify_held_block_cam2(
             return "uncertain", f"uncertain: {amb} at {stage} ({stats_str})"
         return "empty", f"empty: no {col} block in bottom ref slot ({ref.reason}; {stats_str})"
     if not cur.occupied:
+        # M7 (#221): Bright-exposure (2.5x) held black block template override!
+        # Sobel grad_ncc is linear-exposure-invariant: when a still-held black block fails cur.occupied because
+        # bright auto-exposure pushed v_p20 > 52 (e.g. v_p20=60, ratio=1.00, grad_ncc=0.95) or pushed pixels above
+        # V=64 (v_p20=255, grad_ncc>=0.70), NEVER return "empty" and open at lift height!
+        if col == "black" and cur.v_p20 > 52.0 and grad_ncc >= HELD_BLACK_TEMPLATE_OVERRIDE_NCC:
+            min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
+            if 0.50 <= ratio <= 1.80 and cur.g90 >= 12.0:
+                return "held", f"held(bright_black_template_override; {stats_str}, v_p20={cur.v_p20:.0f})"
+            if grad_ncc >= 0.70 and cur.n_valid >= min_valid_px:
+                return (
+                    "uncertain",
+                    f"uncertain: bright black template match at {stage} "
+                    f"(grad_ncc={grad_ncc:+.2f} >= 0.70; {stats_str}, v_p20={cur.v_p20:.0f})",
+                )
         amb = _slot_has_ambiguous_occupancy(cur, cur_bgr_img, target_color=eff_col, stage=stage)
         if amb is not None:
             return "uncertain", f"uncertain: {amb} at {stage} ({stats_str})"
@@ -2543,6 +2596,13 @@ def _classify_single_frame_held_cam2(
         return "uncertain", "cam2_unreadable"
     if slot.occupied:
         return "held", f"held(single_frame frac={slot.frac:.2f}, g90={slot.g90:.0f})"
+    # Bright-exposure (2.5x) held black fallback when no bottom ref exists (#221 #1/#7).
+    if slot.color == "black" and slot.frac >= HELD_SINGLE_FRAME_MIN_FRAC and slot.largest_frac >= 0.16 and slot.g90 >= 25.0:
+        return (
+            "uncertain",
+            f"uncertain: bright black slot coverage at {stage} "
+            f"(frac={slot.frac:.2f}, v_p20={slot.v_p20:.0f}, g90={slot.g90:.0f})",
+        )
     amb = _slot_has_ambiguous_occupancy(slot, bgr_img, target_color=norm_col, stage=stage)
     if amb is not None:
         return "uncertain", f"uncertain: {amb} at {stage}"
@@ -3030,6 +3090,8 @@ class FallbackPolicyRunner:
         self._last_rim_flip_plan: RimLedgeFlipPlan | None = None
         self._last_rim_flip_xy: tuple[float, float] | None = None
         self._excluded_targets_xy: list[tuple[float, float]] = []
+        self._last_hover_acquire_error: str = ""
+        self._last_hover_acquire_error_kind: str = ""
         self._last_survey_blocks: list[tuple[float, float]] = []
         self._prev_detections: list[BlockDetection] | None = None
         self._planned_motions: list[str] = []
@@ -5917,14 +5979,19 @@ class FallbackPolicyRunner:
     def _check_jaws_empty_before_wide_open(
         self, stop_event: threading.Event, *, context: str = "source_above"
     ) -> tuple[bool, str]:
-        """Verify jaws are empty BEFORE any Stage-1 / restart wide `gripper_open()` over the bin (M2/M3).
+        """Verify jaws are empty BEFORE any Stage-1 / Stage-2 / restart jaw widening over the bin (M2/M3/#221).
 
-        Prevents dropping a block left clamped in closed jaws after a fatal halt (`cam2_verify_failed` /
-        `block_stuck_on_tip`) when restarting at `source_above`.
-          - Skips cleanly if `gripper_state()["width"] >= WIDE_OPEN_GRIPPER_RAW_M` (105 mm: already wide open).
-          - Otherwise checks `cam2` (`SLOT_CORE` occupancy across all colours + pose-free `pink_contact` / open-tip
-            check), allowing genuine 0 mm empty closed jaws (`n_valid < min_valid_px` with no tip contact) while
-            refusing occupied, ambiguous, or unreadable frames (`jaws_occupied_at_start`, jaws stay CLOSED!).
+        Prevents dropping a block left clamped in closed jaws OR hooked on a wide-open pink tip after a fatal halt
+        (`cam2_verify_failed` / `block_stuck_on_tip` / learned-Stage-1 restart):
+          - Runs `_check_pink_tip_contact` at ALL widths (including >= 105 mm, #221 #2) with `S >= 105` blue mask
+            (eliminating grey bin-floor `S=53..56` FPs, #221 H.1) and closed `5500 px` / wide `1500 px` area cutoffs.
+          - When jaws are in closed/holding geometry (`w_m <= 82 mm` OR pink tip gap `< 0.19`), runs the FULL
+            strict classifier occupancy test (`assess_held_slot_cam2`, catching `cos 0.35/0.5` tipped black, smooth
+            closed-face black `045236`, and bright `2.0x/2.5x` black/beige; #221 #1).
+          - When jaws are visibly open (`w_m > 82 mm` AND pink tip gap `>= 0.19`), uses `_single_frame_slot_clearly_occupied`
+            + `_check_pink_tip_contact` (passing 66/67 real `empty_ref_*` over shadowed walls while catching hooked tips).
+          - Allows genuine 0 mm empty closed jaws (`n_valid < min_valid_px` with no outer tip contact).
+          - Zero `'stub frame'` escape hatch (#221 #3): blank/black/over-exposed frames fail closed!
         """
         if self.dry_run_motions or self.cell is None:
             return True, "dry-run"
@@ -5939,35 +6006,39 @@ class FallbackPolicyRunner:
                         w_m = w_val
             except Exception:  # noqa: BLE001
                 w_m = None
-        if w_m is not None and w_m >= WIDE_OPEN_GRIPPER_RAW_M:
-            return True, f"already wide open ({w_m * 1000:.1f} mm >= {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm)"
+        is_wide_open_width = w_m is not None and w_m >= WIDE_OPEN_GRIPPER_RAW_M
+        w_s = f"{w_m * 1000:.1f} mm" if w_m is not None else "unknown"
 
         cam2_cell = self.cam_cells.get("cam2", self.cell)
         if not callable(getattr(cam2_cell, "image", None)):
-            if self.use_cam2_grasp_verify and w_m is not None and w_m < WIDE_OPEN_GRIPPER_RAW_M:
+            if self.use_cam2_grasp_verify and not is_wide_open_width:
                 return (
                     False,
-                    f"refused to open jaws over {context}: no cam2 available while gripper width="
-                    f"{w_m * 1000:.1f} mm (< {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); inspect and clear jaws manually",
+                    f"refused to open jaws over {context}: no cam2 available while gripper width={w_s} "
+                    f"(< {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); inspect and clear jaws manually",
                 )
             return True, "no cam2"
 
         bgr = self._capture_cam2_held_bgr(stop_event)
-        w_s = f"{w_m * 1000:.1f} mm" if w_m is not None else "unknown"
         if bgr is None:
             if self.use_cam2_grasp_verify:
                 return (
                     False,
-                    f"refused to open jaws over {context}: cam2 unreadable while gripper width={w_s} "
-                    f"(< {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); inspect and clear jaws manually",
+                    f"refused to open jaws over {context}: cam2 unreadable while gripper width={w_s}; "
+                    "inspect and clear jaws manually",
                 )
             return True, "cam2 check disabled"
 
-        slot_occ, slot_any, slot_occ_note = _single_frame_slot_clearly_occupied(bgr, color=None, stage="before_release")
+        slot_any = assess_held_slot_cam2(bgr, None, stage="before_release")
         min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
-        if slot_any.n_valid < min_valid_px:
-            # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE); still check outer pink tip contact.
-            tip_clear, tip_note, _ = _check_pink_tip_contact(bgr, None, require_two_tips=False)
+        if not is_wide_open_width and slot_any.n_valid < min_valid_px:
+            # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE); still check outer pink tip contact (#221 H.2).
+            tip_clear, tip_note, _ = _check_pink_tip_contact(
+                bgr,
+                None,
+                require_two_tips=False,
+                min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
+            )
             if not tip_clear:
                 return (
                     False,
@@ -5975,33 +6046,58 @@ class FallbackPolicyRunner:
                 )
             return True, f"closed empty jaws (0 mm, width={w_s})"
 
-        # Single-frame SLOT_CORE held-block check (#198: real held blue/black >= 0.65 vs shadowed bin wall <= 0.38 & floor <= 0.26).
-        if slot_occ:
-            return (
-                False,
-                f"refused to open jaws over {context}: block detected in jaws ({slot_occ_note}, width={w_s}); "
-                "clear jaws manually",
-            )
+        tip_gap = _pink_tip_gap_norm(bgr)
+        in_holding_geometry = (not is_wide_open_width) and (
+            w_m is None or w_m <= HOLDING_GEOMETRY_MAX_RAW_M or tip_gap is None or tip_gap < OPEN_PINK_TIP_GAP_MIN_NORM
+        )
+        if in_holding_geometry:
+            # #221 #1: Jaws in closed/holding geometry -> match full classifier occupancy (catches cos 0.35/0.5
+            # tipped black, smooth black 045236, bright 2.0x beige, and bright 2.5x black with v_p20=53..64!).
+            if slot_any.occupied:
+                return (
+                    False,
+                    f"refused to open jaws over {context}: block detected in closed jaws ({slot_any.color} "
+                    f"frac={slot_any.frac:.2f}, g90={slot_any.g90:.0f}, width={w_s}); clear jaws manually",
+                )
+            blk_s = assess_held_slot_cam2(bgr, "black", stage="before_release")
+            if blk_s.readable and blk_s.frac >= HELD_SINGLE_FRAME_MIN_FRAC and blk_s.largest_frac >= 0.16 and blk_s.g90 >= 25.0:
+                return (
+                    False,
+                    f"refused to open jaws over {context}: bright black block detected in closed jaws "
+                    f"(frac={blk_s.frac:.2f}, v_p20={blk_s.v_p20:.0f}, g90={blk_s.g90:.0f}, width={w_s}); clear jaws manually",
+                )
+            amb = _slot_has_ambiguous_occupancy(slot_any, bgr, target_color=None, stage="before_release")
+            if amb is not None:
+                return (
+                    False,
+                    f"refused to open jaws over {context}: ambiguous object in closed jaws ({amb}, width={w_s}); "
+                    "clear jaws manually",
+                )
+        else:
+            # Open jaws (e.g. 84/90.6/138 mm with open tip_gap >= 0.19): use held-scale SLOT_CORE check so shadowed
+            # bin walls (<= 0.38) & floor blocks (<= 0.26) do not false-fire while wedged blocks (>= 0.45) halt.
+            slot_occ, _, slot_occ_note = _single_frame_slot_clearly_occupied(bgr, color=None, stage="before_release")
+            if slot_occ:
+                return (
+                    False,
+                    f"refused to open jaws over {context}: block detected in jaws ({slot_occ_note}, width={w_s}); "
+                    "clear jaws manually",
+                )
 
-        tip_ok, tip_note, _ = _check_pink_tip_contact(bgr, None, require_two_tips=True)
+        # #221 H.2 + #2 + #3: ALWAYS run _check_pink_tip_contact (no >= 105 mm skip, no stub-frame escape hatch!).
+        # Use 5500 px color threshold over source_bin so distant floor blocks behind open tips (real 1933..2809 px on
+        # packed 15-block bin empty_ref_053028) never false-halt while real hooked blocks (10599..12858 px) always halt!
+        tip_ok, tip_note, _ = _check_pink_tip_contact(
+            bgr,
+            None,
+            require_two_tips=True,
+            min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
+        )
         if tip_ok:
             return True, tip_note
-        if tip_note.startswith("stuck_on_tip(open_tips_found="):
-            # Distinguish synthetic test stubs (zero pink pixels rendered, width already at calibrated open_width_m,
-            # SLOT_CORE clear) from real frames with occluded pink tips or closed/partially-closed jaws!
-            h_f = bgr.shape[0]
-            hsv_lo = cv2.cvtColor(bgr[int(0.4 * h_f) :, :], cv2.COLOR_BGR2HSV)
-            pink_lo = (((hsv_lo[..., 0] >= 150) | (hsv_lo[..., 0] <= 7)) & (hsv_lo[..., 1] > 100) & (hsv_lo[..., 2] > 90))
-            if (
-                int(np.count_nonzero(pink_lo)) == 0
-                and w_m is not None
-                and w_m >= float(self.gripper_calib.open_width_m) - 1e-4
-            ):
-                return True, f"clear slot at calibrated open width ({w_s}, stub frame)"
         return (
             False,
-            f"refused to open jaws over {context}: {tip_note} (width={w_s} < {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); "
-            "inspect and clear jaws manually",
+            f"refused to open jaws over {context}: {tip_note} (width={w_s}); inspect and clear jaws manually",
         )
 
     def capture_empty_jaw_reference(
@@ -6059,6 +6155,7 @@ class FallbackPolicyRunner:
         lift_after_shake_z_m: float | None = None,
         shake_max_open_mm: float | None = None,
         ref_pose_name: str | None = None,
+        allow_wide_reopen_after_shake: bool | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> tuple[bool, str]:
         """Verify open jaws are EMPTY after release; if hooked on a pink tip, run bounded shake-off recovery safely
@@ -6156,21 +6253,40 @@ class FallbackPolicyRunner:
                     should_stop=should_stop,
                 )
 
-        def _finalize_box_shake_empty(verified_bgr: np.ndarray | None) -> None:
-            """Reopen wide cleanly UP at dest_pose height after verified empty and store true wide-open pose ref (#198)."""
+        allow_wide_post_shake = (
+            (ref_pose_name != self.reject_pose)
+            if allow_wide_reopen_after_shake is None
+            else bool(allow_wide_reopen_after_shake)
+        )
+
+        def _finalize_box_shake_empty(verified_bgr: np.ndarray | None) -> tuple[bool, str]:
+            """Finalize verified-empty jaws after shake-off (#198 + #221 #4 fail-closed).
+
+            - Over `reject_pose` (Small Box 7, 108 mm = +-54 mm): NEVER open to 140 mm (+-70 mm) and NEVER cache a
+              wide-open ref there; keep jaws <= 85 mm (67 mm actual) until back over `source_above`.
+            - Over wider stations (`kit_pose`): reopen wide cleanly UP at `check_up_z`, capture fresh cam2, and
+              verify via `capture_empty_jaw_reference(..., verify_empty=True)`. If capture or verification returns
+              `None`, FAIL CLOSED (`block_stuck_on_tip`, 0 count increment)!
+            """
             if box_shake:
+                if not allow_wide_post_shake:
+                    return True, "kept <=85 mm over narrow box (no 140 mm wide open)"
                 self._open_gripper_for_release(self.preopen_actual_mm(color), stop_event=stop_event, wide=True)
                 if ref_pose_name:
                     wide_bgr = self._capture_cam2_held_bgr(stop_event)
-                    if wide_bgr is not None:
-                        self.capture_empty_jaw_reference(
-                            stop_event,
-                            pose_name=ref_pose_name,
-                            move_to_pose=False,
-                            pre_captured_bgr=wide_bgr,
-                            verify_empty=True,
-                        )
-            elif ref_pose_name and verified_bgr is not None:
+                    if wide_bgr is None:
+                        return False, f"post-shake wide-open cam2 unreadable at {station_label}"
+                    stored = self.capture_empty_jaw_reference(
+                        stop_event,
+                        pose_name=ref_pose_name,
+                        move_to_pose=False,
+                        pre_captured_bgr=wide_bgr,
+                        verify_empty=True,
+                    )
+                    if stored is None:
+                        return False, f"post-shake wide-open verification failed at {station_label}"
+                return True, "reopened wide cleanly"
+            if ref_pose_name and verified_bgr is not None:
                 self.capture_empty_jaw_reference(
                     stop_event,
                     pose_name=ref_pose_name,
@@ -6178,6 +6294,7 @@ class FallbackPolicyRunner:
                     pre_captured_bgr=verified_bgr,
                     verify_empty=False,
                 )
+            return True, "empty verified"
 
         # During box_shake, jaws stay narrowed (<= 85 mm / 67 mm actual) while checking UP at check_up_z; NEVER diff
         # narrow-jaw frames against a 138 mm wide-open same_pose_empty_ref (shifted pink tips would false-trigger diff!).
@@ -6243,8 +6360,10 @@ class FallbackPolicyRunner:
                 cur_bgr, empty_ref_bgr=shake_empty_ref, color=color, held_ref=held_ref
             )
             if empty_ok:
-                _finalize_box_shake_empty(cur_bgr)
-                return True, f"cleared by shake gripper cycle {cyc + 1} ({empty_note})"
+                fin_ok, fin_note = _finalize_box_shake_empty(cur_bgr)
+                if not fin_ok:
+                    return False, fin_note
+                return True, f"cleared by shake gripper cycle {cyc + 1} ({empty_note}; {fin_note})"
             if empty_note == "cam2_unreadable":
                 return False, f"post-release cam2 unreadable during shake cycle {cyc + 1} at {station_label}"
 
@@ -6317,8 +6436,10 @@ class FallbackPolicyRunner:
                     cur_bgr, empty_ref_bgr=shake_empty_ref, color=color, held_ref=held_ref
                 )
                 if empty_ok:
-                    _finalize_box_shake_empty(cur_bgr)
-                    return True, f"cleared by wrist_3 shake round {rnd + 1} ({empty_note})"
+                    fin_ok, fin_note = _finalize_box_shake_empty(cur_bgr)
+                    if not fin_ok:
+                        return False, fin_note
+                    return True, f"cleared by wrist_3 shake round {rnd + 1} ({empty_note}; {fin_note})"
                 if empty_note == "cam2_unreadable":
                     return False, f"post-release cam2 unreadable during wrist_3 twist {rnd + 1} at {station_label}"
 
@@ -7205,9 +7326,25 @@ class FallbackPolicyRunner:
     def hold_and_inspect(
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
-        bgr, raw, _ = self.capture_settled_cam2(stop_event)
+        bgr, raw, _ = self.capture_settled_cam2(stop_event, retries=3)
         if stop_event.is_set():
             return InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0), raw
+        if bgr is None and self.cell is not None:
+            # #221 #6: Transient cam2 RPC failure during hold_and_inspect -> recoverable cam2_unavailable
+            # (orchestrator skips & re-surveys instead of throwing an uninspected good block into REJECT!).
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason="cam2_unavailable: failed to capture cam2 frame after retries",
+                    source="cam2_unavailable",
+                    latency_s=0.0,
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
         if bgr is not None:
             ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
             if ok:
@@ -7215,9 +7352,19 @@ class FallbackPolicyRunner:
         return inspect_fn(raw), raw
 
     def _acquire_hover_target(
-        self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.06
+        self,
+        stop_event: threading.Event,
+        expected_color: str | None = None,
+        max_offset_m: float = HOVER_VERDICT_MAX_CENTER_OFFSET_M,
     ) -> np.ndarray | None:
-        """Acquire a fresh target inside source_bin directly under the current hover pose (used after learned Stage 1)."""
+        """Acquire a fresh target inside source_bin directly under the current hover pose (used after learned Stage 1).
+
+        #221 #5: Enforces `max_offset_m` (default 15 mm) from the hover/inspected centre so Stage 2 NEVER grabs an
+        uninspected neighbour B on excluded/drifted block A's verdict; sets `_last_hover_acquire_error_kind =
+        "hover_target_mismatch"` so the orchestrator cleanly lifts and re-inspects instead of misrouting!
+        """
+        self._last_hover_acquire_error = ""
+        self._last_hover_acquire_error_kind = ""
         if self.cell is None:
             return None
         bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
@@ -7243,6 +7390,8 @@ class FallbackPolicyRunner:
         best_det: BlockDetection | None = None
         best_yaw: float | None = None
         best_dist = float("inf")
+        nearest_far_dist = float("inf")
+        excluded_at_center = False
         for det in dets_h:
             proj = self.calib.pixel_to_plane_base(
                 det.u, det.v, bgr_h.shape[1], bgr_h.shape[0],
@@ -7250,10 +7399,13 @@ class FallbackPolicyRunner:
             )
             if proj is None or not self.workspace.contains(proj):
                 continue
+            dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
             if any(
                 math.hypot(float(proj[0]) - ex, float(proj[1]) - ey) <= EXCLUDED_TARGET_RADIUS_M
                 for ex, ey in self._excluded_targets_xy
             ):
+                if dist <= max_offset_m:
+                    excluded_at_center = True
                 continue  # skip previously refused wall_clearance / descent_contact target (M5)
             axes_acq = self._block_axes_base_xy(det, bgr_h.shape[1], bgr_h.shape[0], st_h["tcp_pose"])
             if axes_acq is not None and not axes_acq[3]:
@@ -7277,16 +7429,27 @@ class FallbackPolicyRunner:
             )
             if not wall_ok:
                 continue
-            dist = math.hypot(float(proj[0]) - ref_xy[0], float(proj[1]) - ref_xy[1])
             if dist <= max_offset_m and dist < best_dist:
                 best_dist = dist
                 best = proj
                 best_det = det
                 best_yaw = det_short_yaw
+            elif dist > max_offset_m and dist < nearest_far_dist:
+                nearest_far_dist = dist
         if best is not None:
             self._target_candidate = best_det
             self._target_short_yaw_rad = best_yaw
-        return best
+            return best
+        if math.isfinite(nearest_far_dist):
+            self._last_hover_acquire_error_kind = "hover_target_mismatch"
+            self._last_hover_acquire_error = (
+                f"refused uninspected neighbour {nearest_far_dist * 1000:.1f} mm off hover centre "
+                f"(> {max_offset_m * 1000:.0f} mm); re-inspection required"
+            )
+        elif excluded_at_center:
+            self._last_hover_acquire_error_kind = "hover_target_mismatch"
+            self._last_hover_acquire_error = "block under hover centre is excluded; re-survey required"
+        return None
 
     def _acquire_staging_target(
         self, stop_event: threading.Event, expected_color: str | None = None, max_offset_m: float = 0.14
@@ -7639,10 +7802,15 @@ class FallbackPolicyRunner:
                     acquired_fresh = True
                     if hit is None:
                         self.lift_straight_up(0.25, stop_event=stop_event)
+                        err_kind = self._last_hover_acquire_error_kind or "no_target"
+                        err_msg = (
+                            self._last_hover_acquire_error
+                            or "no fresh target under hover inside source_bin for scripted stage 2"
+                        )
                         return StageResult(
                             ok=False,
-                            reason="no fresh target under hover inside source_bin for scripted stage 2",
-                            error_kind="no_target",
+                            reason=err_msg,
+                            error_kind=err_kind,
                             elapsed_s=time.monotonic() - t0,
                         )
                     st = self.cell.state() if self.cell is not None else st
@@ -7788,6 +7956,35 @@ class FallbackPolicyRunner:
             lift_target_z = max(transit_z, float(grasp_z) + HELD_MIN_LIFT_FOR_CAM2_M)
             lift = [float(hit[0]), float(hit[1]), lift_target_z]
             self._last_grasp_hit_xy = (float(hit[0]), float(hit[1]))
+
+            # Item 9b (#222): Now that learned Stage 1 holds the gripper (PR #52), the FIRST jaw opening after a
+            # restart with a block left in closed jaws can be Stage 2's pre-open at hover height! Whenever pre-open
+            # would WIDEN the jaws (cur_width_m < target_preopen_m - 0.002), verify jaws are empty BEFORE opening!
+            if not self.dry_run_motions and self.cell is not None:
+                cur_w_pre: float | None = None
+                gs_pre_fn = getattr(self.cell, "gripper_state", None)
+                if callable(gs_pre_fn):
+                    try:
+                        gs_pre = gs_pre_fn()
+                        if isinstance(gs_pre, dict) and gs_pre.get("width") is not None:
+                            w_v = float(gs_pre["width"])
+                            if math.isfinite(w_v):
+                                cur_w_pre = w_v
+                    except Exception:  # noqa: BLE001
+                        cur_w_pre = None
+                target_preopen_rd_m = self.gripper_calib.reading_m_for_actual_mm(preopen_mm)
+                if cur_w_pre is not None and cur_w_pre < target_preopen_rd_m - 0.002:
+                    jaws_ok, jaws_note = self._check_jaws_empty_before_wide_open(
+                        stop_event, context="stage2_preopen"
+                    )
+                    if not jaws_ok:
+                        return StageResult(
+                            ok=False,
+                            reason=jaws_note,
+                            error_kind="jaws_occupied_at_start",
+                            last_gripper_width_m=cur_w_pre,
+                            elapsed_s=time.monotonic() - t0,
+                        )
 
             # Pre-open to selected preopen_mm via calibrated width map, and strictly verify the gripper actually
             # opened >= preopen - 3 mm BEFORE descending (Yubo HIGH #1)!
@@ -8005,8 +8202,9 @@ class FallbackPolicyRunner:
                         elapsed_s=time.monotonic() - t0,
                     )
                 if cam_status != "held":
-                    # cam2 explicitly confirmed empty -> safe to reopen; target cleared in finally (mandatory re-survey!).
-                    self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                    # cam2 explicitly confirmed empty up at lift/transit Z -> open WIDE (gripper_open(), #221 H.3)
+                    # so the next cycle starts wide open cleanly instead of narrow 83.5 mm preopen!
+                    self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=True)
                     err_k = "missed_grasp" if not bottom_slot.occupied else "dropped_on_lift"
                     return StageResult(
                         ok=False,
@@ -8613,6 +8811,7 @@ class FallbackPolicyRunner:
                         else None
                     ),
                     ref_pose_name=dest_pose,
+                    allow_wide_reopen_after_shake=(decision != RouteDecision.REJECT),
                     should_stop=should_stop,
                 )
                 if not empty_ok:

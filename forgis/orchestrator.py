@@ -67,6 +67,7 @@ RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
         "descent_contact",
         "wall_clearance",
         "tilted_hover",
+        "hover_target_mismatch",
     }
 )
 
@@ -1438,8 +1439,34 @@ class LiveCellPolicyRunner:
     def hold_and_inspect(
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
-        """Capture full-res cam2 and run inspection asynchronously while sending stationary hold batches."""
-        frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
+        """Capture full-res cam2 (retrying transient RPC drops, #221 #6) and inspect asynchronously while holding."""
+        frame = b""
+        for attempt in range(3):
+            if stop_event.is_set():
+                self._safe_servo_stop()
+                return (
+                    InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
+                    None,
+                )
+            frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
+            if frame:
+                break
+            if attempt + 1 < 3:
+                time.sleep(0.05)
+        if not frame:
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason="cam2_unavailable: failed to capture cam2 frame after retries",
+                    source="cam2_unavailable",
+                    latency_s=0.0,
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
         with self._cell_lock:
             hold_pos = list(self.cell.state()["position"])
         self._servoing = True
@@ -2210,18 +2237,37 @@ class KittingOrchestrator:
             if judge_dropped_override is None:
                 judge_dropped = bool(getattr(cand, "newly_appeared", False))
             short_clock = self.demo_remaining_s() < self.short_clock_s
-            with self._lock:
-                action = self.kit.decide_route(
-                    verdict,
-                    attempt=attempt,
-                    faces_seen=block_state,
-                    short_clock=short_clock,
-                    judge_dropped=judge_dropped,
+            cam2_unavail = (
+                verdict.source == "cam2_unavailable"
+                or (
+                    not inspect_jpeg
+                    and "inspector not available" in (verdict.defect_reason or "").lower()
                 )
+            )
+            with self._lock:
+                if cam2_unavail:
+                    # #221 #6: Transient cam2 RPC failure during hold_and_inspect -> SKIP & re-survey, NEVER REJECT!
+                    action = RouteAction(
+                        decision=RouteDecision.SKIP,
+                        prompt=None,
+                        reason=f"cam2_unavailable ({verdict.defect_reason or 'capture failed'}); skipping without reject",
+                        color=None,
+                    )
+                else:
+                    action = self.kit.decide_route(
+                        verdict,
+                        attempt=attempt,
+                        faces_seen=block_state,
+                        short_clock=short_clock,
+                        judge_dropped=judge_dropped,
+                    )
                 self._last_verdict = verdict.to_dict()
                 self._last_action = action.to_dict()
                 if inspect_jpeg:
                     self._last_inspect_jpeg = inspect_jpeg
+            if cam2_unavail:
+                self._log_recovery("cam2_unavailable", verdict.defect_reason or "cam2 capture failed")
+                break
             if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
                 self._log_recovery("second_look", action.reason)
                 attempt += 1
@@ -2673,6 +2719,9 @@ class KittingOrchestrator:
                         return
                     if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
                         block_state.record_clean_face(verdict.normalized_face())
+                    if action.decision == RouteDecision.SKIP:
+                        flip_aborted_cycle = True
+                        break
 
                 if flip_aborted_cycle or flip_completed_cycle:
                     continue
