@@ -2459,6 +2459,11 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
     for k in range(max_nudges + 1):
         ranked, parts = survey2(cell, runner, colour, ref)
         if ranked:
+            if prefer is not None:  # the block just nudged into a pickable spot goes first (Yubo: it moved on to
+                near = [p for p in ranked if math.dist(p["c"], prefer) < 0.025]  # another block after nudging)
+                if near:
+                    ranked = [near[0]] + [p for p in ranked if p is not near[0]]
+                    print(f"   the nudged block first: ({near[0]['c'][0]:.3f}, {near[0]['c'][1]:.3f})")
             return ranked, ref
         if k == max_nudges:
             break
