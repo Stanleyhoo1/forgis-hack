@@ -35,7 +35,7 @@ flowchart LR
 - **Fast camera transport (`main`):** Read-only ROS 2 Jetson frame server (`scripts/jetson_frame_server.py`) cuts dual-camera fetch from **`3–6.6 s`** gateway polling down to **`~118 ms/frame`**.
 - **Stage 1 (`main`):** **NVIDIA GR00T N1.7** (`nvidia/GR00T-N1.7-3B`, real-only `run 3b` on `gpu-a:5560`) + **NVIDIA Flora** hover-rubric filtering + **NVIDIA Isaac Sim 6.2** (`v5`/`v6`) digital-twin pipeline proof.
 - **Out-of-VLA Inspection & Perception (`main` + `claude/pickrim-bench` PR #48):** `forgis/defect.py` (PR #49 `expected_color` on `main`; `model_live.json` on PR #48), opt-in **YOLO11-seg** overhead pile detector (`--detector`), deterministic `KitStateManager`, and **NVIDIA Cosmos Reason 2** UI explainer (vote strictly gated by `PLAN.md §5.3`).
-- **Stage 2 & Bench Execution (`claude/pickrim-bench` PR #48 + `yubo/cam1-inspect` WIP):** `FallbackPolicyRunner` + `scripts/pickrim_bench.py` (`survey -> plan/nudge -> inspect -> grip -> place / rim-flip / cam1 -> jaws check`) with `7 cm` `cam1` near-wall keep-out, east rim-ledge flips, and opt-in `cam1` `0.20 m` underside inspection.
+- **Stage 2 & Bench Execution (`claude/pickrim-bench` PR #48 + `yubo/cam1-inspect`):** `FallbackPolicyRunner` + `scripts/pickrim_bench.py` (`survey -> plan/nudge -> inspect -> grip -> place / rim-flip / cam1 -> jaws check`, launched via pinned `~/forgis-bench/run_kit.sh`) with `7 cm` `cam1` near-wall keep-out and east rim-ledge flips (`cam1` underside inspection evaluated live and intentionally kept off for the demo, §Slide 4).
 - **Dual Operator & Judge UX (`main`):** Operator Console (`/`), read-only 1920×1080 Judge Presenter View (`/present`), and **`< 1 ms`** STOP-latch-first Cell Monitor (`:8090`, PR #59/#60).
 
 *(Visual suggestion: split slide — architecture diagram on left, live `/present` + Cell Monitor `:8090` screenshot on right.)*
@@ -45,8 +45,9 @@ flowchart LR
 ## Slide 3 — Live Physical Kitting Results & 10-Minute Demo Timing Budget (`UR12e_2`)
 **Title:** Proven Multi-Cycle Execution on `UR12e_2` — With Clear Margin Inside the 10-Minute Window
 
-- **Live kit bench milestone (`claude/pickrim-bench`, PR #48 on `UR12e_2`):**
+- **Live kit bench milestone (`claude/pickrim-bench`, PR #48 on `UR12e_2` — launched via pinned `~/forgis-bench/run_kit.sh`):**
   - **`17 cycles` — `kit 6 / reject 2 / flips 6 / nudges 9`** (**`100%` classification on visible defects**; **`9/9` good pass**, **`12/15` defects caught**).
+  - Demo runs execute from a **pinned detached git worktree** (`~/forgis-bench/run_kit.sh`, zero `/tmp` dependency, **refuses dirty edits**) for reproducible, tamper-proof bench execution.
   - Earlier 2nd live kit run achieved **`7/7` long grips held** (`kit 5 / reject 1 / flip 1`, zero crashes).
   - **First live beige rim-ledge flip succeeded** immediately after PR #55 (`config/floor.json` hash `e29c980...`) re-measured the grey source bin following a `~1 cm` west shift (`x = 0.1004` rim reference).
 - **Bin workspace coverage:**
@@ -74,9 +75,12 @@ flowchart LR
   - Trained on copy-paste piles of **`846` real block cut-outs** (`6` colour × side classes).
   - **Honest hand-audited exam metrics (`8` exam pile photos / `112` blocks):** **`~100/112` (`89%`) colour+side right**, **`~96%` precision**, `2–3` wrong side, `10` missed; detects **`12–14/14`** blocks per pile vs **`3–13/14`** with FastSAM + colour rules.
   - **Stays opt-in** pending fresh-pile re-evaluation and **PR #67** M1/M2 fixes (unioning FastSAM obstacles so YOLO-missed blocks never vanish from `BIN_POINTS`, plus close-up veto memory & `det_conf` tie-breaking). Close-ups keep FastSAM unchanged.
-- **`cam1` `0.20 m` underside inspection (`yubo/cam1-inspect`, WIP; `--cam1` opt-in hook on PR #48):**
-  - Holds a closed-side-up block at **`0.20 m`** in front of `cam1` to inspect its downward-facing open face in **`~19–27 s`**, replacing rim flips once fitted.
-  - Verified so far: **`131` stub tests pass**, **`0/36` painted defects pass**; needs **`~20 min`** of live arm collection to fit the `cam1` model, and cleanly falls back to **rim flips** whenever `no_model` / `no_view` / `Refused` occurs (`MotionError`/`Stopped` halt the run).
+- **`cam1` `0.20 m` underside inspection (`yubo/cam1-inspect` — live hardware evaluation & fail-closed discipline):**
+  - **21 live handovers at `0.10 rad/s`, zero safety trips** (`131` stub tests pass, `0/36` painted defects pass; `~19–27 s` replacing rim flips):
+    - **Blue:** fitted on `3` good blues — **passes all `3` goods** and **flags both blue defects** (in-sample).
+    - **Black:** **refused fail-closed** (`cam1` auto-exposure brightness `14..27` across good presentations).
+    - **Beige:** **not scored** (`27–28 mm` grip width fell under the `30 mm` "block held" gate).
+  - **Decision:** **Dropped from the live demo** — **east rim-ledge flips stay active** for closed-side-up blocks; `cam1` stands as concrete hardware proof of **real fail-closed safety** (refusing dark/borderline views cleanly to rim flip rather than guessing).
 - **Cosmos Reason 2:** kept as human-readable UI explainer (`cosmos_has_vote=False`) unless it passes `scripts/eval_cosmos_gate.py`'s zero-false-reject gate.
 
 *(Visual suggestion: 3-column visual — `cam2` close-up defect catch vs 4 named misses, YOLO11-seg `14/14` tight-pile overlay vs FastSAM `3/14`, and `cam1` `0.20 m` underside presentation diagram.)*
@@ -122,7 +126,7 @@ flowchart LR
 
 - **What you will see live:**
   1. Natural-language kit order entered in Operator Console (`/`), mirrored on the read-only Judge View (`/present`) alongside the `< 1 ms` STOP-latch Cell Monitor (`:8090`).
-  2. Autonomous kitting on `UR12e_2`: overhead survey, wall nudges, live close-up defect rejection, closed-side-up **east rim-ledge flip**, and exact 5-block kit completion inside the 10-minute window.
+  2. Autonomous kitting on `UR12e_2` via pinned **`~/forgis-bench/run_kit.sh`** (detached worktree of `claude/pickrim-bench`, zero `/tmp` dependency, refuses dirty edits): overhead survey, wall nudges, live close-up defect rejection, closed-side-up **east rim-ledge flip**, and exact 5-block kit completion inside the 10-minute window.
   3. Standalone **GR00T N1.7 `run 3b`** learned approach & hover stability showcase (`scripts/try_learned_stage1.py`, zero fence trips, `~118 ms` Jetson frame server).
 - **Takeaway:** Real-world physical AI succeeds when foundation models (**GR00T N1.7**, **Flora**, **Isaac Sim**, **Cosmos**) are paired with honest optical metrology, clutter-aware perception, deterministic quality accounting, and fail-closed safety engineering.
 
@@ -134,8 +138,8 @@ flowchart LR
    - *Answer:* Two physical bottlenecks make pure end-to-end VLAs unsuitable here: (1) at `640×480` policy resolution, 2–3 mm clamp-screw, crack, and rail-foot defects cannot be reliably resolved, and (2) kitting requires deterministic 5-block quota accounting and recall-biased fail-closed rejection (especially with only 1 good beige block). Moreover, our live GR00T N1.7 `run 3b` trials honestly proved the policy learned smooth approach & hover (`30 s` hold, zero fence trips) without prompt target grounding — validating our split where target selection, calibrated close-up inspection, and fail-closed safety live outside the VLA.
 2. **How is safety guaranteed over venue Wi-Fi when packets can drop or lag?**
    - *Answer:* Every safety boundary is **fail-closed and local**: (1) `forgis/fk.py` pre-validates every learned servo chunk locally against floor planes, joint speeds, and PR #56 `cam1` keep-out capsules before transmission; (2) PR #50 `ResilientCell` tolerates only brief `< 5 s` read glitches, **never** retries unanswered moves (`allow_unanswered_move_resume=False`) or servo streams, and halts on outages `≥ 5 s`; (3) PR #59/#60/#62 Cell Monitor writes `~/.forgis/stop_latch` locally in `< 1 ms` *before* calling `cell.stop()` (with in-flight re-send), which PR #53 (`claude/pickrim-bench`) and PR #50/PR #68 check locally before every command; and (4) a dedicated operator stands at the physical hardware E-STOP for all live motion.
-3. **Why did 4 subtle defects slip past hover inspection, and how does `cam1` help with underside visibility?**
-   - *Answer:* At `~26 cm` `cam2` hover height, specular plastic glints vary `~3×` across good blocks, forcing a conservative anomaly threshold `τ` to keep **`0/9` false rejects** (essential for the single good beige block). That leaves 4 documented limits: `black 1` (recessed missing clamp screw down a dark shaft), `black 3` (hairline middle-ridge crack), `beige 1` (missing middle column with only 1 good beige reference), and `blue 3` (closed-side-only scratches). For closed-side-up blocks, we never kit blind — today we east-rim-flip them to inspect the open face, and our `yubo/cam1-inspect` module (`131` stub tests pass, `0/36` painted defects pass) cuts closed-side verification to `~19–27 s` by showing the block's open underside directly to `cam1` at `0.20 m` (falling back cleanly to rim flips until `~20 min` of live data fits its model).
+3. **Why did 4 subtle defects slip past hover inspection, and what happened with `cam1` underside inspection on live hardware?**
+   - *Answer:* At `~26 cm` `cam2` hover height, specular plastic glints vary `~3×` across good blocks, forcing a conservative anomaly threshold `τ` to keep **`0/9` false rejects** (essential for the single good beige block). That leaves 4 documented limits: `black 1` (recessed missing clamp screw down a dark shaft), `black 3` (hairline middle-ridge crack), `beige 1` (missing middle column with only 1 good beige reference), and `blue 3` (closed-side-only scratches). For closed-side-up blocks, we never kit blind: we tested **`cam1` `0.20 m` underside inspection** live (**21 handovers at `0.10 rad/s`, zero safety trips**; `131` stub tests, `0/36` painted defects pass) — **blue** passed all 3 goods and flagged both defects (in-sample), **black** refused fail-closed (`cam1` auto-exposure brightness `14..27`), and **beige** wasn't scored (`27–28 mm` grip fell under the `30 mm` held gate). Because black/beige fail-closed safely rather than guessing, we **dropped `cam1` from the live demo** and kept **east rim-ledge flips** active for every closed-side-up block.
 4. **Can you reliably complete a full 5-block kit inside the 10-minute demo window?**
    - *Answer:* Yes. The brief requires 5 good blocks of requested colours plus rejecting defects encountered along the way — **`~7–9` cycles total**. Even at default conservative speeds (`~70 s/cycle`, already validated over a **`17-cycle`** live run: `kit 6 / reject 2 / flips 6 / nudges 9`), `7–9` cycles fit **`8–10 min`**. When extra margin is needed, opt-in **`--fast`** (`0.15 m/s` free-space `move_l` `≥ 3 cm` above rims, `0.25 rad/s` `move_j`, contact moves unchanged; staged live runs approved with `--fast-descent` OFF) targets **`~35–40 s` per open-side block**.
 5. **What did Isaac Sim 6.2 and the NVIDIA flywheel actually prove for sim-to-real transfer?**
