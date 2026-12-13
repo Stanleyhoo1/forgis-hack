@@ -212,19 +212,19 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def normalize_chat_url(base_url: str) -> str:
-    """Normalize an OpenAI-compatible base URL into a /chat/completions endpoint URL."""
-    url = base_url.strip().rstrip("/")
+    """Normalize an OpenAI-compatible base URL into a /chat/completions endpoint URL (preserving query/fragment)."""
+    url = base_url.strip()
     if not url:
         url = DEFAULT_BASE_URL
-    if url.endswith("/chat/completions"):
-        return url
-    if url.endswith("/v1"):
-        return f"{url}/chat/completions"
     parsed = urllib.parse.urlsplit(url)
-    # If caller passed a custom versioned path like /v1beta, append /chat/completions; otherwise /v1/chat/completions.
-    if re.search(r"/v\d+[a-z0-9_-]*$", parsed.path.rstrip("/")):
-        return f"{url}/chat/completions"
-    return f"{url}/v1/chat/completions"
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        new_path = path
+    elif path.endswith("/v1") or re.search(r"/v\d+[a-z0-9_-]*$", path):
+        new_path = f"{path}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
 # ---------------------------------------------------------------------------
@@ -367,18 +367,34 @@ def _parse_manifest_line(
     )
 
 
-def load_manifest(manifest_path: Path, dataset_dir: Path | None = None) -> list[EvalSample]:
+def load_manifest(
+    manifest_path: Path,
+    dataset_dir: Path | None = None,
+    *,
+    skip_unparseable: bool = False,
+) -> list[EvalSample]:
     """Load evaluation samples from a JSONL manifest file."""
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
     base_dir = dataset_dir.resolve() if dataset_dir is not None else manifest_path.resolve().parent
     samples: list[EvalSample] = []
+    skipped = 0
     for idx, line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
-        rec = json.loads(stripped)
-        samples.append(_parse_manifest_line(rec, base_dir=base_dir, line_no=idx))
+        try:
+            rec = json.loads(stripped)
+            samples.append(_parse_manifest_line(rec, base_dir=base_dir, line_no=idx))
+        except (ValueError, FileNotFoundError, json.JSONDecodeError):
+            if not skip_unparseable:
+                raise
+            skipped += 1
+    if skipped:
+        print(
+            f"Note: skipped {skipped} non-block/unparseable record(s) in {manifest_path.name}",
+            file=sys.stderr,
+        )
     return samples
 
 
@@ -447,7 +463,7 @@ def load_dataset(dataset_dir: Path | None = None, manifest_path: Path | None = N
 
     labels_jsonl = root / "labels.jsonl"
     if labels_jsonl.is_file():
-        samples = load_manifest(labels_jsonl, dataset_dir=root)
+        samples = load_manifest(labels_jsonl, dataset_dir=root, skip_unparseable=True)
         if not samples:
             raise ValueError(f"No parseable samples found in {labels_jsonl}")
         return samples
@@ -470,7 +486,9 @@ def load_reference_dir(ref_dir: Path) -> list[EvalSample]:
     if not refs:
         refs.extend(_scan_class_dir(root, intact=True))
     if not refs and (root / "labels.jsonl").is_file():
-        refs.extend(s for s in load_manifest(root / "labels.jsonl", dataset_dir=root) if s.intact)
+        refs.extend(
+            s for s in load_manifest(root / "labels.jsonl", dataset_dir=root, skip_unparseable=True) if s.intact
+        )
     if not refs:
         for img_path in sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS):
             stem_tokens = re.split(r"[^a-z0-9]+", img_path.stem.lower())

@@ -24,10 +24,46 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from forgis.cell import ROOT, CellError, connect  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from forgis.anomaly import parse_capture_label  # noqa: E402
 
 FRAME_HEADERS = set(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}  # a JPEG's start-of-frame markers
+
+
+def sanitize_label(raw: str) -> str:
+    """Normalize a typed capture label into a safe filename/JSONL label token."""
+    return re.sub(r"[^a-z0-9_-]+", "_", raw.lower()).strip("_-")
+
+
+def save_capture(
+    out: Path,
+    *,
+    label: str,
+    camera: str,
+    jpeg: bytes,
+    state: dict,
+    stamp: str | None = None,
+) -> tuple[Path, dict]:
+    """Write one raw JPEG and append its metadata record to labels.jsonl."""
+    out.mkdir(parents=True, exist_ok=True)
+    size = jpeg_size(jpeg)
+    ts = stamp or datetime.now().strftime("%H%M%S_%f")[:-3]
+    path = out / f"{ts}_{label}.jpg"
+    path.write_bytes(jpeg)
+    record = {
+        "file": path.name,
+        "label": label,
+        "camera": camera,
+        "size": list(size) if size is not None else None,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "joints_deg": [round(math.degrees(v), 2) for v in state["position"]],
+        "tcp_pose": [round(v, 4) for v in state["tcp_pose"]],
+    }
+    index = out / "labels.jsonl"
+    with index.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    return path, record
 
 
 def jpeg_size(data: bytes) -> tuple[int, int] | None:
@@ -48,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     expect = tuple(int(v) for v in args.expect.lower().split("x"))
 
+    from forgis.cell import CellError, connect
+
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     index = out / "labels.jsonl"
@@ -62,29 +100,24 @@ def main(argv: list[str] | None = None) -> int:
             break
         if typed.lower() == "q":
             break
-        label = re.sub(r"[^a-z0-9_-]+", "_", (typed or last).lower()).strip("_")
+        label = sanitize_label(typed or last)
         if not label:
             print("  type a label first")
             continue
+        parsed = parse_capture_label(label)
         try:
             jpeg = cell.image(args.camera)
             state = cell.state()
         except CellError as e:
             print(f"  the cell: {e}")
             continue
-        size = jpeg_size(jpeg)
-        stamp = datetime.now().strftime("%H%M%S_%f")[:-3]
-        path = out / f"{stamp}_{label}.jpg"
-        path.write_bytes(jpeg)
-        record = {"file": path.name, "label": label, "camera": args.camera, "size": size,
-                  "time": datetime.now().isoformat(timespec="seconds"),
-                  "joints_deg": [round(math.degrees(v), 2) for v in state["position"]],
-                  "tcp_pose": [round(v, 4) for v in state["tcp_pose"]]}
-        with index.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        path, record = save_capture(out, label=label, camera=args.camera, jpeg=jpeg, state=state)
+        size = tuple(record["size"]) if record["size"] else None
         count += 1
         dims = f"{size[0]}x{size[1]}" if size else "size unknown"
         warn = f"  (WARNING: expected {expect[0]}x{expect[1]})" if size and size != expect else ""
+        if parsed is None:
+            warn += "  (NOTE: non-standard label; eval scripts skip unless <colour>_<good|defect>_<id>_<face>)"
         print(f"  saved {path.name}  {dims}  {len(jpeg) // 1024} kB{warn}")
         last = label
     print(f"{count} image(s) saved; labels in {index}")

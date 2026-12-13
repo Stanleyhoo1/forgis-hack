@@ -3,7 +3,8 @@
     python scripts/operator_ui.py --dry-run                                       # offline demo & tests (default)
     python scripts/operator_ui.py --live --stage1 scripted --stage2 scripted      # all-scripted fallback on UR12e_2
     python scripts/operator_ui.py --live --stage1 learned --stage2 scripted \\
-        --groot-host <brev-ip> --groot-port 5555 --cosmos-url http://<brev>:8000  # learned S1 + scripted S2 + explainer
+        --groot-host <brev-ip> --groot-port 5555 --anomaly-model data/anomaly_model.json \\
+        --cosmos-url http://<brev>:8000 --cosmos-ref-dir data/blocks  # learned S1 + anomaly + Cosmos 2-image explainer
 
 Runs on http://127.0.0.1:8080 by default (zero extra web deps; Python stdlib only).
 Press Ctrl-C to stop cleanly (triggers E-STOP on live cell before exiting).
@@ -19,7 +20,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from forgis.inspector import CompositeInspector, CosmosReason2Inspector, MockInspector  # noqa: E402
+from forgis.inspector import (  # noqa: E402
+    AnomalyInspector,
+    CompositeInspector,
+    CosmosReason2Inspector,
+    Inspector,
+    MockInspector,
+)
 from forgis.orchestrator import (  # noqa: E402
     VALID_STAGE_MODES,
     DataEngineRecorder,
@@ -30,7 +37,7 @@ from forgis.orchestrator import (  # noqa: E402
 from forgis.ui import start_server  # noqa: E402
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="run offline with simulated arm & cameras (default)")
@@ -52,8 +59,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8080, help="HTTP port (default 8080)")
     ap.add_argument("--instruction", default="2 blue, 2 black, 1 beige", help="initial kitting instruction")
     ap.add_argument("--min-confidence", type=float, default=0.85, help="recall-biased intact confidence gate")
+    ap.add_argument(
+        "--anomaly-model",
+        default="",
+        help="path to fitted BlockAnomalyScorer JSON (from scripts/eval_inspector.py --save-anomaly)",
+    )
     ap.add_argument("--cosmos-url", default="", help="OpenAI-compatible Cosmos Reason 2 URL (explainer by default)")
     ap.add_argument("--cosmos-model", default="nvidia/Cosmos-Reason2-8B", help="Cosmos Reason 2 model name")
+    ap.add_argument(
+        "--cosmos-ref-dir",
+        default="",
+        help="optional intact reference photo folder (or capture_blocks.py dir) for Cosmos 2-image ref-compare",
+    )
     ap.add_argument("--cosmos-vote", action="store_true", help="allow Cosmos Reason reject vote (only after §5.3 gate)")
     ap.add_argument("--groot-host", default="", help="GR00T N1.7 ZMQ server host (uses forgis.groot_client)")
     ap.add_argument("--groot-port", type=int, default=5555, help="GR00T N1.7 ZMQ server port (default 5555)")
@@ -78,6 +95,50 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
     ap.add_argument("--pipeline-status", default="", help="path to scripts/pipeline.sh pipeline_status.json")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
+    return ap
+
+
+def build_inspector(args: argparse.Namespace, *, live: bool) -> Inspector:
+    """Wire AnomalyInspector / forgis.defect + optional Cosmos Reason 2 explainer into CompositeInspector.
+
+    Keeps `cosmos_has_vote=False` unless `--cosmos-vote` is explicitly passed (PLAN.md §5.3).
+    """
+    explainer: CosmosReason2Inspector | None = None
+    if args.cosmos_url:
+        explainer = CosmosReason2Inspector(
+            endpoint_url=args.cosmos_url,
+            model=args.cosmos_model,
+            reference_dir=args.cosmos_ref_dir or None,
+        )
+    elif args.cosmos_ref_dir:
+        print(
+            "NOTE: --cosmos-ref-dir was provided without --cosmos-url; Cosmos explainer is disabled.",
+            file=sys.stderr,
+        )
+
+    if args.anomaly_model:
+        anomaly = AnomalyInspector.from_file(args.anomaly_model)
+        return CompositeInspector(
+            defect_fn=anomaly,
+            explainer=explainer,
+            cosmos_has_vote=bool(args.cosmos_vote),
+        )
+
+    if live:
+        return CompositeInspector(explainer=explainer, cosmos_has_vote=bool(args.cosmos_vote))
+
+    if explainer is not None:
+        mock = MockInspector(delay_s=0.0)
+        return CompositeInspector(
+            defect_fn=lambda _: mock.inspect(b""),
+            explainer=explainer,
+            cosmos_has_vote=bool(args.cosmos_vote),
+        )
+    return MockInspector(delay_s=args.step_delay)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     stage1_mode = "scripted" if args.fallback else args.stage1
@@ -137,8 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         fallback_runner = FallbackPolicyRunner(
             cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
         )
-        explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
-        inspector = CompositeInspector(explainer=explainer, cosmos_has_vote=args.cosmos_vote)
+        inspector = build_inspector(args, live=True)
         if args.record:
             recorder = DataEngineRecorder(
                 ctrl_cell,
@@ -149,12 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
         fallback_runner = learned_runner
-        explainer = CosmosReason2Inspector(endpoint_url=args.cosmos_url, model=args.cosmos_model) if args.cosmos_url else None
-        inspector = (
-            CompositeInspector(defect_fn=lambda _: MockInspector(delay_s=0.0).inspect(b""), explainer=explainer)
-            if explainer is not None
-            else MockInspector(delay_s=args.step_delay)
-        )
+        inspector = build_inspector(args, live=False)
         if args.record:
             recorder = DataEngineRecorder(
                 None,
