@@ -1282,6 +1282,8 @@ class LiveCellPolicyRunner:
                         policy_s += float(times[-1])
                     else:
                         if not servo_started and hasattr(self.cell, "servo_start"):
+                            if not time_left():
+                                break  # the deadline passed during inference: no new motion from rest
                             self.cell.servo_start()  # after a hover check at rest
                             servo_started = True
                             streaming_from_rest = False
