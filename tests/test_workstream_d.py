@@ -8206,6 +8206,50 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         st_emp, rsn_emp = classify_held_block_cam2(ref_blk, empty_blk, "black", stage="after_lift")
         self.assertEqual(st_emp, "empty", rsn_emp)
 
+        # M1d-2 (#198): Real-bench floor-corner blue (frac~0.18), shadowed bin wall (black frac~0.30), and small floor
+        # blue behind closed tip (area ~ 3200 px @ 1024x768 < 5500 px) on missed lifts MUST cleanly return "empty"
+        # (0 false "uncertain" halts), while heavy unmatched colored mass (frac~0.36) still returns "uncertain"!
+        img_floor_corner_blue = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_floor_corner_blue, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_floor_corner_blue, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        # Small floor-blue corner in SLOT_CORE (frac ~ 0.18, s_med < 110 so cur.occupied=False, < 0.30 uncertain cutoff)
+        cv2.rectangle(img_floor_corner_blue, (292, 244), (318, 270), (190, 125, 95), -1)
+        fc_blue_jpg = cv2.imencode(".jpg", img_floor_corner_blue, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        st_fcb, rsn_fcb = classify_held_block_cam2(full_blue, fc_blue_jpg, "blue", stage="after_lift")
+        self.assertEqual(st_fcb, "empty", rsn_fcb)
+
+        img_small_floor_tip = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_small_floor_tip, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_small_floor_tip, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        # Small floor blue touching closed left tip outside SLOT_CORE: 30x40 = 1200 px @ 640x480 (~3072 px < 5500 @ 1024x768)
+        cv2.rectangle(img_small_floor_tip, (265, 250), (295, 290), (205, 85, 25), -1)
+        for rx in (272, 282):
+            cv2.line(img_small_floor_tip, (rx, 252), (rx, 288), (125, 45, 10), 2)
+        small_tip_jpg = cv2.imencode(".jpg", img_small_floor_tip, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        st_smt, rsn_smt = classify_held_block_cam2(full_blue, small_tip_jpg, "blue", stage="after_lift")
+        self.assertEqual(st_smt, "empty", rsn_smt)
+
+        img_shadow_wall = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_shadow_wall, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_shadow_wall, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        # Shadowed dark bin wall covering ~20% of SLOT_CORE (matches real 013002 frac=0.21 < 0.22 occupied, < 0.45 black cutoff)
+        cv2.rectangle(img_shadow_wall, (288, 240), (350, 250), (22, 22, 24), -1)
+        shad_wall_jpg = cv2.imencode(".jpg", img_shadow_wall, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        st_sw, rsn_sw = classify_held_block_cam2(ref_blk, shad_wall_jpg, "black", stage="after_lift")
+        self.assertEqual(st_sw, "empty", rsn_sw)
+
+        # Heavy unmatched blue mass (frac ~ 0.38 >= 0.30, muted saturation s_med ~ 95 < 110 so cur.occupied=False) -> "uncertain"
+        img_heavy_unmatched = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_heavy_unmatched, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_heavy_unmatched, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_heavy_unmatched, (295, 245), (343, 285), (185, 130, 110), -1)
+        for ry in range(250, 282, 6):
+            cv2.line(img_heavy_unmatched, (297, ry), (341, ry), (140, 95, 80), 2)
+        heavy_um_jpg = cv2.imencode(".jpg", img_heavy_unmatched, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        st_hum, rsn_hum = classify_held_block_cam2(full_blue, heavy_um_jpg, "blue", stage="after_lift")
+        self.assertEqual(st_hum, "uncertain", rsn_hum)
+        self.assertIn("unmatched", rsn_hum)
+
         # M1e. Live grasp_and_lift_from_bin: on "uncertain" (rotated-25 deg black, ratio > 2.2, pink_contact),
         #      jaws MUST STAY CLOSED (0 opens_after_close) & fatal cam2_verify_failed; ONLY opens on "empty"!
         for lbl, col, frames, exp_err, exp_opens in (
@@ -8393,6 +8437,57 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         ok_ce, note_ce = fb_ce._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
         self.assertTrue(ok_ce, note_ce)
 
+        # #198 HIGH #1 regression: shadowed grey bin wall (black frac ~ 0.35, g90 >= 40) & distant floor blue
+        # (blue frac ~ 0.24) with 2 clean open pink tips at w = 84.0 mm & 90.6 mm (< 105 mm) MUST PASS start-jaw guard,
+        # while a real held block (frac >= 0.65) at w = 49.2 mm & 84.0 mm MUST REFUSE!
+        img_open_wall = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_open_wall, (int(0.25 * 640), int(0.55 * 480)), (int(0.375 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_open_wall, (int(0.625 * 640), int(0.55 * 480)), (int(0.75 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        # Shadowed bin wall (~35% of SLOT_CORE y=240..261, x=287..350) with textured edge (g90 >= 40)
+        cv2.rectangle(img_open_wall, (287, 240), (350, 261), (22, 22, 24), -1)
+        cv2.line(img_open_wall, (287, 250), (350, 250), (65, 65, 68), 2)
+        open_wall_jpg = cv2.imencode(".jpg", img_open_wall, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+
+        img_open_floor_blue = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_open_floor_blue, (int(0.25 * 640), int(0.55 * 480)), (int(0.375 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_open_floor_blue, (int(0.625 * 640), int(0.55 * 480)), (int(0.75 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        # Distant floor blue block (~24% of SLOT_CORE) clear of pink tips
+        cv2.rectangle(img_open_floor_blue, (300, 252), (336, 276), (205, 85, 25), -1)
+        open_fblue_jpg = cv2.imencode(".jpg", img_open_floor_blue, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+
+        for w_test in (0.0840, 0.0906):
+            for lbl_bg, jpg_bg in (("shadowed_bin_wall", open_wall_jpg), ("floor_blue", open_fblue_jpg)):
+                class _BgOpenCell:
+                    def state(self) -> dict:
+                        return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+                    def gripper_state(self, _w=w_test) -> dict:
+                        return {"width": _w}
+                    def image(self, _cam: str, _j=jpg_bg) -> bytes:
+                        return _j
+                fb_bg = FallbackPolicyRunner(cell=_BgOpenCell(), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_bg, note_bg = fb_bg._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+                self.assertTrue(ok_bg, f"{lbl_bg} at w={w_test*1000:.1f}mm falsely refused: {note_bg}")
+
+        for w_held in (0.0492, 0.0840):
+            class _HeldMidCell:
+                def state(self) -> dict:
+                    return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+                def gripper_state(self, _w=w_held) -> dict:
+                    return {"width": _w}
+                def image(self, _cam: str) -> bytes:
+                    return full_blue
+            fb_hm = FallbackPolicyRunner(cell=_HeldMidCell(), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+            ok_hm, note_hm = fb_hm._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+            self.assertFalse(ok_hm, f"held block at w={w_held*1000:.1f}mm must refuse: {note_hm}")
+
+        # Open wide post-release over bin-floor blocks (real 025851 black frac~0.33 & 023923 blue frac~0.24) MUST PASS!
+        self.assertTrue(
+            assess_post_release_empty_cam2(open_wall_jpg, empty_ref_bgr=None, color="black", held_ref=ref_blk)[0]
+        )
+        self.assertTrue(
+            assess_post_release_empty_cam2(open_fblue_jpg, empty_ref_bgr=None, color="blue", held_ref=full_blue)[0]
+        )
+
     def test_189_m4_m5_m7_m8_cam2_retry_hover_exclude_box_shake_and_pose_refs(self) -> None:
         from forgis import cell as cellmod, fk
         from forgis.fallback_pick import (
@@ -8483,14 +8578,36 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         fb_m5.record_excluded_target(hit_b)
         self.assertIsNone(fb_m5._acquire_hover_target(threading.Event(), expected_color="blue"))
 
-        # M7. REJECT (Small Box 7, 108 mm = +-54 mm) & KIT shake-off keeps jaws <= 85 mm (ZERO 140 mm gripper_open
-        #     during shake!), descends to low safe release_z over box centre, FK-verifies +-15 deg wrist_3 twists,
-        #     lifts back up once cleared; AND on persistent block_stuck_on_tip increments ZERO kit/reject counts!
+        # M7 + #198 HIGH #2. REJECT (Small Box 7, 108 mm = +-54 mm) & KIT shake-off:
+        #   - narrows to <= 85 mm (67 mm actual) FIRST before horizontal centering or descending into the box,
+        #   - ZERO 140 mm gripper_open() during shake (at low Z OR while still hooked!),
+        #   - descends to low safe release_z over box centre to shake/twist, then lifts straight back UP to dest_pose
+        #     height BEFORE every cam2 check (NEVER calling cam2 down at 0.0972 m where Small Box 7 fills SLOT_CORE!),
+        #   - NEVER diffs narrow 67 mm shake frames against a prior 138 mm wide-open pose ref,
+        #   - once verified empty UP at dest_pose height, reopens wide cleanly (138 mm) and stores THAT wide-open ref!
+        #   - on persistent block_stuck_on_tip: NEVER reopens wide, Stage.ERROR, ZERO kit/reject count increment!
+        wide_open_ref_bgr = cv2.imdecode(
+            np.frombuffer(_synth_cam2_held_jpeg("blue", held=False, open_jaws=True), dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+        small_box7_low_z_jpg = _synth_cam2_held_jpeg("blue", held=True, open_jaws=True)
         for pose_name, dec in (("reject_above", RouteDecision.REJECT), ("kit_above", RouteDecision.KIT)):
             with self.subTest(m7_box_shake=pose_name):
                 q_dest = np.radians(poses[pose_name]["joints_deg"])
                 T_dest = fk.fk(q_dest)
                 tcp_dest = list(T_dest[:3, 3]) + rotmat_to_quat_xyzw(T_dest[:3, :3])
+                check_up_z = max(float(tcp_dest[2]), FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)._effective_transit_z_m())
+
+                def _narrow_shake_cam2_jpeg(hooked: bool) -> bytes:
+                    # Simulate 67 mm narrow jaws (tips shifted inward relative to 138 mm wide_open_ref_bgr!)
+                    img_n = np.full((480, 640, 3), 145, dtype=np.uint8)
+                    cv2.rectangle(img_n, (int(0.35 * 640), int(0.55 * 480)), (int(0.43 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+                    cv2.rectangle(img_n, (int(0.57 * 640), int(0.55 * 480)), (int(0.65 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+                    if hooked:
+                        cv2.rectangle(img_n, (275, 240), (315, 310), (205, 85, 25), -1)
+                        for rx in (285, 295, 305):
+                            cv2.line(img_n, (rx, 243), (rx, 307), (125, 45, 10), 2)
+                    return cv2.imencode(".jpg", img_n, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
 
                 class _BoxShakeCell:
                     def __init__(self, clear_after: int) -> None:
@@ -8500,9 +8617,13 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                         self.released = False
                         self.clear_after = clear_after
                         self.post_checks = 0
-                        self.opens_after_release = 0
+                        self.cleared = False
+                        self.opens_during_shake = 0
+                        self.post_clear_wide_opens = 0
+                        self.shake_events: list[str] = []
                         self.shake_grip_cmds_m: list[float] = []
                         self.shake_move_zs: list[float] = []
+                        self.post_cam2_zs: list[float] = []
                         self.move_j_twists: list[float] = []
 
                     def state(self) -> dict:
@@ -8512,6 +8633,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                         self.tcp = list(pose)
                         if self.released and self.post_checks >= 1:
                             self.shake_move_zs.append(float(pose[2]))
+                            self.shake_events.append(f"move_l:{float(pose[2]):.3f}")
                         return "ok"
 
                     def move_j(self, joints, **_kw) -> str:
@@ -8522,12 +8644,17 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                     def gripper_move(self, width, force) -> dict:
                         if self.released:
                             self.shake_grip_cmds_m.append(float(width))
+                            self.shake_events.append(f"grip:{float(width):.4f}")
                         self.width = 0.0492 if width < gc.command_m_for_actual_mm(50.0) else gc.reading_m_for_actual_mm(67.0)
                         return {"width": self.width}
 
                     def gripper_open(self) -> dict:
                         if self.released:
-                            self.opens_after_release += 1
+                            if self.cleared and self.tcp[2] >= check_up_z - 0.002:
+                                self.post_clear_wide_opens += 1
+                            else:
+                                self.opens_during_shake += 1
+                            self.shake_events.append(f"open_wide:{self.tcp[2]:.3f}")
                         self.released = True
                         self.width = 0.138
                         return {"width": self.width}
@@ -8538,9 +8665,20 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                     def image(self, _cam: str) -> bytes:
                         if not self.released:
                             return _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+                        self.post_cam2_zs.append(float(self.tcp[2]))
+                        # If cam2 is EVER captured down at low box height (0.0972 m), Small Box 7 fills SLOT_CORE!
+                        if self.tcp[2] < check_up_z - 0.05:
+                            return small_box7_low_z_jpg
                         self.post_checks += 1
+                        if self.width >= 0.105:
+                            hooked = self.post_checks <= self.clear_after
+                            if not hooked:
+                                self.cleared = True
+                            return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color=("blue" if hooked else None))
                         hooked = self.post_checks <= self.clear_after
-                        return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color=("blue" if hooked else None))
+                        if not hooked:
+                            self.cleared = True
+                        return _narrow_shake_cam2_jpeg(hooked=hooked)
 
                     def stop(self) -> str:
                         return "stopped"
@@ -8551,6 +8689,8 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 c_bs = _BoxShakeCell(clear_after=3)
                 fb_bs = FallbackPolicyRunner(cell=c_bs, estop_cell=c_bs, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
                 fb_bs._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_bs.h_c_m])
+                # Seed a prior-cycle 138 mm wide-open ref to prove 67 mm narrow shake checks NEVER false-diff against it!
+                fb_bs._empty_jaw_refs_by_pose[pose_name] = wide_open_ref_bgr.copy()
                 exp_rz = fb_bs.safe_release_z_m(tcp_dest[0], tcp_dest[1], dec)
 
                 def _go_box(_cell, *, pose="home", **_kw):
@@ -8562,20 +8702,33 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                         mock.patch.object(cellmod, "go_home", side_effect=_go_box):
                     res_bs = fb_bs.run_stage2(f"drop {pose_name}", dec, threading.Event(), expected_color="blue")
                 self.assertTrue(res_bs.ok, res_bs.reason)
-                # ZERO 140 mm gripper_open() during inside-box shake!
-                self.assertEqual(c_bs.opens_after_release, 0, f"{pose_name} MUST NOT open 140 mm during box shake!")
+                # 1. Narrowed <= 85 mm FIRST before any horizontal centering or descent!
+                self.assertTrue(c_bs.shake_events and c_bs.shake_events[0].startswith("grip:"), c_bs.shake_events[:4])
+                # 2. ZERO 140 mm gripper_open() during inside-box shake or while hooked; 1 clean wide reopen UP after empty!
+                self.assertEqual(c_bs.opens_during_shake, 0, f"{pose_name} MUST NOT open 140 mm during box shake!")
+                self.assertEqual(c_bs.post_clear_wide_opens, 1, f"{pose_name} should reopen wide cleanly UP after cleared!")
+                self.assertGreaterEqual(c_bs.width, 0.105)
                 self.assertTrue(c_bs.shake_grip_cmds_m)
                 max_shake_cmd_m = gc.actual_mm_to_command_m(POST_RELEASE_BOX_SHAKE_OPEN_MM)
                 for cmd_m in c_bs.shake_grip_cmds_m:
                     self.assertLessEqual(cmd_m, max_shake_cmd_m + 1e-6, f"shake command {cmd_m*1000:.1f} mm exceeds <=85 mm box cap!")
-                # Descended to low release_z over box before shaking, then lifted cleanly back up >= transit_z!
+                # 3. EVERY post-release/post-shake cam2 check happened UP at check_up_z (NEVER down at 0.0972 m!)
+                self.assertTrue(c_bs.post_cam2_zs)
+                for z_cam in c_bs.post_cam2_zs:
+                    self.assertGreaterEqual(z_cam, check_up_z - 0.002, f"cam2 called at low z={z_cam:.4f} < {check_up_z:.4f}")
+                # 4. Descended to low release_z over box to shake/twist, then lifted cleanly back up >= check_up_z!
                 self.assertTrue(any(abs(z - exp_rz) <= 0.002 for z in c_bs.shake_move_zs), c_bs.shake_move_zs)
-                self.assertGreaterEqual(c_bs.tcp[2], fb_bs._effective_transit_z_m() - 0.002)
+                self.assertGreaterEqual(c_bs.tcp[2], check_up_z - 0.002)
                 self.assertGreaterEqual(len(c_bs.move_j_twists), 3)
-                # Pose-keyed empty ref captured under dest_pose after verified empty!
+                # 5. Pose-keyed empty ref updated with fresh high-Z 138 mm wide-open frame (tips at wide-open positions)!
                 self.assertIn(pose_name, fb_bs._empty_jaw_refs_by_pose)
+                ref_stored = fb_bs._empty_jaw_refs_by_pose[pose_name]
+                self.assertTrue(
+                    verify_jaws_empty_cam2(wide_open_ref_bgr, empty_ref_bgr=ref_stored, color="blue")[0],
+                    "stored pose ref must be a true wide-open high-Z frame, NOT a 67 mm narrow shake frame!",
+                )
 
-                # Persistent hooked block in KittingOrchestrator -> Stage.ERROR, ZERO kit/reject count increment!
+                # Persistent hooked block in KittingOrchestrator -> Stage.ERROR, ZERO wide opens, ZERO kit/reject counts!
                 c_stuck = _BoxShakeCell(clear_after=99)
                 fb_stuck = FallbackPolicyRunner(
                     cell=c_stuck, estop_cell=c_stuck, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
@@ -8610,6 +8763,8 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                     orch_m7.wait(timeout=5.0)
                 snap_m7 = orch_m7.snapshot()
                 self.assertEqual(snap_m7["stage"], Stage.ERROR.value)
+                self.assertEqual(c_stuck.opens_during_shake, 0)
+                self.assertEqual(c_stuck.post_clear_wide_opens, 0)
                 self.assertEqual(snap_m7["kit"]["placed"]["blue"], 0)
                 self.assertEqual(snap_m7["kit"]["rejected"], 0)
                 self.assertEqual(fb_stuck._kit_drop_count, 0)

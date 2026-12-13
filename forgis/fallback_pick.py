@@ -168,9 +168,15 @@ HELD_MIN_RATIO: float = 0.45                  # cur_frac / ref_frac minimum rete
 HELD_MAX_RATIO_COLORED: float = 2.20          # upper cap for blue/beige (no upper cap for black)
 HELD_BLACK_MIN_GRAD_NCC: float = 0.38         # linear-exposure-invariant Sobel grad NCC (kills shadowed bin/dark table)
 HELD_MIN_LIFT_FOR_CAM2_M: float = 0.15        # mandatory >= +15 cm lift before after_lift check so floor block clears slot
-HELD_UNCERTAIN_MIN_FRAC: float = 0.18         # ambiguous dark/colour slot coverage -> "uncertain" (never open at lift Z)
-HELD_UNCERTAIN_MIN_LARGEST_FRAC: float = 0.14
+HELD_UNCERTAIN_MIN_FRAC: float = 0.30         # unmatched colored slot mass -> "uncertain" (above floor-corner 0.18, below held 0.65)
+HELD_UNCERTAIN_MIN_LARGEST_FRAC: float = 0.25
 HELD_UNCERTAIN_MIN_G90: float = 12.0
+HELD_SINGLE_FRAME_MIN_FRAC: float = 0.45      # single-frame held blue/black threshold (above bin wall <=0.38 & floor <=0.26, below held >=0.65)
+HELD_SINGLE_FRAME_MIN_LARGEST_FRAC: float = 0.40
+HELD_SINGLE_FRAME_BLACK_MIN_G90: float = 20.0
+HELD_SINGLE_FRAME_BEIGE_MIN_FRAC: float = 0.25
+HELD_SINGLE_FRAME_BEIGE_MIN_LARGEST_FRAC: float = 0.16
+HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768: int = 5500  # closed-jaw pink_contact color threshold (above floor blue 3784, below hooked 12391+)
 WIDE_OPEN_GRIPPER_RAW_M: float = 0.105        # raw gripper width >= 105 mm -> jaws already wide open (M2 start guard)
 
 # Post-release open-jaw empty check + bounded shake-off recovery (#152 / #154; live 01:45 hooked-black incident).
@@ -2115,6 +2121,8 @@ def _check_pink_tip_contact(
     color: str | None = None,
     *,
     require_two_tips: bool = True,
+    min_color_px_1024: int = POST_RELEASE_TIP_BLOB_COLOR_PX_1024X768,
+    min_black_px_1024: int = POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768,
 ) -> tuple[bool, str, int]:
     """Pose-free check for a textured block blob touching the inner face of detected pink fingertips.
 
@@ -2154,8 +2162,8 @@ def _check_pink_tip_contact(
     check_cols = (norm_col,) if norm_col is not None else ("blue", "black", "beige")
     gray = cv2.GaussianBlur(cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY), (3, 3), 0)
     grad = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-    col_px_thresh = max(60, int(round(POST_RELEASE_TIP_BLOB_COLOR_PX_1024X768 * scale)))
-    blk_px_thresh = max(180, int(round(POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768 * scale)))
+    col_px_thresh = max(60, int(round(min_color_px_1024 * scale)))
+    blk_px_thresh = max(180, int(round(min_black_px_1024 * scale)))
 
     for x0, y0, x1, y1, _, _ in wins:
         contact_win = pink_contact[y0:y1, x0:x1]
@@ -2188,6 +2196,51 @@ def _check_pink_tip_contact(
     return True, f"empty_jaws(tips={len(wins)}, tip_contact=clear)", len(wins)
 
 
+def _single_frame_slot_clearly_occupied(
+    bgr: np.ndarray,
+    *,
+    color: str | None = None,
+    stage: str = "before_release",
+) -> tuple[bool, Cam2HeldSlot, str]:
+    """Single-frame held-block occupancy check calibrated against real bin walls & floor blocks (#198).
+
+    When no `bottom` reference frame exists (start-of-cycle jaw guard or cross-colour check in `_slot_has_ambiguous_occupancy`),
+    requires true held-block `SLOT_CORE` coverage:
+      - blue:  `frac >= 0.45, largest_frac >= 0.40, s_med >= 110` (real held 0.65..0.95 vs floor blue <= 0.26)
+      - black: `frac >= 0.45, largest_frac >= 0.40, v_p20 <= 52, g90 >= 20` (real held 0.68..0.83 vs bin wall <= 0.38)
+      - beige: `frac >= 0.25, largest_frac >= 0.16, g90 >= 45` (real empty <= 0.05)
+    """
+    norm_col = _normalize_held_color(color)
+    cols = (norm_col,) if norm_col is not None else ("blue", "beige", "black")
+    best_slot: Cam2HeldSlot | None = None
+    for c in cols:
+        s = assess_held_slot_cam2(bgr, c, stage=stage)
+        if best_slot is None or s.frac > best_slot.frac:
+            best_slot = s
+        if not s.readable or not s.occupied:
+            continue
+        if c == "blue":
+            if s.frac >= HELD_SINGLE_FRAME_MIN_FRAC and s.largest_frac >= HELD_SINGLE_FRAME_MIN_LARGEST_FRAC and s.s_med >= 110.0:
+                return True, s, f"blue frac={s.frac:.2f}, largest={s.largest_frac:.2f}"
+        elif c == "black":
+            if (
+                s.frac >= HELD_SINGLE_FRAME_MIN_FRAC
+                and s.largest_frac >= HELD_SINGLE_FRAME_MIN_LARGEST_FRAC
+                and s.v_p20 <= 52.0
+                and s.g90 >= HELD_SINGLE_FRAME_BLACK_MIN_G90
+            ):
+                return True, s, f"black frac={s.frac:.2f}, largest={s.largest_frac:.2f}, g90={s.g90:.0f}"
+        else:
+            if (
+                s.frac >= HELD_SINGLE_FRAME_BEIGE_MIN_FRAC
+                and s.largest_frac >= HELD_SINGLE_FRAME_BEIGE_MIN_LARGEST_FRAC
+                and s.g90 >= 45.0
+            ):
+                return True, s, f"beige frac={s.frac:.2f}, largest={s.largest_frac:.2f}, g90={s.g90:.0f}"
+    assert best_slot is not None
+    return False, best_slot, "clear"
+
+
 def _slot_has_ambiguous_occupancy(
     slot: Cam2HeldSlot,
     cur_bgr: np.ndarray | None,
@@ -2195,24 +2248,43 @@ def _slot_has_ambiguous_occupancy(
     target_color: str | None,
     stage: str,
 ) -> str | None:
-    """Return non-empty reason if `SLOT_CORE` or pink tips show ambiguous/occupied signal (must NOT treat as empty; M1)."""
+    """Return non-empty reason if `SLOT_CORE` or pink tips show ambiguous/occupied signal (must NOT treat as empty; M1/#198)."""
     min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
     if slot.n_valid < min_valid_px:
         return None
-    if (
-        slot.frac >= HELD_UNCERTAIN_MIN_FRAC
-        and slot.largest_frac >= HELD_UNCERTAIN_MIN_LARGEST_FRAC
-        and slot.g90 >= HELD_UNCERTAIN_MIN_G90
-    ):
-        return (
-            f"unmatched {slot.color} mass in slot "
-            f"(frac={slot.frac:.2f}, largest={slot.largest_frac:.2f}, g90={slot.g90:.0f})"
-        )
+    if slot.color == "black":
+        # Shadowed bin walls reach black frac=0.21..0.38 on clean empty lifts; require held-scale dark coverage >= 0.45.
+        if (
+            slot.frac >= HELD_SINGLE_FRAME_MIN_FRAC
+            and slot.largest_frac >= HELD_SINGLE_FRAME_MIN_LARGEST_FRAC
+            and slot.v_p20 <= 52.0
+            and slot.g90 >= HELD_SINGLE_FRAME_BLACK_MIN_G90
+        ):
+            return (
+                f"unmatched black mass in slot "
+                f"(frac={slot.frac:.2f}, largest={slot.largest_frac:.2f}, g90={slot.g90:.0f})"
+            )
+    else:
+        # Distant floor corners on clean missed blue lifts reach frac=0.18; require substantial mass >= 0.30.
+        if (
+            slot.frac >= HELD_UNCERTAIN_MIN_FRAC
+            and slot.largest_frac >= HELD_UNCERTAIN_MIN_LARGEST_FRAC
+            and slot.g90 >= HELD_UNCERTAIN_MIN_G90
+        ):
+            return (
+                f"unmatched {slot.color} mass in slot "
+                f"(frac={slot.frac:.2f}, largest={slot.largest_frac:.2f}, g90={slot.g90:.0f})"
+            )
     if cur_bgr is not None:
-        any_slot = assess_held_slot_cam2(cur_bgr, None, stage=stage)
-        if any_slot.occupied:
-            return f"slot occupied by {any_slot.color} (frac={any_slot.frac:.2f}, g90={any_slot.g90:.0f})"
-        tip_clear, tip_note, _ = _check_pink_tip_contact(cur_bgr, target_color, require_two_tips=False)
+        any_occ, _, any_note = _single_frame_slot_clearly_occupied(cur_bgr, color=None, stage=stage)
+        if any_occ:
+            return f"slot occupied by {any_note}"
+        tip_clear, tip_note, _ = _check_pink_tip_contact(
+            cur_bgr,
+            target_color,
+            require_two_tips=False,
+            min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
+        )
         if not tip_clear:
             return f"pink_contact({tip_note})"
     return None
@@ -2400,19 +2472,16 @@ def assess_post_release_empty_cam2(
         return False, "cam2_unreadable"
 
     norm_col = _normalize_held_color(color)
-    # 1. SLOT_CORE check (always pose-independent): catch block still wedged or uncertain between tips.
-    if held_ref is not None:
-        held_st, held_note = classify_held_block_cam2(held_ref, cur_bgr, norm_col, stage="before_release")
-        if held_st == "held":
+    # 1. SLOT_CORE check (always pose-independent): catch a block still wedged between tips.
+    #    Uses held-scale single-frame thresholds (blue/black frac>=0.45, beige>=0.25) so wide-open jaws viewing
+    #    bin-floor / box-pile blocks 20-30 cm below (e.g. black frac=0.33, blue frac=0.26) do NOT false-fire (#198).
+    slot_occ, _, slot_occ_note = _single_frame_slot_clearly_occupied(cur_bgr, color=norm_col, stage="before_release")
+    if slot_occ:
+        return False, f"stuck_in_slot({slot_occ_note})"
+    if held_ref is not None and norm_col == "beige":
+        held_ok, held_note = verify_held_block_cam2(held_ref, cur_bgr, norm_col, stage="before_release")
+        if held_ok:
             return False, f"stuck_in_slot({held_note})"
-        if held_st == "uncertain":
-            if held_note == "cam2_unreadable":
-                return False, "cam2_unreadable"
-            return False, f"stuck_in_slot({held_note})"
-    if norm_col in ("blue", "beige"):
-        slot_cur = assess_held_slot_cam2(cur_bgr, norm_col, stage="before_release")
-        if slot_cur.occupied:
-            return False, f"stuck_in_slot({norm_col} frac={slot_cur.frac:.2f})"
 
     h, w = cur_bgr.shape[:2]
     scale = (w * h) / (1024.0 * 768.0)
@@ -5736,7 +5805,7 @@ class FallbackPolicyRunner:
                 )
             return True, "cam2 check disabled"
 
-        slot_any = assess_held_slot_cam2(bgr, None, stage="before_release")
+        slot_occ, slot_any, slot_occ_note = _single_frame_slot_clearly_occupied(bgr, color=None, stage="before_release")
         min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
         if slot_any.n_valid < min_valid_px:
             # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE); still check outer pink tip contact.
@@ -5748,23 +5817,18 @@ class FallbackPolicyRunner:
                 )
             return True, f"closed empty jaws (0 mm, width={w_s})"
 
-        if slot_any.occupied:
+        # Single-frame SLOT_CORE held-block check (#198: real held blue/black >= 0.65 vs shadowed bin wall <= 0.38 & floor <= 0.26).
+        if slot_occ:
             return (
                 False,
-                f"refused to open jaws over {context}: block detected in jaws ({slot_any.color} "
-                f"frac={slot_any.frac:.2f}, g90={slot_any.g90:.0f}, width={w_s}); clear jaws manually",
-            )
-        amb = _slot_has_ambiguous_occupancy(slot_any, bgr, target_color=None, stage="before_release")
-        if amb is not None:
-            return (
-                False,
-                f"refused to open jaws over {context}: ambiguous object in jaws ({amb}, width={w_s}); clear jaws manually",
+                f"refused to open jaws over {context}: block detected in jaws ({slot_occ_note}, width={w_s}); "
+                "clear jaws manually",
             )
 
-        empty_ok, empty_note = verify_jaws_empty_cam2(bgr, empty_ref_bgr=None, color=None)
-        if empty_ok:
-            return True, empty_note
-        if empty_note.startswith("stuck_on_tip(open_tips_found="):
+        tip_ok, tip_note, _ = _check_pink_tip_contact(bgr, None, require_two_tips=True)
+        if tip_ok:
+            return True, tip_note
+        if tip_note.startswith("stuck_on_tip(open_tips_found="):
             # Distinguish synthetic test stubs (zero pink pixels rendered, width already at calibrated open_width_m,
             # SLOT_CORE clear) from real frames with occluded pink tips or closed/partially-closed jaws!
             h_f = bgr.shape[0]
@@ -5778,7 +5842,7 @@ class FallbackPolicyRunner:
                 return True, f"clear slot at calibrated open width ({w_s}, stub frame)"
         return (
             False,
-            f"refused to open jaws over {context}: {empty_note} (width={w_s} < {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); "
+            f"refused to open jaws over {context}: {tip_note} (width={w_s} < {WIDE_OPEN_GRIPPER_RAW_M * 1000:.0f} mm); "
             "inspect and clear jaws manually",
         )
 
@@ -5897,61 +5961,86 @@ class FallbackPolicyRunner:
             if box_shake
             else None
         )
-        descended_for_box_shake = False
+        check_up_z = max(float(lift_after_shake_z_m or transit_z), transit_z)
 
-        def _finish_box_shake_lift() -> None:
-            if descended_for_box_shake and self.cell is not None:
-                st_cur = self.cell.state()
-                t_cur = st_cur.get("tcp_pose")
-                if isinstance(t_cur, (list, tuple, np.ndarray)) and len(t_cur) >= 7:
-                    target_up = max(float(lift_after_shake_z_m or transit_z), transit_z)
-                    if float(t_cur[2]) < target_up - 0.002:
-                        self._safe_move_l(
-                            [float(t_cur[0]), float(t_cur[1]), target_up],
-                            [float(v) for v in t_cur[3:7]],
-                            stop_event,
-                            check_walls=False,
-                            monotonic_z_dir="up",
-                            label=f"shake_lift:{station_label}",
-                            should_stop=should_stop,
-                        )
-
-        if box_shake:
-            # M7: Inside-box shake over KIT/REJECT — keep tips <= 85 mm (<= +-42.5 mm inside 108 mm Small Box 7)
-            # centered over the destination box at low safe release height (shake_z_m)!
-            if shake_center_xy is not None and isinstance(tcp, (list, tuple, np.ndarray)) and len(tcp) >= 7:
-                cx_s, cy_s = float(shake_center_xy[0]), float(shake_center_xy[1])
-                if math.hypot(float(tcp[0]) - cx_s, float(tcp[1]) - cy_s) > 0.002:
-                    self._safe_move_l(
-                        [cx_s, cy_s, max(float(tcp[2]), transit_z)],
-                        [float(v) for v in tcp[3:7]],
-                        stop_event,
-                        check_walls=False,
-                        label=f"shake_center:{station_label}",
-                        should_stop=should_stop,
-                    )
-                    st = self.cell.state()
-                    tcp = st.get("tcp_pose")
-            assert shake_open_mm is not None
-            self._command_gripper_mm(shake_open_mm, stop_event=stop_event)
-            if (
-                shake_z_m is not None
-                and isinstance(tcp, (list, tuple, np.ndarray))
-                and len(tcp) >= 7
-                and float(tcp[2]) > float(shake_z_m) + 0.002
-            ):
-                tx_s = float(shake_center_xy[0]) if shake_center_xy is not None else float(tcp[0])
-                ty_s = float(shake_center_xy[1]) if shake_center_xy is not None else float(tcp[1])
+        def _descend_for_box_shake() -> None:
+            if not box_shake or shake_z_m is None or self.cell is None:
+                return
+            st_cur = self.cell.state()
+            t_cur = st_cur.get("tcp_pose")
+            if isinstance(t_cur, (list, tuple, np.ndarray)) and len(t_cur) >= 7 and float(t_cur[2]) > float(shake_z_m) + 0.002:
+                tx_s = float(shake_center_xy[0]) if shake_center_xy is not None else float(t_cur[0])
+                ty_s = float(shake_center_xy[1]) if shake_center_xy is not None else float(t_cur[1])
                 self._safe_move_l(
                     [tx_s, ty_s, float(shake_z_m)],
-                    [float(v) for v in tcp[3:7]],
+                    [float(v) for v in t_cur[3:7]],
                     stop_event,
                     check_walls=False,
                     monotonic_z_dir="down",
                     label=f"shake_descend:{station_label}",
                     should_stop=should_stop,
                 )
-                descended_for_box_shake = True
+
+        def _lift_for_box_check() -> None:
+            """Lift straight up to dest_pose check height (jaws kept <= shake_open_mm inside box) BEFORE cam2 check (#198)."""
+            if not box_shake or self.cell is None:
+                return
+            st_cur = self.cell.state()
+            t_cur = st_cur.get("tcp_pose")
+            if isinstance(t_cur, (list, tuple, np.ndarray)) and len(t_cur) >= 7 and float(t_cur[2]) < check_up_z - 0.002:
+                self._safe_move_l(
+                    [float(t_cur[0]), float(t_cur[1]), check_up_z],
+                    [float(v) for v in t_cur[3:7]],
+                    stop_event,
+                    check_walls=False,
+                    monotonic_z_dir="up",
+                    label=f"shake_lift:{station_label}",
+                    should_stop=should_stop,
+                )
+
+        def _finalize_box_shake_empty(verified_bgr: np.ndarray | None) -> None:
+            """Reopen wide cleanly UP at dest_pose height after verified empty and store true wide-open pose ref (#198)."""
+            if box_shake:
+                self._open_gripper_for_release(self.preopen_actual_mm(color), stop_event=stop_event, wide=True)
+                if ref_pose_name:
+                    wide_bgr = self._capture_cam2_held_bgr(stop_event)
+                    if wide_bgr is not None:
+                        self.capture_empty_jaw_reference(
+                            stop_event,
+                            pose_name=ref_pose_name,
+                            move_to_pose=False,
+                            pre_captured_bgr=wide_bgr,
+                            verify_empty=True,
+                        )
+            elif ref_pose_name and verified_bgr is not None:
+                self.capture_empty_jaw_reference(
+                    stop_event,
+                    pose_name=ref_pose_name,
+                    move_to_pose=False,
+                    pre_captured_bgr=verified_bgr,
+                    verify_empty=False,
+                )
+
+        # During box_shake, jaws stay narrowed (<= 85 mm / 67 mm actual) while checking UP at check_up_z; NEVER diff
+        # narrow-jaw frames against a 138 mm wide-open same_pose_empty_ref (shifted pink tips would false-trigger diff!).
+        shake_empty_ref = None if box_shake else same_pose_empty_ref
+
+        if box_shake:
+            # M7 + #198: Narrow to <= 85 mm (67 mm actual = +-33.5 mm, >= 20.5 mm inside 108 mm Small Box 7)
+            # FIRST, BEFORE horizontal centering or descending into the box!
+            assert shake_open_mm is not None
+            self._command_gripper_mm(shake_open_mm, stop_event=stop_event)
+            if shake_center_xy is not None and isinstance(tcp, (list, tuple, np.ndarray)) and len(tcp) >= 7:
+                cx_s, cy_s = float(shake_center_xy[0]), float(shake_center_xy[1])
+                if math.hypot(float(tcp[0]) - cx_s, float(tcp[1]) - cy_s) > 0.002:
+                    self._safe_move_l(
+                        [cx_s, cy_s, max(float(tcp[2]), check_up_z)],
+                        [float(v) for v in tcp[3:7]],
+                        stop_event,
+                        check_walls=False,
+                        label=f"shake_center:{station_label}",
+                        should_stop=should_stop,
+                    )
         else:
             if isinstance(tcp, (list, tuple, np.ndarray)) and len(tcp) >= 7 and float(tcp[2]) < transit_z - 0.01:
                 self.lift_straight_up(transit_z, stop_event=stop_event, raise_on_error=True)
@@ -5982,36 +6071,33 @@ class FallbackPolicyRunner:
         for cyc in range(POST_RELEASE_SHAKE_CYCLES):
             if _stopped():
                 return False, f"stopped during shake-off gripper cycle {cyc + 1} at {station_label}"
+            if box_shake:
+                _descend_for_box_shake()
             self._command_gripper_mm(POST_RELEASE_SHAKE_CLOSE_MM, stop_event=stop_event)
             if box_shake and shake_open_mm is not None:
                 self._command_gripper_mm(shake_open_mm, stop_event=stop_event)
+                # Lift straight back up to dest_pose height BEFORE cam2 check so Small Box 7 clears SLOT_CORE (#198)!
+                _lift_for_box_check()
             else:
                 self._open_gripper_for_release(self.preopen_actual_mm(color), stop_event=stop_event, wide=True)
             cur_bgr = self._capture_cam2_held_bgr(stop_event)
             empty_ok, empty_note = verify_jaws_empty_cam2(
-                cur_bgr, empty_ref_bgr=same_pose_empty_ref, color=color, held_ref=held_ref
+                cur_bgr, empty_ref_bgr=shake_empty_ref, color=color, held_ref=held_ref
             )
             if empty_ok:
-                _finish_box_shake_lift()
-                if ref_pose_name and cur_bgr is not None:
-                    self.capture_empty_jaw_reference(
-                        stop_event, pose_name=ref_pose_name, move_to_pose=False, pre_captured_bgr=cur_bgr, verify_empty=False
-                    )
+                _finalize_box_shake_empty(cur_bgr)
                 return True, f"cleared by shake gripper cycle {cyc + 1} ({empty_note})"
             if empty_note == "cam2_unreadable":
                 return False, f"post-release cam2 unreadable during shake cycle {cyc + 1} at {station_label}"
 
         # Phase 2: bounded relative wrist_3 twists (cur_j6 +- 15 deg), strictly clamped inside cable & joint limits
         # and verified with forgis.fk.check_batch before every move.
-        st_tw = self.cell.state()
-        q_pos = st_tw.get("position")
         move_j_fn = getattr(self.cell, "move_j", None)
-        if callable(move_j_fn) and isinstance(q_pos, (list, tuple, np.ndarray)) and len(q_pos) >= 6:
+        if callable(move_j_fn):
             from forgis import fk
             from forgis.cell import MoveRefused
             from forgis.ik_move import _verify_samples_with_fk_fence
 
-            q_base = np.asarray([float(v) for v in q_pos[:6]], dtype=np.float64)
             home_j6 = math.radians(_load_home_wrist3_deg())
             max_off = math.radians(MAX_WRIST3_FROM_HOME_DEG)
             lim_lo = float(fk.JOINT_LIMITS_RAD[5][0]) + float(fk.JOINT_LIMIT_MARGIN_RAD)
@@ -6033,14 +6119,23 @@ class FallbackPolicyRunner:
             j6_lo = max(lim_lo, home_j6 - max_off)
             j6_hi = min(lim_hi, home_j6 + max_off)
             twist_rad = math.radians(POST_RELEASE_SHAKE_TWIST_DEG)
-            j6_plus = min(j6_hi, float(q_base[5]) + twist_rad)
-            j6_minus = max(j6_lo, float(q_base[5]) - twist_rad)
             fk_floor = self._fk_floor_arg()
             ws_x = (self.workspace.x_min, self.workspace.x_max)
 
             for rnd in range(POST_RELEASE_SHAKE_TWIST_ROUNDS):
                 if _stopped():
                     return False, f"stopped during shake-off wrist_3 twist {rnd + 1} at {station_label}"
+                if box_shake:
+                    _descend_for_box_shake()
+                st_tw = self.cell.state()
+                q_pos = st_tw.get("position")
+                if not isinstance(q_pos, (list, tuple, np.ndarray)) or len(q_pos) < 6:
+                    if box_shake:
+                        _lift_for_box_check()
+                    break
+                q_base = np.asarray([float(v) for v in q_pos[:6]], dtype=np.float64)
+                j6_plus = min(j6_hi, float(q_base[5]) + twist_rad)
+                j6_minus = max(j6_lo, float(q_base[5]) - twist_rad)
                 q_prev = q_base.copy()
                 for j6_tgt in (j6_plus, j6_minus, float(q_base[5])):
                     if abs(j6_tgt - float(q_prev[5])) < 1e-3 and j6_tgt != float(q_base[5]):
@@ -6056,20 +6151,15 @@ class FallbackPolicyRunner:
                     self._check_not_stopped(stop_event)
                     move_j_fn(q_cand.tolist(), speed=self.move_j_speed, acceleration=0.5)
                     q_prev = q_cand
+                if box_shake:
+                    # Lift straight back up to dest_pose height BEFORE cam2 check so Small Box 7 clears SLOT_CORE (#198)!
+                    _lift_for_box_check()
                 cur_bgr = self._capture_cam2_held_bgr(stop_event)
                 empty_ok, empty_note = verify_jaws_empty_cam2(
-                    cur_bgr, empty_ref_bgr=same_pose_empty_ref, color=color, held_ref=held_ref
+                    cur_bgr, empty_ref_bgr=shake_empty_ref, color=color, held_ref=held_ref
                 )
                 if empty_ok:
-                    _finish_box_shake_lift()
-                    if ref_pose_name and cur_bgr is not None:
-                        self.capture_empty_jaw_reference(
-                            stop_event,
-                            pose_name=ref_pose_name,
-                            move_to_pose=False,
-                            pre_captured_bgr=cur_bgr,
-                            verify_empty=False,
-                        )
+                    _finalize_box_shake_empty(cur_bgr)
                     return True, f"cleared by wrist_3 shake round {rnd + 1} ({empty_note})"
                 if empty_note == "cam2_unreadable":
                     return False, f"post-release cam2 unreadable during wrist_3 twist {rnd + 1} at {station_label}"
