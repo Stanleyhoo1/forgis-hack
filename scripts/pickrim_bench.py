@@ -744,6 +744,7 @@ def tip_windows(jpeg: bytes) -> list[tuple[int, int, int, int]]:
     n, _, st, _ = cv2.connectedComponentsWithStats(m)
     tips = sorted([tuple(int(t) for t in st[i, :4]) for i in range(1, n) if st[i, 4] > 1500],
                   key=lambda b: -b[2] * b[3])[:2]
+    tips.sort(key=lambda b: b[0])  # left, right: the -tool_x finger, the +tool_x finger (cam2's x axis is tool x)
     wins = []
     for x, y, bw, bh in tips:
         x0, x1 = (x + bw - 10, x + bw + 110) if x + bw / 2 < w / 2 else (x - 110, x + 10)
@@ -751,9 +752,10 @@ def tip_windows(jpeg: bytes) -> list[tuple[int, int, int, int]]:
     return wins
 
 
-def jaws_stuck(cell, empty_ref: bytes, tag: str) -> bool:
-    """At check_pose with the gripper fully open: grey pixels next to the tips that changed by > 45 vs the empty-jaws
-    reference taken at the same pose. Colour-free, so black blocks next to the black fingers count too."""
+def jaws_stuck(cell, empty_ref: bytes, tag: str) -> int:
+    """At check_pose with the gripper fully open: grey pixels next to each tip that changed by > 45 vs the empty-jaws
+    reference taken at the same pose. Colour-free, so black blocks next to the black fingers count too.
+    0 = empty; -1 = a block on the -tool_x finger (image left); +1 = on the +tool_x finger; 2 = can't tell."""
     import cv2
     jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -763,10 +765,16 @@ def jaws_stuck(cell, empty_ref: bytes, tag: str) -> bool:
     d = (cv2.absdiff(a, b) > 45).astype(np.uint8)
     wins = tip_windows(empty_ref)
     changed = [int(d[y0:y1, x0:x1].sum()) for x0, y0, x1, y1 in wins]
-    stuck = len(wins) < 2 or max(changed) >= STUCK_PX
-    print(f"   JAWS CHECK {tag}: changed px next to each tip {changed} (stuck >= {STUCK_PX}"
-          f"{', tips not found' if len(wins) < 2 else ''}) -> {'BLOCK STILL ON THE GRIPPER' if stuck else 'EMPTY'}")
-    return stuck
+    if len(wins) < 2:
+        res = 2
+    elif max(changed) < STUCK_PX:
+        res = 0
+    else:
+        res = -1 if changed[0] >= changed[1] else 1
+    print(f"   JAWS CHECK {tag}: changed px next to the [left, right] tip {changed} (stuck >= {STUCK_PX}) -> "
+          + {0: "EMPTY", -1: "BLOCK STUCK ON THE LEFT (-tool_x) FINGER", 1: "BLOCK STUCK ON THE RIGHT (+tool_x) FINGER",
+             2: "tips not found: can't tell"}[res])
+    return res
 
 
 def empty_reference(cell, runner, stop) -> bytes:
@@ -781,34 +789,54 @@ def empty_reference(cell, runner, stop) -> bytes:
     return jpeg
 
 
+NEAR_WALL_THETA = math.atan(-0.024116)  # the near wall's direction (floor.json wall_lines y_min)
+NEAR_WALL_IN = np.array([-math.sin(NEAR_WALL_THETA), math.cos(NEAR_WALL_THETA)])  # its normal into the bin (~ +y)
+
+
+def knock_off(cell, runner, stop, side: int, tips_above_rim: float) -> None:
+    """Strip a block stuck on one finger against the NEAR wall (beyond it: open table toward the robot; the east wall
+    has the blue reject box behind it, higher than the tips). The claw turns so the stuck finger points into the bin
+    and the other one at the wall; both tips come down to tips_above_rim over the rim, the block (hanging on the stuck
+    tip's inner side, below it) 4 cm inside the wall; then 7 cm toward the wall at 2 cm/s: the other finger passes
+    over the rim, the block meets the inside of the wall and is pushed off the tip, which ends 5 mm past the wall's
+    inner face, still over the rim."""
+    n = NEAR_WALL_IN
+    tool_x = side * n                          # stuck finger (side * tool_x) -> +n, into the bin
+    q = vertical_quat_tool_x(math.atan2(tool_x[1], tool_x[0]))
+    x_mid = 0.24
+    wall = np.array([x_mid, 0.422966 - 0.024116 * x_mid])   # the wall's inner face, rim height
+    start = wall - n * 0.01                    # block ~ TCP + 5 cm along n -> 4 cm inside the wall
+    end = start - n * 0.07
+    rim = float(runner.floor.source_bin.wall_top_z_m)
+    z = rim + tips_above_rim + 0.032 - runner.gripper_calib.delta_m(140.0)  # open tips rise ~12 mm
+    print(f"   knock: stuck finger into the bin, other finger at the near wall; tips {tips_above_rim * 1000:.0f} mm over "
+          f"the rim (TCP z {z:.4f}); push {np.round(start, 3)} -> {np.round(end, 3)}")
+    for label, xy, zz, mono, spd in (("knock:above", start, 0.30, None, None), ("knock:down", start, z, "down", None),
+                                     ("knock:push", end, z, None, 0.02), ("knock:up", end, 0.30, "up", None)):
+        move_l(runner, [float(xy[0]), float(xy[1]), zz], q, stop, speed=spd, check_walls=False, check_platform=False,
+               monotonic_z_dir=mono, label=label)
+
+
 def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
-    """After a release: back to check_pose, fully open, compare with the empty reference; if a block hangs on a finger,
-    shake it off there (over the middle of the bin): open/close twice, then twist the wrist +-25 deg twice. True if
-    the jaws end up empty."""
+    """After a release: back to check_pose, fully open, compare with the empty reference. A block stuck on a finger is
+    knocked off against the near wall's rim (tips 12 mm over it, then 6 mm), re-checking after each. True if the jaws
+    end up empty."""
     pose, qv = check_pose()
     move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
     cell.gripper_open()
     time.sleep(0.8)
-    if not jaws_stuck(cell, empty_ref, "after_release"):
-        return True
-    print("   the block is stuck on a finger: shaking it off over the middle of the bin")
-    R = rot(qv)
-    th = math.atan2(R[1, 0], R[0, 0])
-    for k in range(2):
-        cell.gripper_move(runner.gripper_calib.reading_m_for_actual_mm(30.0), 20.0)
-        cell.gripper_open()
-        time.sleep(0.8)
-        if not jaws_stuck(cell, empty_ref, f"shake_gripper{k + 1}"):
+    side = jaws_stuck(cell, empty_ref, "after_release")
+    for k, above in enumerate((0.012, 0.006)):
+        if side == 0:
             return True
-    for k in range(2):
-        for dd in (25.0, -25.0):
-            move_l(runner, pose, vertical_quat_tool_x(th + math.radians(dd)), stop, check_walls=False,
-                   check_platform=False, label="shake:twist")
-        move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="shake:back")
+        if side == 2:
+            print("   can't see the tips to tell which finger: not knocking")
+            return False
+        knock_off(cell, runner, stop, side, above)
+        move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
         time.sleep(0.8)
-        if not jaws_stuck(cell, empty_ref, f"shake_twist{k + 1}"):
-            return True
-    return False
+        side = jaws_stuck(cell, empty_ref, f"after_knock{k + 1}")
+    return side == 0
 
 
 GRASP_LOWER_M = 0.0  # --grasp-lower: tips this much under #34's mid-block height (2.5 mm over the floor)
@@ -984,7 +1012,7 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
                         label="rim:up")
     if not release_check(cell, runner, stop, empty_ref):
-        print("   STILL STUCK: the arm stays over the bin. Take the block off the finger by hand, then rerun.")
+        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
         return False
     photo_landing(cell, runner, stop, "pickrim_result")
     print("  ", runner._move_pose("staging_above", stop_event=stop))
