@@ -785,7 +785,8 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     for c in kept:  # touching another block of its colour: a REJECT on it gets a second look on its own
         grown = cv2.dilate(c["mask"], k5) > 0
-        c["touching"] = any((grown & (k["mask"] > 0)).any() for k in kept if k is not c and k["colour"] == c["colour"])
+        c["touching"] = any((grown & (k["mask"] > 0)).any() for k in kept
+                            if k is not c and k["colour"] == c["colour"] and k["single"])
     return kept
 
 
@@ -1173,6 +1174,33 @@ def _ncc(a, b) -> float:
     a = a.astype(np.float32) - a.mean()
     b = b.astype(np.float32) - b.mean()
     return float((a * b).sum() / (math.sqrt(float((a * a).sum() * (b * b).sum())) + 1e-6))
+
+
+GRIP_STOP_MARGIN_M = 0.008  # the fingers stopped this far (reading) short of fully closed: something is between them
+
+
+def gripper_closed_reading(runner) -> float:
+    return float(runner.gripper_calib.reading_m_for_actual_mm(0.0))
+
+
+def gripper_has_block(runner, reading_m: float) -> bool:
+    return float(reading_m) > gripper_closed_reading(runner) + GRIP_STOP_MARGIN_M
+
+
+def held_now(cell, runner, colour: str, ref, tag: str) -> bool:
+    """Held = the fully-closing gripper is still stopped short of closed (a slipped-out block lets it close: colour-free,
+    black blocks too). The camera check runs alongside for the log."""
+    gs = cell.gripper_state()
+    r = float(gs.get("width") or 0.0)
+    grip = gripper_has_block(runner, r)
+    try:
+        cam = held_by_camera(cell, colour, ref, tag)
+    except Exception:
+        cam = None
+    print(f"   GRIPPER CHECK {tag}: ~{runner.gripper_calib.actual_mm_for_reading_m(r):.1f} mm between the tips -> "
+          f"{'HELD' if grip else 'EMPTY (closed all the way)'}"
+          + ("" if cam is None or cam == grip else f"  (camera disagrees: {'held' if cam else 'not held'})"))
+    return grip
 
 
 def held_by_camera(cell, colour: str, ref, tag: str) -> bool:
@@ -1636,9 +1664,9 @@ def open_to_release(runner, stop) -> None:
     open_gripper_mm(runner, LAST_GRIP_MM + RELEASE_EXTRA_MM, stop)
 GRIP = "auto"  # --grip: close across the block's short side (46.5 mm), its long side (60 mm), or whichever fits
 SQUEEZE_MM = 20.0  # --squeeze: close target this far INSIDE the block's width (our soft tips give way: 7 mm held nothing)
-GRIP_FORCE_N = 40.0  # --grip-force
-SQUEEZE_SHORT_MM = 28.0  # --squeeze-short: the short grip (fingers on the notched long sides) slipped out at 20 mm
-GRIP_FORCE_SHORT_N = 60.0  # --grip-force-short
+GRIP_FORCE_N = 50.0  # --grip-force (long grip)
+SQUEEZE_SHORT_MM = 28.0  # (unused since closing fully at a force limit)
+GRIP_FORCE_SHORT_N = 60.0  # --grip-force-short: the short grip (fingers on the notched long sides) slipped at 40 N
 RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
 
 
@@ -1690,20 +1718,26 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
         print(f"   photo before closing: {pb}")
     except Exception as e:
         print(f"   (no bottom photo: {e})")
-    sq, force = (SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N) if side == "short" else (SQUEEZE_MM, GRIP_FORCE_N)
-    target_mm = max(grasp_w - sq, 15.0)
-    target_m = g.reading_m_for_actual_mm(target_mm)
+    force = GRIP_FORCE_SHORT_N if side == "short" else GRIP_FORCE_N
+    # Stanley: close all the way until it feels the force. A width target got reached by squashing the soft tips
+    # (holding False, reached_goal True: whatever force the tips gave); fully closed at a force limit, the 2F-140
+    # stops ON the block at that force - and if the block slips out it closes the rest of the way (the held check)
+    target_m = g.command_m_for_actual_mm(0.0)
     res = cell.gripper_move(target_m, force)
-    print(f"   squeeze ({side} grip): close to {target_mm:.1f} mm ({sq:.0f} mm inside the block) at {force:.0f} N -> "
+    print(f"   close fully at {force:.0f} N ({side} grip) -> "
           f"holding {res.get('holding') if isinstance(res, dict) else '?'}, reached_goal "
           f"{res.get('reached_goal') if isinstance(res, dict) else '?'}")
     time.sleep(0.5)
     gs = cell.gripper_state()
     r = float(gs.get("width") or 0.0)
-    print(f"   closed: reading {r * 1000:.1f} mm (target {target_m * 1000:.1f}; ~{g.actual_mm_for_reading_m(r):.1f} mm "
-          f"between the tips), grip_detected {gs.get('grip_detected')}"
-          + (" - stopped early on the block" if r > target_m + 0.003 else
-             " - the soft pink tips give way, so the width can't tell; the camera checks after the lift"))
+    stopped = gripper_has_block(runner, r)
+    print(f"   closed: ~{g.actual_mm_for_reading_m(r):.1f} mm between the tips (fully closed reads "
+          f"{gripper_closed_reading(runner) * 1000:.1f}) -> {'stopped ON something' if stopped else 'closed all the way: MISSED'}")
+    if not stopped:
+        open_gripper_mm(runner, preopen, stop)
+        time.sleep(0.4)
+        move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up", label="miss:up")
+        raise RuntimeError("the gripper closed all the way: missed the block; opened and lifted clear")
     ref_jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").write_bytes(ref_jpeg)
@@ -1718,9 +1752,9 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     ask("G3) lift straight up")
     move_l(runner, [x, y, transit], q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up",
                         label="pick:lift", gripper_tip_rise_m=rise, min_fingertip_floor_m=0.001 if rise > 0 else None)
-    if not held_by_camera(cell, colour, ref, "after_lift"):
+    if not held_now(cell, runner, colour, ref, "after_lift"):
         open_gripper_mm(runner, preopen, stop)
-        raise RuntimeError("the block stayed on the floor (camera); gripper opened above the bin")
+        raise RuntimeError("the block isn't in the gripper after the lift; gripper opened above the bin")
     return q, z_close - under, ref
 
 
@@ -1761,6 +1795,12 @@ def inspect_part(part: dict) -> dict:
     img = cv2.imdecode(np.frombuffer(part["jpeg"], np.uint8), cv2.IMREAD_COLOR)
     img, _ = repair_torn_rows(img)
     m = part["mask"].astype(np.uint8)
+    # fill the outline: FastSAM can outline the silver busbar as an object of its own, leaving a hole that the paint-
+    # out would cover - the block then looks CLOSED side up (live 04:36: the same open block read closed, then open)
+    cnts = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    if cnts:
+        m = np.zeros_like(m)
+        cv2.drawContours(m, cnts, -1, 1, thickness=cv2.FILLED)
     k = 9 if part.get("sam") else 19  # a FastSAM outline is exact: a tight halo keeps a touching neighbour out
     inner = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
     ring = (cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))) > 0) & ~inner
@@ -1775,8 +1815,25 @@ def inspect_part(part: dict) -> dict:
     cv2.imwrite(str(OUT / f"inspect_{time.strftime('%H%M%S')}.jpg"), crop)
     d = _main_defect()
     model = d.load_model(REPO / "data" / "inspector" / "model.json")
-    res = d.inspect(crop, model)
-    b = d.find_block(crop)
+    blk = None
+    if part.get("sam"):  # hand it FastSAM's outline: its colour-threshold finder misses lit black blocks (live 04:37)
+        cm = (m[y0:y0 + ch, x0:x0 + cw] > 0).astype(np.uint8) * 255
+        cnts = cv2.findContours(cm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+        if cnts:
+            cnt = max(cnts, key=cv2.contourArea)
+            sil = np.zeros_like(cm)
+            cv2.drawContours(sil, [cnt], -1, 255, thickness=cv2.FILLED)
+            mo = cv2.moments(cnt)
+            if mo["m00"] > 0:
+                blk = d.Block(part["colour"], 1.0, cnt, sil, (mo["m10"] / mo["m00"], mo["m01"] / mo["m00"]), cv2.minAreaRect(cnt))
+    orig_find = d.find_block
+    if blk is not None:
+        d.find_block = lambda *a, **k: blk
+    try:
+        res = d.inspect(crop, model)
+        b = d.find_block(crop)
+    finally:
+        d.find_block = orig_find
     if b is not None:  # the face call's confidence and the metal share, for decide()'s tie-break
         ff = d.face_features(crop, b)
         res["face_conf"] = float(model.face(b.color, ff)[1])
@@ -1797,6 +1854,10 @@ def decide(res: dict, colour: str) -> str:
         print(f"   unsure 'open' ({res.get('face_conf'):.2f}) with no busbar visible (metal {res.get('metal'):.3f}): "
               "treating it as closed side up -> flip")
         return "FLIP"
+    if (face == "closed" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 0.0) >= 0.015
+            and res.get("color") in ("blue", "black")):  # live 04:36: closed 0.53 with the busbar showing -> look again
+        print(f"   unsure 'closed' ({res.get('face_conf'):.2f}) but the busbar shows (metal {res.get('metal'):.3f}): look again")
+        return "UNKNOWN"
     if res.get("color") != colour:
         print(f"   !! the inspector sees {res.get('color')}, the survey {colour}")
     if face == "closed":
@@ -1874,7 +1935,7 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     rz = runner.safe_release_z_m(rx, ry, dec)
     if rz < float(tcp[2]):
         move_l(runner, [rx, ry, rz], q, stop, check_walls=False, monotonic_z_dir="down", label="release descent")
-    if not held_by_camera(cell, colour, ref, "before_release"):
+    if not held_now(cell, runner, colour, ref, "before_release"):
         print("   the block is no longer in the gripper: not releasing; stopping")
         return False
     open_to_release(runner, stop)
@@ -2064,7 +2125,7 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         ask(f"{label}: tcp {[round(v, 4) for v in xyz]}")
         move_l(runner, [float(v) for v in xyz], q, stop, speed=spd, check_walls=False, check_platform=False,
                             monotonic_z_dir=mono, label=f"rim:{label[:2]}")
-    if not held_by_camera(cell, colour, ref, "before_release"):
+    if not held_now(cell, runner, colour, ref, "before_release"):
         print("   the block is no longer in the gripper: not releasing over the rim; stopping")
         return False
     ask("R4) OPEN over the rim")
@@ -2099,7 +2160,7 @@ def main() -> int:
     ap.add_argument("--grip", choices=("auto", "short", "long"), default="auto",
                     help="close across the block's short side (46.5 mm), long side (60 mm) or whichever fits the walls")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
-    ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N (long grip)")
+    ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
     ap.add_argument("--squeeze-short", type=float, default=28.0, help="short grip: close this many mm inside the block")
     ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
