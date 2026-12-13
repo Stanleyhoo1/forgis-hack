@@ -2797,6 +2797,10 @@ def main() -> int:
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
+            if ok == "cam1":
+                print(f"\nDONE: {CAM1_LEFT} block(s) left within {CAM1_WALL_M * 100:.0f} cm of the near wall (cam1 "
+                      "keep-out): move them toward the middle by hand to go on")
+                return 1
             if not ok:
                 print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
                 return 1
