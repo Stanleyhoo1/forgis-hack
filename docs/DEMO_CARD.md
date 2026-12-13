@@ -6,11 +6,11 @@
 
 ## 0. Demo Order (≤ 10 min slot; Stanley on the hardware E-STOP throughout)
 1. **GR00T opening (~1.5–2 min, Yubo's laptop; web STOP = Yubo's Cell Monitor `:8090`):**
-   - `go_home.py --pose source_above` (0.1 rad/s, ~5 s) → read-only `cam2` survey picks the block farthest from the bin walls (≥ 7 cm, ~3 s).
+   - `go_home.py --pose source_above` (0.1 rad/s, ~5 s) → `scripts/groot_target/pick_target.py` (read-only `cam2` survey) picks the block farthest from the bin walls (≥ 7 cm, ~3 s).
    - `try_learned_stage1.py --target X,Y` (no dry run in the demo): the arm goes home, then our post-trained GR00T N1.7 `B3` (served on our cloud GPU) streams ~9 action chunks from live `cam1` + `cam2` frames and hovers over that block (~60 s). Speed, floor and bin-wall fences check every waypoint.
    - `go_home.py` (lifts straight up, then home, ~10 s).
    - **Say:** "learned approach and hover, then scripted precision kitting". **Never** say GR00T does the kitting: the bench re-surveys and picks on its own.
-   - **If skipped** (no block ≥ 7 cm from the walls) **or B3 aborts** (fence refusal, timeout): tell the judges on the spot that the GR00T segment did not run as planned (the signed form ticks it FINAL), then go to step 2.
+   - **If skipped** (no block ≥ 7 cm from the walls) **or B3 misbehaves** (fence refusal, timeout, sinking, wrong target): tell the judges on the spot that the GR00T segment did not run as planned (the signed form ticks it FINAL), then go to step 2.
 2. **Kitting (rest of the slot, Stanley's laptop):** press **Candidate run (bench-final)** on the kit launcher (`:8095`) = `run_kit_candidate.sh --repeat 0 --fast --fast-speed 0.15 --cam1`. STOP = Stanley's Cell Monitor `:8090` (Space/Esc).
 3. **Expect 2–4 blocks sorted** in the slot (~3.3 min/block on a dense dump); point to the 30-min validation run below as the longer evidence.
 
@@ -22,7 +22,7 @@
   1. **Survey & plan:** Overhead `cam2` + FastSAM segmentation locates pickable blocks; blocks near bin walls are first moved inward using **closed-gripper wrench-sensed nudges** (`3.0 N` contact delta).
   2. **Hover close-up inspection:** Arm hovers over the target block; local recall-biased inspector (`forgis/defect.py` + `model_live.json`) classifies colour, visible face (`open`/`closed`), and defect status.
   3. **Route:** **Open & clean → KIT box** · **Defective → REJECT box** · **Closed-side up (blue) → `cam1` pass-only side presentation** (`cam1` pass → `KIT`; anything else → **rim-ledge flip**; `cam1` never rejects) · **Closed-side up (black/beige) → Rim-ledge flip** on the bin rim to expose the open face, then re-inspect.
-  4. **Verify & guard:** 3-state `cam2` held/hooked/empty check after every release (`STILL STUCK` halts safely); `forgis/fk.py` (`5 mm` floor clearance), height-aware sloped bin-wall check, `cam1` keep-out capsule, and Cell Monitor (`:8090`, `~/.forgis/stop_latch`).
+  4. **Verify & guard:** 3-state `cam2` held/hooked/empty check after every release (`STILL STUCK` halts safely); `forgis/fk.py` (`5 mm` floor clearance), height-aware sloped bin-wall check, `cam1` 7 cm keep-out zone, and Cell Monitor (`:8090`, `~/.forgis/stop_latch`).
 - **Honest scope (matches signed self-assessment):**
   - Live bench kits **any good block** until stopped (Cell Monitor STOP) or the bin is empty *(no natural-language order or 5-block quota in the live bench)*.
   - **Self-assessment split (as handed in):** `FINAL POLICY`: own teleop demonstrations (47, `B3`'s real data), GR00T N1.7 post-training (`B3`), Isaac Sim (synthetic episodes in `B3`'s data). `B3` drives **only** the opening approach + hover; the grasp and the kitting are scripted · `TRIED`: NVIDIA Flora (filtered run 2's demos, not `B3`'s), Cosmos3-Nano, GR00T `3b`/`B4` · `NOT USED`: Cosmos Transfer, Isaac Lab, whole pipeline autonomous (data to deployed policy).
@@ -49,7 +49,7 @@
   - **`black 3`** — hairline crack on the black housing ridge.
   - **`blue 3`** — closed-side scratches *(known miss: open-side `cam2` cannot see the underside, and `cam1` sees the OPEN face of a closed-side-up block, so `cam1` cannot catch `blue 3` either)*.
   - **`black 1`** — single missing clamp screw recessed down a dark shaft *(opt-in `--black-metal-gate` under review: `5/5` caught offline, `0/38` good false rejects)*.
-- **Workspace safety limit:** **`cam1` 7 cm keep-out corner** — the planner refuses picks/knock-offs inside `cam1`'s keep-out capsule to prevent camera collision; blocks resting there are safely left untouched. **During a judged run, do NOT move keep-out blocks by hand** *(leave them where they are and tell the judges; never touch parts during the judged slot)*.
+- **Workspace safety limit:** **`cam1` 7 cm keep-out corner** — the planner refuses picks/knock-offs inside `cam1`'s 7 cm keep-out zone to prevent camera collision; blocks resting there are safely left untouched. **During a judged run, do NOT move keep-out blocks by hand** *(leave them where they are and tell the judges; never touch parts during the judged slot)*.
 
 ---
 
