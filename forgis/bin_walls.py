@@ -9,8 +9,8 @@ Geometry: config/floor.json's source_bin (scripts/touch_off.py rim): wall_lines 
 floor (x = a + s*y for the x walls, y = a + s*x for the y walls); the walls lean out by draft_deg going up; their top
 is wall_top_z_m. The tool's parts (forgis/tool.py: pink fingers, aluminium blocks, the 2F-140's inner and outer
 fingers, its body) open along tool0's x by half the live tip gap. A part's corner lower than wall_top_z_m +
-WALL_TOP_MARGIN_M and near the bin (within WALL_BAND_M outside its inner faces) must be at least WALL_CLEARANCE_M
-inside every wall face at its height."""
+WALL_TOP_MARGIN_M (or where an edge crosses that height) must be at least WALL_CLEARANCE_M inside every wall face at
+its height, unless the tool's axis is past the bin by more than WALL_BAND_M plus the open parts' reach."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from forgis import tool
 FLOOR_JSON = Path(__file__).resolve().parents[1] / "config" / "floor.json"
 WALL_CLEARANCE_M = 0.010     # each part's corner at least this inside a wall face (fk.BIN_WALL_PAD_M's 10 mm)
 WALL_TOP_MARGIN_M = 0.005    # corners up to this above the rim still count as among the walls
-WALL_BAND_M = 0.050          # corners further than this outside the inner faces are past the bin (not this fence's)
+WALL_BAND_M = 0.050          # the tool's axis this far past an inner face plus the parts' reach: past the bin
 MAX_STEP_RAD = 0.01          # the path between waypoints is checked at least this finely (any joint)
 READING_AT_ZERO_M = 0.0148   # gripper reading ~ 14.8 mm + 0.88 x the actual tip gap (PLAN.md; forgis/kit_state.py)
 READING_SLOPE = 0.88
@@ -65,27 +65,32 @@ def load_walls(source: Any = None) -> dict[str, Any]:
     return out
 
 
-def tool_corners(tool0: np.ndarray, gap_m: float) -> list[tuple[str, np.ndarray]]:
-    """(part, point) for the corners of the gripper's parts at their lowest points (base frame) for a base_T_tool0
-    and a tip gap. Each finger's part reaches gap/2 + its reach along +-tool x and +-its half-width along tool y."""
+def tool_edges(tool0: np.ndarray, gap_m: float) -> list[tuple[str, list[np.ndarray]]]:
+    """(part, points low to high) for each vertical edge of the fingers' parts and each point of the body's ring (base
+    frame) for a base_T_tool0 and a tip gap. Each finger's parts reach gap/2 + their reach along +-tool x and +-their
+    half-width along tool y; an edge's points are its corners at the parts' lowest heights, tip first."""
     X, Y, Z = tool0[:3, 0], tool0[:3, 1], tool0[:3, 2]
     tips = tool0[:3, 3] + tool.FINGERTIP_FROM_TOOL0_M * Z
     half = 0.5 * float(gap_m)
     pink_top_h = tool.PINK_FINGER_LENGTH_M - tool.FINGERTIP_UNCERTAINTY_M
-    fingers = [(0.0, tool.PINK_TIP_OUTER_M, tool.PINK_DEPTH_M / 2, "pink fingertips"),
-               (pink_top_h, tool.PINK_TOP_OUTER_M, tool.PINK_DEPTH_M / 2, "pink fingers' tops"),
-               *[(h, a, c, n) for h, a, c, n in tool.TOOL_PARTS[1:] if n != "2F-140 body"]]
+    levels = sorted([(0.0, tool.PINK_TIP_OUTER_M, tool.PINK_DEPTH_M / 2, "pink fingertips"),
+                     (pink_top_h, tool.PINK_TOP_OUTER_M, tool.PINK_DEPTH_M / 2, "pink fingers' tops"),
+                     *[(h, a, c, n) for h, a, c, n in tool.TOOL_PARTS[1:] if n != "2F-140 body"]])
     out = []
-    for h, along, across, name in fingers:
-        for s in (1.0, -1.0):
-            for t in (1.0, -1.0):
-                out.append((name, tips - h * Z + s * (half + along) * X + t * across * Y))
-    body = [p for p in tool.TOOL_PARTS if p[3] == "2F-140 body"]
-    for h, r, _, name in body:  # on the axis: it doesn't open
+    for s in (1.0, -1.0):
+        for t in (1.0, -1.0):
+            pts = [tips - h * Z + s * (half + along) * X + t * across * Y for h, along, across, _ in levels]
+            out.extend((name, pts[i:i + 2]) for i, (_, _, _, name) in enumerate(levels))
+    for h, r, _, name in (p for p in tool.TOOL_PARTS if p[3] == "2F-140 body"):  # on the axis: it doesn't open
         for k in range(8):
             ang = k * math.pi / 4
-            out.append((name, tips - h * Z + r * (math.cos(ang) * X + math.sin(ang) * Y)))
+            out.append((name, [tips - h * Z + r * (math.cos(ang) * X + math.sin(ang) * Y)]))
     return out
+
+
+def tool_corners(tool0: np.ndarray, gap_m: float) -> list[tuple[str, np.ndarray]]:
+    """(part, point): each part's corners at its lowest point."""
+    return [(name, pts[0]) for name, pts in tool_edges(tool0, gap_m)]
 
 
 def _wall_clearances(p: np.ndarray, walls: dict[str, Any]) -> dict[str, float]:
@@ -97,18 +102,32 @@ def _wall_clearances(p: np.ndarray, walls: dict[str, Any]) -> dict[str, float]:
             "y_min": y - (at("y_min", x) - out_by), "y_max": (at("y_max", x) + out_by) - y}
 
 
+def _below_gate(edges, gate: float):
+    """(part, point) for every edge point below the gate, plus where an edge crosses it: clearance is linear along an
+    edge, so its lowest point, the crossing and the corners below the gate bound it."""
+    for name, pts in edges:
+        for p in pts:
+            if p[2] <= gate:
+                yield name, p
+        if len(pts) == 2 and (pts[0][2] - gate) * (pts[1][2] - gate) < 0:
+            f = (gate - pts[0][2]) / (pts[1][2] - pts[0][2])
+            yield name, pts[0] + f * (pts[1] - pts[0])
+
+
 def check_frames(tool0_frames, gap_m: float, walls: dict[str, Any], clearance_m: float = WALL_CLEARANCE_M,
                  top_margin_m: float = WALL_TOP_MARGIN_M, band_m: float = WALL_BAND_M) -> tuple[bool, str]:
     """(ok, why) for a sequence of base_T_tool0 at one tip gap: the first corner too close to (or into) a wall."""
     gate = walls["top_z"] + top_margin_m
+    reach = 0.5 * float(gap_m) + max(tool.FINGERS_OPEN_ALONG_M - tool.OPEN_TIP_GAP_M / 2,
+                                      tool.OUTER_FINGERS_FROM_AXIS_M, tool.PINK_TOP_OUTER_M)
     tightest = None
     for i, T in enumerate(tool0_frames):
-        for name, p in tool_corners(np.asarray(T, dtype=float), gap_m):
-            if p[2] > gate:
-                continue
+        T = np.asarray(T, dtype=float)
+        axis = T[:3, 3] + tool.FINGERTIP_FROM_TOOL0_M * T[:3, 2]
+        if min(_wall_clearances(axis, walls).values()) < -(band_m + reach):
+            continue  # the tool and its open fingers are past the bin, not in it
+        for name, p in _below_gate(tool_edges(T, gap_m), gate):
             cl = _wall_clearances(p, walls)
-            if min(cl.values()) < -band_m:
-                continue  # past the bin, not in its walls
             wall = min(cl, key=cl.get)
             if tightest is None or cl[wall] < tightest[0]:
                 tightest = (cl[wall], wall, name)
@@ -121,11 +140,12 @@ def check_frames(tool0_frames, gap_m: float, walls: dict[str, Any], clearance_m:
     return True, f"ok: tightest {tightest[2]} {tightest[0] * 1000:.0f} mm from the {tightest[1]} wall"
 
 
-def check_batch(positions, current=None, width_m: float | None = None, floor: Any = None,
+def check_batch(positions, current=None, width_m: Any = None, floor: Any = None,
                 clearance_m: float = WALL_CLEARANCE_M) -> tuple[bool, str]:
     """(ok, why) for one servo batch (N rows of 6 joint targets, rad) sent from `current` (the measured pose: the path
-    from it to the first row is checked too), at the tip gap of the gripper reading width_m (None: fully open).
-    Never raises: an error refuses the batch."""
+    from it to the first row is checked too), at the tip gap of the gripper reading width_m (None: fully open), or at
+    every gap between two readings (lo, hi) the gripper may pass through meanwhile (a corner's clearance is linear in
+    the gap, so both ends bound it). Never raises: an error refuses the batch."""
     try:
         from forgis import fk
 
@@ -138,6 +158,11 @@ def check_batch(positions, current=None, width_m: float | None = None, floor: An
             n = max(1, int(math.ceil(float(np.max(np.abs(q1 - q0))) / MAX_STEP_RAD)))
             qs.extend(q0 + (q1 - q0) * (k / n) for k in range(1, n + 1))
         frames = [fk.link_frames(q)["tool0"] for q in qs]
-        return check_frames(frames, tip_gap_m(width_m), walls, clearance_m)
+        widths = list(width_m) if isinstance(width_m, (tuple, list)) else [width_m]
+        for gap in sorted({tip_gap_m(w) for w in widths}, reverse=True):
+            ok, why = check_frames(frames, gap, walls, clearance_m)
+            if not ok:
+                return ok, why
+        return ok, why
     except Exception as exc:
         return False, f"wall: bin wall check failed ({type(exc).__name__}: {exc}): batch refused"
