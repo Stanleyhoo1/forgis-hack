@@ -2319,17 +2319,32 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
             for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015) if not cam1_zone(runner, float(x), float(y))]
     grid.sort(key=lambda d: math.dist(d, b["c"]))
     fallback = None
+    colour = b.get("colour", "blue")
+
+    def pick_ok(pt):
+        ev = evaluate_part(runner, dict(b, c=np.asarray(pt)), colour, w3, yaw, others)
+        return ev is not None and (ev[0] == "long" or colour == "beige"), ev
     for d in grid:
-        if math.dist(d, b["c"]) < 0.02:  # plan_nudge drops drags under 1.5 cm: a spot 12 mm away left NO plan, and the
-            continue                      # last block (7 cm from the east wall, long side at it) stayed (Yubo 08:40)
+        # Stanley (12-13): the drags were ~2 cm and the block often still wasn't pickable -> nudged again. At least
+        # NUDGE_MIN_DRAG_M, and only to a spot that's still pickable NUDGE_UNDERSHOOT_M short of it (a dragged block
+        # lands a little short)
+        dist = math.dist(d, b["c"])
+        if dist < NUDGE_MIN_DRAG_M:
+            continue
         if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
             continue
-        ev = evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others)
-        if ev is not None and (ev[0] == "long" or b.get("colour") == "beige"):
-            return d
+        ok, ev = pick_ok(d)
+        if ok:
+            short = np.asarray(d) + (np.asarray(b["c"], float) - np.asarray(d)) * (NUDGE_UNDERSHOOT_M / dist)
+            if not cam1_zone(runner, float(short[0]), float(short[1])) and pick_ok(short)[0]:
+                return d
         if ev is not None and fallback is None:
             fallback = d
-    return fallback  # only the short grip fits anywhere near: better than nothing
+    return fallback  # only the short grip (or no undershoot margin) fits anywhere near: better than nothing
+
+
+NUDGE_MIN_DRAG_M = 0.035   # nudge_destination: drag at least this far (was 2 cm)
+NUDGE_UNDERSHOOT_M = 0.012  # ... to a spot still pickable this much short of it
 
 
 NUDGE_FAILS: list = []  # where a nudge felt nothing (missed the block): not planned again this run
