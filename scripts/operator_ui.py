@@ -68,7 +68,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stage1-hover-misses", type=int, default=3,
                     help="hand learned stage 1 to scripted after this many checks at rest at hover height without the "
                          "named block under cam2: after each stop-and-go chunk in the band, or a streaming stop there "
-                         "(0: wait for --stage1-timeout)")
+                         "(streaming resumes ~0.2 s between checks, so 3 give it ~0.6 s in the band; 0: wait for "
+                         "--stage1-timeout)")
     ap.add_argument("--stage1-min-tcp-z", type=float, default=0.085,
                     help="learned stage 1 hands to scripted instead of sending a chunk whose FK takes the TCP under "
                          "this z, m (default 0.085: run 2's hovers end at 0.08-0.16; 0: off)")
