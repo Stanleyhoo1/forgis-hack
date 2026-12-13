@@ -1418,7 +1418,7 @@ def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> None:
     # cam2 is 5.4 cm off the claw: over a block near a wall the claw sits nearer that wall, its tips below the rim at
     # the usual height (live 03:5x: refused). Rise until it clears (as #34's survey does); else skip this block.
     global CAM1_HOVER
-    CAM1_HOVER = True
+    CAM1_HOVER = dz >= 0  # capture's lowered close-ups (dz < 0) still keep out
     try:
         while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
             hz += 0.01

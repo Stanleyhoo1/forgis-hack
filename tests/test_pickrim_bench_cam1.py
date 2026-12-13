@@ -72,6 +72,10 @@ def test_hover_over_is_not_raised_by_the_keep_out(monkeypatch):
     pb.hover_over(None, r, None, (0.25, SB.y_min + 0.03), "blue")
     assert seen == [([0.25, SB.y_min + 0.03, FLOOR_Z + 0.14], True)]
     assert pb.CAM1_HOVER is False
+    seen.clear()
+    pb.hover_over(None, r, None, (0.25, SB.y_min + 0.03), "blue", dz=-0.07)
+    (xyz, exempt), = seen
+    assert not exempt and xyz[2] - 0.032 >= SB.wall_top_z_m + 0.02 - 1e-9
 
 
 def test_cam1_wall_0_turns_it_off(monkeypatch):
