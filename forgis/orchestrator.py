@@ -1152,6 +1152,8 @@ class LiveCellPolicyRunner:
                         if "protective" in mode.lower():
                             return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                                steps=steps, elapsed_s=time.monotonic() - t0)
+                        if self._hover_gates(obs) is not None:
+                            continue  # the chunk ran out of the band: no check, no miss; the policy resumes from rest
                     done, why = self._stage1_done(obs, prompt)
                     self._check_stop_latch()  # a STOP during the check: no handover to the scripted grasp
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
