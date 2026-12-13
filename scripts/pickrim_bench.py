@@ -817,6 +817,45 @@ def _split_rec(runner, mask, w, h, tcp_pose, depth: int = 0) -> list:
     return out
 
 
+def _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px):
+    import cv2
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    if min_px < 2000:  # bin-wide: the busbar is a few px, its axis unreliable (1 deg vs 81-96 up close): outline axis
+        return
+    need = 40
+    for p in parts:
+        if p["colour"] == "beige":  # WTN 4: square, its own rules
+            continue
+        y = busbar_yaw(hsv, p["mask"], runner, w, h, tcp_pose, need)
+        if y is not None:
+            p["long_yaw"], p["axis"] = y, "busbar"
+
+
+def busbar_yaw(hsv, mask, runner, w: int, h: int, tcp_pose, min_px: int):
+    """The block's LONG axis from its metal (busbar + clamps run along the RS PRO's 60 mm length, assets/cad): the
+    outline can't tell - with clamps, hooks and shadow it measures ~60 x 58 mm up close, and its bounding rectangle
+    flipped 90 deg in 3 of 4 close-ups (live 05:10: the 'long grip' clamped the long sides, 4x). None: too little metal
+    (closed side up)."""
+    import cv2
+    cnts = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    if not cnts:
+        return None
+    fill = np.zeros(mask.shape, np.uint8)
+    cv2.drawContours(fill, cnts, -1, 1, cv2.FILLED)
+    inside = cv2.erode(fill, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+    vs, us = np.nonzero(inside & (hsv[..., 2] > 150) & (hsv[..., 1] < 70))
+    if len(us) < min_px:
+        return None
+    pts = _deproject(runner, us[::2], vs[::2], w, h, tcp_pose)
+    if len(pts) < 8:
+        return None
+    ev, vec = np.linalg.eigh(np.cov((pts - pts.mean(axis=0)).T))
+    if ev.max() < 1.15 * max(1e-12, ev.min()):  # no axis (busbar + clamps + screws: variance ratio 1.2-1.8 seen)
+        return None
+    e = vec[:, int(np.argmax(ev))]
+    return math.atan2(e[1], e[0])
+
+
 def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, pts_step: int = 3,
                  max_px: int = 15000) -> list[dict]:
     """Every <colour> block in a photo, blocks that touch split apart by block size. Each part: centre (base xy, on
@@ -841,6 +880,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
                               "long_yaw": inf[3], "single": 40.0 <= inf[1] <= 85.0 and 28.0 <= inf[2] <= 65.0,
                               "split": c["touching"] or len(pieces) > 1, "sam": True,
                               "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
+        _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
         return parts
     mm = _main_defect().colour_masks(img)
     m = ((mm[colour] & ~mm["blue"]) if colour == "black" else mm[colour]).astype(np.uint8) * gripper_free_mask(h, w)
@@ -860,6 +900,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
             parts.append({"colour": colour, "mask": pc, "c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
                           "single": 40.0 <= inf[1] <= 80.0 and 30.0 <= inf[2] <= 62.0, "split": len(pieces) > 1,
                           "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
+    _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
     return parts
 
 
@@ -945,7 +986,7 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     short_w = runner.grasp_width_mm_for_color(colour)
     long_nom = BLOCK_LONG_MM.get(colour, 60.0)
     across = part["long_yaw"] + math.pi / 2
-    square = part["long"] < 1.15 * part["short"]
+    square = colour == "beige"  # the RS PRO measures near-square (clamps, shadow) but isn't: 60 x 46.5
     yaws = [across + t for t in ((0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi))]
     long_mm = min(max(part["long"], long_nom), long_nom + 8.0)
     options = []
