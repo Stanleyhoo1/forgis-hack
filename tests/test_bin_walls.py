@@ -273,3 +273,13 @@ def test_runner_counts_an_opening_still_under_way():
     res = r.run_stage1("pick the blue block", threading.Event())
     assert len(calls) == 2, res.reason
     assert res.error_kind == "wall_violation", res.reason
+
+
+def test_a_tool_leaning_over_the_wall_from_outside_is_checked():
+    walls = bw.load_walls()
+    y, z = 0.59, walls["top_z"] - 0.12
+    a, sl = walls["lines"]["x_max"]
+    # tips 130 mm past the x_max face, low beside the bin; tilted 40 deg the body leans back into the wall
+    T = _tilted_frame(-40.0, [a + sl * y + 0.13, y, z])
+    ok, why = bw.check_frames([T], 0.0, walls)
+    assert not ok and "x_max" in why, why

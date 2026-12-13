@@ -10,7 +10,7 @@ floor (x = a + s*y for the x walls, y = a + s*x for the y walls); the walls lean
 is wall_top_z_m. The tool's parts (forgis/tool.py: pink fingers, aluminium blocks, the 2F-140's inner and outer
 fingers, its body) open along tool0's x by half the live tip gap. A part's corner lower than wall_top_z_m +
 WALL_TOP_MARGIN_M (or where an edge crosses that height) must be at least WALL_CLEARANCE_M inside every wall face at
-its height, unless the tool's axis is past the bin by more than WALL_BAND_M plus the open parts' reach."""
+its height, unless every part of the tool is more than WALL_BAND_M past the bin."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from forgis import tool
 FLOOR_JSON = Path(__file__).resolve().parents[1] / "config" / "floor.json"
 WALL_CLEARANCE_M = 0.010     # each part's corner at least this inside a wall face (fk.BIN_WALL_PAD_M's 10 mm)
 WALL_TOP_MARGIN_M = 0.005    # corners up to this above the rim still count as among the walls
-WALL_BAND_M = 0.050          # the tool's axis this far past an inner face plus the parts' reach: past the bin
+WALL_BAND_M = 0.050          # every part of the tool this far past an inner face: past the bin, not this fence's
 MAX_STEP_RAD = 0.01          # the path between waypoints is checked at least this finely (any joint)
 READING_AT_ZERO_M = 0.0148   # gripper reading ~ 14.8 mm + 0.88 x the actual tip gap (PLAN.md; forgis/kit_state.py)
 READING_SLOPE = 0.88
@@ -118,15 +118,13 @@ def check_frames(tool0_frames, gap_m: float, walls: dict[str, Any], clearance_m:
                  top_margin_m: float = WALL_TOP_MARGIN_M, band_m: float = WALL_BAND_M) -> tuple[bool, str]:
     """(ok, why) for a sequence of base_T_tool0 at one tip gap: the first corner too close to (or into) a wall."""
     gate = walls["top_z"] + top_margin_m
-    reach = 0.5 * float(gap_m) + max(tool.FINGERS_OPEN_ALONG_M - tool.OPEN_TIP_GAP_M / 2,
-                                      tool.OUTER_FINGERS_FROM_AXIS_M, tool.PINK_TOP_OUTER_M)
     tightest = None
     for i, T in enumerate(tool0_frames):
         T = np.asarray(T, dtype=float)
-        axis = T[:3, 3] + tool.FINGERTIP_FROM_TOOL0_M * T[:3, 2]
-        if min(_wall_clearances(axis, walls).values()) < -(band_m + reach):
-            continue  # the tool and its open fingers are past the bin, not in it
-        for name, p in _below_gate(tool_edges(T, gap_m), gate):
+        edges = tool_edges(T, gap_m)
+        if all(min(_wall_clearances(p, walls).values()) < -band_m for _, pts in edges for p in pts):
+            continue  # every part, at any tilt, is past the bin: not in it
+        for name, p in _below_gate(edges, gate):
             cl = _wall_clearances(p, walls)
             wall = min(cl, key=cl.get)
             if tightest is None or cl[wall] < tightest[0]:
