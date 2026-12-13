@@ -468,6 +468,7 @@ def _bin_walls():
 
 
 WALL_LINES, DRAFT_TAN, BIN_DEPTH_M = _bin_walls()
+SOURCE_BIN_Y_MIN = float(json.loads((WT / "config" / "floor.json").read_text())["source_bin"]["y_min"])
 
 
 def wall_at(wall: str, s: float, h: float) -> float:
@@ -979,7 +980,8 @@ CAM1_LEFT = 0  # blocks the last survey skipped for it
 
 
 def cam1_zone(runner, x: float, y: float) -> bool:
-    return CAM1_WALL_M > 0 and x >= CAM1_X_MIN_M and y < runner.floor.source_bin.y_min + CAM1_WALL_M
+    y_min = SOURCE_BIN_Y_MIN if runner is None else runner.floor.source_bin.y_min
+    return CAM1_WALL_M > 0 and x >= CAM1_X_MIN_M and y < y_min + CAM1_WALL_M
 
 
 def cam1_crosses(runner, a, b) -> bool:
@@ -1637,6 +1639,9 @@ def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
     for along in ALONG[wall]:
         spot, _, inward = rim_spot(0.0, wall, along)
         land = spot + inward * LANDING_IN_M
+        if cam1_zone(None, *spot) or cam1_zone(None, *land):  # the release goes there without the wall check
+            print(f"   {wall} wall at {along:.2f}: in cam1's keep-out, skipped")
+            continue
         cnt = int((np.hypot(*(others - land).T) < LANDING_R_M).sum()) if len(others) else 0
         print(f"   landing area on the {wall} wall at {along:.2f} ({land[0]:.3f}, {land[1]:.3f}): "
               f"{cnt} block px {'-> FREE' if cnt < 15 else '(occupied)'}")
@@ -1644,6 +1649,8 @@ def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
             return along, True
         if best is None or cnt < best[0]:
             best = (cnt, along)
+    if best is None:
+        return ALONG[wall][0], False
     if not quiet_fallback:
         print(f"   !! no free landing area on the {wall} wall: the emptiest is at {best[1]:.2f}")
     return best[1], False

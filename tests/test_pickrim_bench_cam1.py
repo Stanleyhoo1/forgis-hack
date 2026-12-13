@@ -84,6 +84,14 @@ def test_rim_flips_go_to_the_east_wall(monkeypatch):
     assert pb.choose_rim("near", (0.24, 0.59)) == ("near", 0.59)
 
 
+def test_no_rim_spot_in_the_zone(monkeypatch):
+    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.09, 0.59)))
+    monkeypatch.setattr(pb, "BIN_POINTS", np.empty((0, 2)))
+    assert pb.free_rim_along("east", None) == (0.59, True)
+    monkeypatch.setattr(pb, "ALONG", dict(pb.ALONG, east=(pb.SOURCE_BIN_Y_MIN + 0.09,)))
+    assert pb.free_rim_along("east", None)[1] is False
+
+
 def test_kit_cycle_ends_when_only_keep_out_blocks_are_left(monkeypatch):
     monkeypatch.setattr(pb, "empty_reference", lambda *a: b"")
     monkeypatch.setattr(pb, "find_pickable", lambda *a: ([], b""))
