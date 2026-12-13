@@ -2640,6 +2640,21 @@ def choose_and_inspect(cell, runner, stop, ranked: list):
 
 
 CAPTURE_DIR = REPO / "data" / "inspector" / "live"
+SNAP_DIR = REPO / "data" / "detector" / "real_piles"
+
+
+def snap_bin(cell, runner, stop, args) -> bool:
+    """--mode snap: ONE photo of the bin from check_pose - the kit run's own first move, nothing else - saved with what's
+    in the bin (--label, e.g. '2 black open, 5 blue closed, ...') for the block detector's real test set."""
+    jpeg = empty_reference(cell, runner, stop)
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("%H%M%S") + ".jpg"
+    (SNAP_DIR / name).write_bytes(jpeg)
+    with open(SNAP_DIR / "labels.jsonl", "a") as f:
+        f.write(json.dumps({"file": name, "contents": args.label or "", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "tcp_pose": list(cell.state()["tcp_pose"])}) + "\n")
+    print(f"   saved {SNAP_DIR / name}  ({args.label or 'no contents given'})")
+    return True
 
 
 def capture_block(cell, runner, stop, args) -> bool:
@@ -2982,7 +2997,7 @@ def kit_until_empty(cell, runner, stop, args) -> int:
 def main() -> int:
     global AUTO
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim", "kit", "capture"), default="plan")
+    ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim", "kit", "capture", "snap"), default="plan")
     ap.add_argument("--label", default=None, help="capture mode: e.g. blue_good_2_open, black_defect_3_open")
     ap.add_argument("--capture-dz", type=float, default=0.0, help="capture mode: close-ups with the camera this much "
                     "LOWER than the usual hover (m, -0.08..0, e.g. -0.07), saved apart in data/inspector/live_low/")
@@ -3098,7 +3113,7 @@ def main() -> int:
     cell.start_watch()
     st = cell.state()
     print(f"arm mode {st['mode']}, jogging {cell.jog_status().get('on')}")
-    if args.mode not in ("rim", "pickrim", "kit", "capture"):  # the tilt flip (#37's planner)
+    if args.mode not in ("rim", "pickrim", "kit", "capture", "snap"):  # the tilt flip (#37's planner)
         poses = json.loads((WT / "config" / "poses.json").read_text())
         q_stage = [math.radians(v) for v in poses["staging_above"]["joints_deg"]]
         from forgis import fk
@@ -3113,7 +3128,7 @@ def main() -> int:
         print("not moving: the arm must be 'ready' with jogging off")
         return 1
     try:
-        if args.mode in ("pick", "pickrim", "kit", "capture"):
+        if args.mode in ("pick", "pickrim", "kit", "capture", "snap"):
             err = runner._require_live_calibration()
             if err:
                 print(f"not moving: {err}")
@@ -3122,6 +3137,8 @@ def main() -> int:
             return kit_until_empty(cell, runner, stop, args)
         if args.mode == "capture":
             return 0 if capture_block(cell, runner, stop, args) else 1
+        if args.mode == "snap":
+            return 0 if snap_bin(cell, runner, stop, args) else 1
         for n in range(1, args.repeat + 1):
             ok = (kit_cycle(cell, runner, stop, args, n) if args.mode == "kit"
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
