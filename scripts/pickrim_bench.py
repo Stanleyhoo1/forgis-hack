@@ -581,8 +581,70 @@ def _kw_ok(fn, kw: dict) -> dict:
     return {k: v for k, v in kw.items() if k in params}
 
 
+FAST = {"on": False, "lin": 0.15, "clear_m": 0.03, "held_m": 0.008, "rim_ref_m": 0.125, "pre_tips_m": 0.045,
+        "log": None}
+# --fast (Yubo's review 09:51: approach OK in principle, opt-in, every contact move unchanged): a move_l asked for at
+# the default speed runs at FAST["lin"] only when the fingertips - and a held block, held_m below them - stay at least
+# clear_m above max(the grey bin's rim, rim_ref_m: the boxes' rims) at BOTH ends: a straight line between two such
+# points stays above it. Explicit slow speeds (descents, nudges, set-downs, releases) are never touched.
+
+
+def _fast_speed(runner, xyz):
+    from forgis import tool as _T
+    try:
+        cur = runner.cell.state()["tcp_pose"][:3]
+    except Exception:  # noqa: BLE001
+        return None
+    ref = max(float(runner.floor.source_bin.wall_top_z_m), FAST["rim_ref_m"])
+    low_tips = min(float(cur[2]), float(xyz[2])) - _T.FINGERTIP_BELOW_TCP_M - FAST["held_m"]
+    return FAST["lin"] if low_tips >= ref + FAST["clear_m"] else None
+
+
+def _fast_split(runner, xyz):
+    """A default-speed move that crosses the fast threshold height (descending into the bin from above, or lifting out
+    of it): the crossing point on the straight line, so the part above runs fast and the part below as before. None if
+    the move doesn't cross it."""
+    from forgis import tool as _T
+    try:
+        cur = [float(v) for v in runner.cell.state()["tcp_pose"][:3]]
+    except Exception:  # noqa: BLE001
+        return None
+    ref = max(float(runner.floor.source_bin.wall_top_z_m), FAST["rim_ref_m"])
+    z_thr = ref + FAST["clear_m"] + FAST["held_m"] + _T.FINGERTIP_BELOW_TCP_M  # TCP z where the tips cross it
+    z0, z1 = cur[2], float(xyz[2])
+    if (z0 - z_thr) * (z1 - z_thr) >= 0 or abs(z1 - z0) < 1e-6:
+        return None
+    t = (z_thr - z0) / (z1 - z0)
+    if not 0.05 < t < 0.95:  # a sliver either way: not worth two moves
+        return None
+    return [cur[i] + t * (float(xyz[i]) - cur[i]) for i in range(3)], z1 < z0
+
+
 def move_l(runner, xyz, q, stop, **kw):
-    """runner._safe_move_l, dropping keywords this checkout's version doesn't take (check_platform is #37's)."""
+    """runner._safe_move_l, dropping keywords this checkout's version doesn't take (check_platform is #37's).
+    --fast: free-space legs at FAST["lin"] (see FAST); a move crossing the threshold height is split there."""
+    if FAST["on"] and kw.get("speed") is None:
+        fs = _fast_speed(runner, xyz)
+        if fs is not None:
+            kw["speed"] = fs
+        else:
+            sp = _fast_split(runner, xyz)
+            if sp is not None:
+                mid, descending = sp
+                k1, k2 = dict(kw), dict(kw)
+                (k1 if descending else k2)["speed"] = FAST["lin"]
+                k1["label"] = f"{kw.get('label') or 'move'}:{'fast' if descending else 'slow'}-part"
+                k2["label"] = f"{kw.get('label') or 'move'}:{'slow' if descending else 'fast'}-part"
+                move_l(runner, mid, q, stop, **k1)
+                return move_l(runner, xyz, q, stop, **k2)
+    if FAST["log"] is not None:
+        try:
+            start = list(runner.cell.state()["tcp_pose"])
+        except Exception:  # noqa: BLE001
+            start = None
+        FAST["log"].append({"kind": "move_l", "label": kw.get("label"), "speed": kw.get("speed"), "start": start,
+                            "end": [float(v) for v in xyz] + [float(v) for v in q],
+                            "opening_mm": kw.get("opening_mm")})
     return runner._safe_move_l([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._safe_move_l, kw))
 
 
@@ -2240,6 +2302,12 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     open_gripper_mm(runner, preopen, stop)
     ask(f"G1) above the block at the grasp angle: {[round(v, 4) for v in above]}")
     move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach")
+    if FAST["on"]:  # fast straight down to pre_tips_m over the floor (above a block lying on another), then guarded
+        from forgis import tool as _T
+        pre_z = float(runner.floor.z_at(x, y)) + FAST["pre_tips_m"] + _T.FINGERTIP_BELOW_TCP_M
+        if grasp_z + 0.01 < pre_z < float(above[2]) - 0.01:
+            move_l(runner, [x, y, pre_z], q, stop, speed=FAST["lin"], check_walls=True, opening_mm=preopen,
+                   color=colour, monotonic_z_dir="down", label="fast:pre-descent")
     ask(f"G2) guarded descent to the grasp height: TCP z {grasp_z:.4f}")
     guarded_descend(runner, [x, y, grasp_z], q, stop, above[2], opening_mm=preopen, color=colour, check_walls=True)
     z_close = float(cell.state()["tcp_pose"][2])
@@ -3080,6 +3148,11 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
+    ap.add_argument("--fast", action="store_true", help="kit: free-space move_l at --fast-speed (only where the tips stay "
+                    ">= 3 cm above the bin's / boxes' rims at both ends), the grasp descent fast down to 4.5 cm over "
+                    "the floor then guarded as before, move_j at 0.25 rad/s. Contact moves unchanged. Off by default: "
+                    "Yubo's review (stub dry run, stopping distance, hold check, staged runs) before a live run.")
+    ap.add_argument("--fast-speed", type=float, default=0.15, help="--fast free-space move_l speed, m/s (max 0.15)")
     ap.add_argument("--detector", default=None, help="kit / snap: our trained block detector (YOLO-seg .pt, det/) for the "
                     "overhead survey photo: outlines + colour + side up in one pass (exam piles: 12-14 of 14 found vs "
                     "3-13). Close-ups keep FastSAM. Off by default.")
@@ -3139,6 +3212,11 @@ def main() -> int:
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
     CAM1["on"], CAM1["speed"] = bool(args.cam1), min(0.15, float(args.cam1_speed))
+    if args.fast:
+        FAST["on"], FAST["lin"] = True, min(0.15, float(args.fast_speed))
+        runner.move_j_speed = 0.25
+        print(f"--fast: free-space move_l {FAST['lin']:.2f} m/s (tips >= {FAST['clear_m'] * 100:.0f} cm over the rims), "
+              f"move_j {runner.move_j_speed:.2f} rad/s - review build")
     if args.detector:
         DETECTOR["path"] = str(Path(args.detector).resolve())
         print(f"block detector: {DETECTOR['path']} (overhead survey photos)")
