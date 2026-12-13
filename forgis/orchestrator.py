@@ -1135,6 +1135,8 @@ class LiveCellPolicyRunner:
                             time.sleep(0.02)
                         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                             break
+                        if not time_left():
+                            break  # the chunk ran past the deadline: the timeout's fallback, not a late handover
                         hold_q = stream_last_q if stream_last_q is not None else list(self.cell.state()["position"])
                         self.cell.servo([round((k + 1) * self.step_s, 4) for k in range(22)], [hold_q] * 22)
                         streaming_from_rest = True
