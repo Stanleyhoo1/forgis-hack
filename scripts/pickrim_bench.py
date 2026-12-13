@@ -2756,26 +2756,35 @@ def cam1_usable() -> bool:
 
 def cam1_route(cell, runner, stop, colour: str):
     """The block HELD: move_j to source_above, cam1_inspect.present_and_inspect shows cam1 the face that was down
-    (closed side up -> its open face) and brings it back, still held. 'KIT' / 'REJECT', or None: no verdict (no model
-    yet, no view, refused) -> the caller rim-flips as before. Stanley: no flips / set-downs where cam1 can judge."""
+    (closed side up -> its open face) and brings it back, still held. 'KIT' / 'REJECT', or None: no verdict (no model,
+    no view, Refused) -> the caller rim-flips as before. Stanley: no flips / set-downs where cam1 can judge.
+    Yubo's contract (12-13): present_and_inspect(cell, colour, face='open', grip='length', confirmed=True,
+    should_stop=...). Refused is raised BEFORE any motion -> rim flip. MotionError / Stopped, or anything else raised
+    once it may have moved -> the run ends (RunAborted): the arm stays where it is, possibly near cam1, holding the
+    block - a person takes over."""
     m = cam1_module()
     if m is None:
         return None
+    refused = getattr(m, "Refused", None)
     runner._move_pose("source_above", stop)
     try:
-        r = m.present_and_inspect(cell, colour, speed=CAM1["speed"], should_stop=stop.is_set,
-                                  say=lambda t: print(f"   cam1: {t}"))
-    except Exception as e:  # noqa: BLE001 - it raises BEFORE any motion when a precondition fails
-        print(f"   cam1 check refused ({e}): rim flip instead")
-        return None
-    v = (r or {}).get("verdict")
+        r = m.present_and_inspect(cell, colour, face="open", grip="length", confirmed=True,
+                                  should_stop=stop.is_set)
+    except Exception as e:  # noqa: BLE001
+        if refused is not None and isinstance(e, refused):
+            print(f"   cam1 refused before moving ({e}): rim flip instead")
+            return None
+        print(f"   !! cam1 presentation stopped or failed ({type(e).__name__}: {e}): ending the run, the arm stays")
+        raise RunAborted(f"cam1 presentation: {type(e).__name__}: {e}") from e
+    r = r if isinstance(r, dict) else {"verdict": getattr(r, "verdict", None), "score": getattr(r, "score", None),
+                                         "tau": getattr(r, "tau", None), "reason": getattr(r, "reason", None)}
+    v = r.get("verdict")
     print(f"   CAM1: {v} (score {r.get('score')}, tau {r.get('tau')}) {r.get('reason') or ''}")
     if v == "no_model":
         CAM1["state"] = "no_model"  # not fitted yet: no more trips this run
         return None
     CAM1["state"] = "ok"
-    return {"pass": "KIT", "defect": "REJECT"}.get(v)
-
+    return {"pass": "KIT", "defect": "REJECT"}.get(v)  # no_view, refused colours, anything else: rim flip
 
 SEPARATED: list = []  # whole run: touching blocks nudged clear of their neighbour (once each, then a set-down)
 
