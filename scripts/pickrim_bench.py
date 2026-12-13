@@ -2909,12 +2909,33 @@ def capture_block(cell, runner, stop, args) -> bool:
 
 
 CYCLE_T = {"t0": 0.0, "last": 0.0, "phases": {}}  # per-cycle phase seconds, printed by kit_until_empty
+RUN_STATUS = None  # active RunStatusHeartbeat during a live bench run (main())
+
+
+def _load_run_status_cls():
+    """Load forgis.run_status.RunStatusHeartbeat (supports FLIP_WT pointing at a branch without it)."""
+    try:
+        from forgis.run_status import RunStatusHeartbeat
+        return RunStatusHeartbeat
+    except ImportError:
+        f = Path(__file__).resolve().parents[1] / "forgis" / "run_status.py"
+        if not f.is_file():
+            return None
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("forgis_run_status", f)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return getattr(mod, "RunStatusHeartbeat", None)
 
 
 def _mark(name: str) -> None:
     now = time.time()
     CYCLE_T["phases"][name] = CYCLE_T["phases"].get(name, 0.0) + now - CYCLE_T["last"]
     CYCLE_T["last"] = now
+    if RUN_STATUS is not None:
+        RUN_STATUS.update(phase=name)
 
 
 def cycle_times() -> str:
@@ -2932,6 +2953,9 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
     global GRIP
     print(f"\n===== kit cycle {n} ({args.colour}) =====")
     CYCLE_T.update(t0=time.time(), last=time.time(), phases={})
+    if RUN_STATUS is not None:
+        kp = f"kit {STATS['kit']} rej {STATS['reject']} flip {STATS['flip']} nudge {STATS['nudge']}"
+        RUN_STATUS.update(phase="photo", cycle=int(n), kit_progress=kp)
     GRIP = args.grip
     empty_ref = empty_reference(cell, runner, stop)
     _mark("photo")
@@ -3293,6 +3317,8 @@ def main() -> int:
     ap.add_argument("--air-margin", type=float, default=None,
                     help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
                          "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
+    ap.add_argument("--run-status", action="store_true",
+                    help="write <10 s ~/.forgis/run_status.json heartbeats (FORGIS_RUN_STATUS) for the cell monitor interlock (off by default)")
     args = ap.parse_args()
     AUTO = args.auto
     global RIM_WALL
@@ -3384,46 +3410,75 @@ def main() -> int:
     if st["mode"] != "ready" or cell.jog_status().get("on"):
         print("not moving: the arm must be 'ready' with jogging off")
         return 1
+    global RUN_STATUS
+    hb = None
+    exit_reason, exit_state = "stopped", "stopped"
     try:
         if args.mode in ("pick", "pickrim", "kit", "capture", "snap"):
             err = runner._require_live_calibration()
             if err:
                 print(f"not moving: {err}")
                 return 1
+        rs_cls = _load_run_status_cls() if args.run_status else None
+        if rs_cls is not None:
+            hb = rs_cls(runner="pickrim_bench", mode=args.mode, phase="starting", cycle=0, enabled=True)
+            hb.start()
+            RUN_STATUS = hb
         if args.mode == "kit" and args.repeat == 0:  # until the bin is empty
-            return kit_until_empty(cell, runner, stop, args)
+            rc = kit_until_empty(cell, runner, stop, args)
+            if rc == 0:
+                exit_reason, exit_state = "done", "done"
+            return rc
         if args.mode == "capture":
-            return 0 if capture_block(cell, runner, stop, args) else 1
+            ok_cap = capture_block(cell, runner, stop, args)
+            if ok_cap:
+                exit_reason, exit_state = "done", "done"
+            return 0 if ok_cap else 1
         if args.mode == "snap":
-            return 0 if snap_bin(cell, runner, stop, args) else 1
+            ok_snap = snap_bin(cell, runner, stop, args)
+            if ok_snap:
+                exit_reason, exit_state = "done", "done"
+            return 0 if ok_snap else 1
         for n in range(1, args.repeat + 1):
+            if hb is not None:
+                hb.update(phase=args.mode, cycle=n)
             ok = (kit_cycle(cell, runner, stop, args, n) if args.mode == "kit"
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
             if getattr(cell, "halted", None) or stop.is_set():
+                exit_reason = f"aborted: {getattr(cell, 'halted', None) or 'stop requested'}"
                 print(f"aborted ({getattr(cell, 'halted', None) or 'stop requested'}): the arm stays where it is "
                       "(jog_home.py h lifts first, then goes home)")
                 return 1
             if ok == "cam1":
+                exit_reason, exit_state = "cam1_keep_out", "done"
                 print(f"\nDONE: {CAM1_LEFT} block(s) left within {CAM1_WALL_M * 100:.0f} cm of the near wall (cam1 "
                       "keep-out): move them toward the middle by hand to go on")
                 return 1
             if not ok:
+                exit_reason = "cycle_aborted"
                 print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
                 return 1
+        exit_reason, exit_state = "done", "done"
         return 0
     except KeyboardInterrupt:
+        exit_reason, exit_state = "ctrl_c", "stopped"
         print("\nCtrl-C: STOP:", cell.stop_once())
         return 1
     except RunAborted as e:  # a stop / E-stop / protective stop / lost cell: nothing moves again in this run
+        exit_reason, exit_state = f"aborted: {e}", "stopped"
         print(f"\nRUN ABORTED: {e}  | stop(): {cell.stop_once()}\nthe arm stays where it is; restart the run once the "
               "cell is safe (jog_home.py h lifts first, then goes home)")
         return 1
     except Exception as e:  # a refused or guarded move: report, stop, stay put
+        exit_reason, exit_state = f"{type(e).__name__}: {e}", "error"
         print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop_once()}")
         return 1
     finally:
+        RUN_STATUS = None
+        if hb is not None:
+            hb.stop(reason=exit_reason, state=exit_state)
         if FAST["on"]:
             fast_log_report(runner)
 
