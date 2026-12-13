@@ -300,3 +300,51 @@ def test_stop_and_go_hover_handover_judges_the_settled_pose():
     assert res.ok, res.reason
     obs_n, policy_n = n["at_check"]
     assert obs_n == policy_n + 1  # a fresh observation after the last chunk, not the one the chunk was planned from
+
+
+@pytest.mark.parametrize("floor,ok,sent", [
+    (0.085, False, 0),  # the chunk's FK puts the TCP at 0.058 m: not sent, scripted takes over
+    (0.05, True, None),
+    (0.0, True, None),  # off
+])
+def test_stage1_never_sends_a_chunk_under_its_tcp_floor(floor, ok, sent):
+    n = {"servo": 0}
+
+    class Counting(_Cell):
+        def servo(self, _t, _p):
+            n["servo"] += 1
+            return "ok"
+
+    runner = LiveCellPolicyRunner(
+        cell=Counting(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_min_tcp_z_m=floor)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.ok == ok, res.reason
+    assert ok or (res.error_kind == "timeout" and "floor" in res.reason)
+    assert sent is None or n["servo"] == sent
+
+
+@pytest.mark.parametrize("band,ok", [((0.0, 1.0), True), ((0.08, 0.16), False)])
+def test_stop_and_go_hover_check_after_every_chunk(band, ok):
+    from tests.test_stop_and_go import TimedServoCell, runner
+
+    n = {"policy": 0, "check": 0}
+
+    def keeps_moving(obs, _p):  # never pauses
+        n["policy"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        return q[None, :] + np.arange(1, 17)[:, None] * np.array([0.0004, 0, 0, 0, 0, 0]), 0.0
+
+    def check(_f, _p):
+        n["check"] += 1
+        return True, "centred"
+
+    r = runner(TimedServoCell(cam_delay_s=0.01), keeps_moving, stage1_timeout_s=3.0, stop_and_go=True,
+               stop_and_go_settle_s=0.0, stage1_handover="hover", hover_check=check, hover_tcp_z_m=band)
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert res.ok == ok, res.reason
+    if ok:
+        assert "after a chunk" in res.reason and n["policy"] == 1
+    else:
+        assert res.error_kind == "timeout" and n["check"] == 0  # TCP 0.3 m: above the band, no check

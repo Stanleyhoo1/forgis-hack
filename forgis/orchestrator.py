@@ -624,6 +624,7 @@ class LiveCellPolicyRunner:
         hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
         hover_max_tilt_deg: float = HOVER_MAX_TILT_DEG,
         hover_max_misses: int = 2,
+        stage1_min_tcp_z_m: float = 0.0,
         hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
         stop_and_go: bool = False,
         stop_and_go_steps: int = 16,
@@ -642,6 +643,9 @@ class LiveCellPolicyRunner:
         # settled hovers at hover height without the named block under cam2 before handing to scripted stage 1
         # (0: wait for the timeout). Live, run 2 settles over remembered spots, not the named block.
         self.hover_max_misses = int(hover_max_misses)
+        # learned stage 1 never sends a chunk whose FK takes the TCP under this z (0: off); it hands to scripted
+        # instead. A policy that keeps descending past the hover meets this before the tips' floor fence E-stops.
+        self.stage1_min_tcp_z_m = float(stage1_min_tcp_z_m)
         self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -1069,13 +1073,15 @@ class LiveCellPolicyRunner:
                 self.cell.servo_start()
                 servo_started = True
             hover_misses = 0
+            settled_obs: tuple[dict[str, Any], float | None, str] | None = None  # observed after the last chunk
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
                 and not self._soft_stopped.is_set()
                 and time_left()
             ):
-                obs, width_m, mode = self._observe_for_policy()
+                obs, width_m, mode = settled_obs or self._observe_for_policy()
+                settled_obs = None
                 if "protective" in mode.lower():
                     return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -1192,6 +1198,22 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
+                    if stop_on_pause and self.stage1_min_tcp_z_m > 0.0:
+                        from forgis.fk import fk as _tcp_fk
+
+                        low_z = min(float(_tcp_fk(q)[2, 3]) for q in positions)
+                        if low_z < self.stage1_min_tcp_z_m:
+                            # not sent; a clean end like the timeout's: the orchestrator lifts and runs scripted
+                            return StageResult(
+                                ok=False,
+                                reason=f"next chunk would take the TCP to z {low_z:.3f} m, under learned stage 1's "
+                                       f"{self.stage1_min_tcp_z_m:g} m floor",
+                                error_kind="timeout",
+                                min_gripper_width_m=min_width,
+                                last_gripper_width_m=last_width,
+                                steps=steps,
+                                elapsed_s=time.monotonic() - t0,
+                            )
 
                 if times:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1240,6 +1262,23 @@ class LiveCellPolicyRunner:
                             return StageResult(ok=False, reason=f"the cell ended the servo by itself: {answer}",
                                                error_kind="servo_ended", steps=steps,
                                                elapsed_s=time.monotonic() - t0)
+                    if stop_on_pause and self.stage1_handover == "hover":
+                        # The arm stands on the chunk's last target: check for the hover after every chunk, not only
+                        # after a pause (a policy that drifts through the hover band never pauses in it). The next
+                        # chunk is planned from this same observation.
+                        settled_obs = self._observe_for_policy()
+                        done, why = self._stage1_done(settled_obs[0], prompt)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        if done:
+                            return StageResult(
+                                ok=True,
+                                reason=f"hover reached after a chunk ({why})",
+                                min_gripper_width_m=min_width,
+                                last_gripper_width_m=last_width,
+                                steps=steps + 1,
+                                elapsed_s=time.monotonic() - t0,
+                            )
                 if gripper.error:
                     return StageResult(ok=False, reason=f"gripper fault: {gripper.error}", error_kind="gripper_fault",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -1257,7 +1296,9 @@ class LiveCellPolicyRunner:
                         if time.monotonic() - still_since >= self.still_hold_s:
                             # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
                             settled = self.stop_and_go and self.stage1_handover == "hover"
-                            chk = self._observe_for_policy()[0] if settled else obs
+                            if settled and settled_obs is None:
+                                settled_obs = self._observe_for_policy()
+                            chk = settled_obs[0] if settled else obs
                             done, why = self._stage1_done(chk, prompt)
                             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                                 break
