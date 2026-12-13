@@ -2111,6 +2111,7 @@ def jaws_stuck(cell, empty_ref: bytes, tag: str, runner=None, stop=None) -> int:
     inc = [int(new[y0:y1, x0:x1].sum()) for x0, y0, x1, y1 in wins]
     if max(inc) < STUCK_PX:
         print(f"   JAWS CHECK {tag}: block-coloured px appeared next to the [left, right] tip {inc} -> EMPTY")
+        LAST_EMPTY.update(jpeg=jpeg, t=time.time())  # the next cycle's empty-jaws reference (empty_reference)
         return 0
     side = -1 if inc[0] >= inc[1] else 1
     if runner is not None:  # rigidity: does it turn with the camera?
@@ -2490,12 +2491,27 @@ def rim_yaw_like(cell, theta: float) -> float:
     return min((theta, theta + math.pi), key=lambda t: abs(w3 - math.atan2(math.sin(t - yaw_now), math.cos(t - yaw_now)) - home_w3))
 
 
+LAST_EMPTY: dict = {}  # --fast: the release check's photo (check pose, jaws fully open and found EMPTY), for reuse
+
+
 def empty_reference(cell, runner, stop) -> bytes:
     pose, qv = check_pose()
-    move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="empty-ref")
-    cell.gripper_open()
-    time.sleep(0.8)
-    jpeg = cell.image("cam2")
+    jpeg = None
+    if FAST["on"] and LAST_EMPTY.get("jpeg") is not None and time.time() - LAST_EMPTY.get("t", 0.0) < 30.0:
+        # time-sink analysis (12-13): the next cycle went straight back to the same pose for the same photo (~4-5 s)
+        try:
+            tcp = cell.state()["tcp_pose"][:3]
+        except Exception:  # noqa: BLE001
+            tcp = None
+        if tcp is not None and math.dist([float(v) for v in tcp], pose) < 0.003:
+            jpeg = LAST_EMPTY["jpeg"]
+            print("   empty-jaws reference: reusing the release check's photo (same pose, jaws open and empty)")
+    LAST_EMPTY.clear()
+    if jpeg is None:
+        move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="empty-ref")
+        cell.gripper_open()
+        time.sleep(0.8)
+        jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"empty_ref_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
     global BIN_POINTS
