@@ -129,14 +129,25 @@ async function camLoop(c) {
 camLoop('cam1'); camLoop('cam2');
 
 /* ---------- motion actions: in-page two-step confirm, never modal ---------- */
+const STOP_BENCH_WARN = ' — Stop the bench / any active script first!';
+const INACTIVE_RUNNER_STATES = new Set(['idle', 'done', 'stopped', 'error']);
+function externalRunnerActive(rs) {
+  if (!rs || !rs.present || rs.stale || rs.error || !rs.data) return null;
+  const rd = rs.data;
+  const runner = rd.runner || 'external runner';
+  if (rd.active === true) return runner;
+  if (rd.active === false) return null;
+  const st = String(rd.stage ?? rd.state ?? '').trim().toLowerCase();
+  return (st && !INACTIVE_RUNNER_STATES.has(st)) ? runner : null;
+}
 const CONFIRM = {
-  go_home: 'The ARM will move to home: lift to z 0.25 m then joint move at 0.1 rad/s',
-  goto_pose: p => `The ARM will move to pose '${p}': lift to transit z then joint move at 0.1 rad/s`,
-  gripper_open: 'The GRIPPER fingers will open',
-  gripper_close: 'The GRIPPER fingers will close',
-  freedrive_on: 'The ARM will go limp (freedrive ON)',
+  go_home: 'The ARM will move to home: lift to transit z then joint move at 0.1 rad/s' + STOP_BENCH_WARN,
+  goto_pose: p => `The ARM will move to pose '${p}': lift to transit z then joint move at 0.1 rad/s` + STOP_BENCH_WARN,
+  gripper_open: 'The GRIPPER fingers will open' + STOP_BENCH_WARN,
+  gripper_close: 'The GRIPPER fingers will close' + STOP_BENCH_WARN,
+  freedrive_on: 'The ARM will go limp (freedrive ON)' + STOP_BENCH_WARN,
   freedrive_off: 'Freedrive OFF: the arm will hold position again',
-  recover: 'The ARM will recover from protective stop',
+  recover: 'The ARM will recover from protective stop' + STOP_BENCH_WARN,
 };
 let pending = null;   // {act, pose, timer}
 function cancelConfirm(why) {
@@ -166,6 +177,10 @@ function whyNot(act) {
   const mode = st.mode, moving = st.moving;
   if (!snap || !snap.allow_motion) return 'motion is disabled';
   if (snap.motion && snap.motion.busy) return 'another action is running';
+  if (act !== 'freedrive_off') {
+    const ext = externalRunnerActive(snap.run_status);
+    if (ext) return `external runner '${ext}' is active — stop the bench / any active script first`;
+  }
   if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(act)) {
     if (moving) return 'the arm is moving';
     if (mode !== 'ready') return `the arm is '${mode}', not 'ready'`;
@@ -308,30 +323,47 @@ function render(s) {
   const rs = s.run_status || {};
   if ($('run-status')) {
     if (!rs.present) {
-      $('run-status').textContent = 'no active runner';
+      $('run-status').textContent = 'Run status unknown (no runner reporting)';
       $('run-stale').classList.add('hidden');
     } else if (rs.error) {
-      $('run-status').textContent = 'status error: ' + rs.error;
+      $('run-status').textContent = 'Run status unknown (status error: ' + rs.error + ')';
+      $('run-stale').classList.remove('hidden');
+    } else if (rs.stale) {
+      $('run-status').textContent = 'Run status unknown (no runner reporting; stale ' + fmt(rs.age_s, 1) + 's)';
       $('run-stale').classList.remove('hidden');
     } else {
       const rd = rs.data || {};
       const parts = [];
       if (rd.runner) parts.push(rd.runner);
       if (rd.stage) parts.push('stage=' + rd.stage);
+      else if (rd.state) parts.push('state=' + rd.state);
       if (rd.cycle != null) parts.push('cycle=' + rd.cycle);
       if (rd.kit_progress) parts.push('kit=' + (typeof rd.kit_progress === 'string' ? rd.kit_progress : JSON.stringify(rd.kit_progress)));
       if (rd.active_block) parts.push('block=' + rd.active_block);
       if (rd.last_verdict) parts.push('verdict=' + rd.last_verdict);
       if (rs.age_s != null) parts.push('age=' + fmt(rs.age_s, 1) + 's');
       $('run-status').textContent = parts.join(' | ') || 'active';
-      $('run-stale').classList.toggle('hidden', !rs.stale);
+      $('run-stale').classList.add('hidden');
     }
   }
   const pbtn = $('run-pause');
   if (pbtn) {
-    const paused = !!(s.pause_after_cycle && s.pause_after_cycle.paused);
-    pbtn.textContent = paused ? 'Resume (clear pause)' : 'Pause after cycle';
-    pbtn.classList.toggle('active-pause', paused);
+    const pinfo = s.pause_after_cycle || {};
+    const paused = !!pinfo.paused;
+    const supported = !!pinfo.supported;
+    if (!supported && !paused) {
+      pbtn.disabled = true;
+      pbtn.textContent = 'Pause after cycle (not wired to any runner yet)';
+      pbtn.classList.remove('active-pause');
+    } else if (!supported && paused) {
+      pbtn.disabled = false;
+      pbtn.textContent = 'Clear stale pause latch';
+      pbtn.classList.add('active-pause');
+    } else {
+      pbtn.disabled = false;
+      pbtn.textContent = paused ? 'Resume (clear pause)' : 'Pause after cycle';
+      pbtn.classList.toggle('active-pause', paused);
+    }
   }
 
   for (const c of ['cam1', 'cam2']) {
@@ -341,6 +373,7 @@ function render(s) {
       (m.age_s == null ? 'no frame' : fmt(m.age_s, 1) + ' s' + src);
   }
 
+  const extActive = !!externalRunnerActive(s.run_status);
   const mp = $('motion-panel');
   mp.classList.toggle('hidden', !s.allow_motion);
   const psel = $('pose-select');
@@ -356,14 +389,14 @@ function render(s) {
       }
       if (s.poses.includes(prev)) psel.value = prev;
     }
-    psel.disabled = !(s.allow_motion && !s.motion.busy && !st.moving && mode === 'ready');
+    psel.disabled = !(s.allow_motion && !s.motion.busy && !st.moving && mode === 'ready' && !extActive);
   }
   mp.querySelectorAll('button[data-act]').forEach(b => {
     const a = b.dataset.act;
-    let ok = s.allow_motion && !s.motion.busy && !st.moving;
+    let ok = s.allow_motion && !s.motion.busy && !st.moving && !extActive;
     if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(a)) ok &&= mode === 'ready';
     if (a === 'freedrive_off') ok = s.allow_motion && mode === 'freedrive';
-    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy;
+    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy && !extActive;
     b.disabled = !ok;
   });
 

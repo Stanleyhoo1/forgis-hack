@@ -1292,7 +1292,7 @@ class TestGotoPose(unittest.TestCase):
                 self.assertEqual(code, 200)
                 j = json.loads(body)
                 self.assertFalse(j["ok"], f"bad pose {bad_pose!r} should be refused")
-                self.assertIn("unknown pose", j["error"])
+                self.assertIn("unknown or disallowed pose", j["error"])
 
             # Refused when arm is not ready
             f.fake.trigger_protective_stop()
@@ -1541,7 +1541,9 @@ class TestRunStatusAndPause(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             pl = Path(td) / "pause_after_cycle"
-            with unittest.mock.patch.object(controls, "PAUSE_LATCH", pl):
+            sp = Path(td) / "run_status.json"
+            with unittest.mock.patch.object(controls, "PAUSE_LATCH", pl), \
+                    unittest.mock.patch.object(controls, "RUN_STATUS_PATH", sp):
                 # Works even with allow_motion=False (cooperative), still needs X-Monitor header
                 f = ServerFixture(allow_motion=False)
                 try:
@@ -1549,15 +1551,55 @@ class TestRunStatusAndPause(unittest.TestCase):
                     code_no_hdr, _ = post(f.port, "/api/run/pause", {"paused": True}, monitor=False)
                     self.assertEqual(code_no_hdr, 403)
 
+                    # HIGH #1: Without a fresh runner reporting pause_supported=true, arming returns 409 Conflict
+                    code_409, body_409 = post(f.port, "/api/run/pause", {"paused": True})
+                    self.assertEqual(code_409, 409)
+                    j409 = json.loads(body_409)
+                    self.assertFalse(j409["ok"])
+                    self.assertFalse(j409["supported"])
+                    self.assertIn("pause_supported=true", j409["error"])
+                    self.assertFalse(pl.exists())
+                    self.assertFalse(f.hub.snapshot[0]["pause_after_cycle"]["supported"])
+
+                    # Stale or pause_supported:false runner also returns 409
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "stage": "STAGE2_PICK",
+                        "pause_supported": False,
+                        "updated_at": time.time(),
+                    }), encoding="utf-8")
+                    code_409b, _ = post(f.port, "/api/run/pause", {"paused": True})
+                    self.assertEqual(code_409b, 409)
+                    self.assertFalse(pl.exists())
+
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "stage": "STAGE2_PICK",
+                        "pause_supported": True,
+                        "updated_at": time.time() - 25.0,
+                    }), encoding="utf-8")
+                    code_409c, _ = post(f.port, "/api/run/pause", {"paused": True})
+                    self.assertEqual(code_409c, 409)
+                    self.assertFalse(pl.exists())
+
+                    # Fresh runner explicitly reporting pause_supported:true -> arm (200) & clear (200)
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "stage": "STAGE2_PICK",
+                        "pause_supported": True,
+                        "updated_at": time.time(),
+                    }), encoding="utf-8")
                     code, body = post(f.port, "/api/run/pause", {"paused": True})
                     self.assertEqual(code, 200)
                     j = json.loads(body)
                     self.assertTrue(j["ok"])
                     self.assertTrue(j["paused"])
+                    self.assertTrue(j["supported"])
                     self.assertTrue(pl.is_file())
                     ts = float(pl.read_text().strip())
                     self.assertGreater(ts, 0.0)
                     self.assertTrue(f.hub.snapshot[0]["pause_after_cycle"]["paused"])
+                    self.assertTrue(f.hub.snapshot[0]["pause_after_cycle"]["supported"])
 
                     code2, body2 = post(f.port, "/api/run/pause", {"paused": False})
                     self.assertEqual(code2, 200)
@@ -1568,19 +1610,351 @@ class TestRunStatusAndPause(unittest.TestCase):
                     self.assertFalse(f.hub.snapshot[0]["pause_after_cycle"]["paused"])
                     self.assertTrue(any("pause_after_cycle enabled" in e["msg"] for e in f.hub.logs.all()))
                     self.assertTrue(any("pause_after_cycle cleared" in e["msg"] for e in f.hub.logs.all()))
+
+                    # Clearing a stale pause latch (paused=false) succeeds even when no runner reports
+                    pl.write_text(f"{time.time()!r}\n", encoding="utf-8")
+                    sp.unlink(missing_ok=True)
+                    code3, body3 = post(f.port, "/api/run/pause", {"paused": False})
+                    self.assertEqual(code3, 200)
+                    self.assertTrue(json.loads(body3)["ok"])
+                    self.assertFalse(pl.exists())
                 finally:
                     f.close()
 
         # Under --fake with default (un-overridden) path, set_pause_after_cycle simulates and never touches ~/.forgis
+        fresh_supported = {"present": True, "stale": False, "error": None, "data": {"pause_supported": True}}
         with unittest.mock.patch.object(controls, "PAUSE_LATCH", controls._DEFAULT_PAUSE_LATCH), \
                 unittest.mock.patch.object(controls, "_INITIAL_PAUSE_LATCH", controls._DEFAULT_PAUSE_LATCH), \
                 unittest.mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FORGIS_PAUSE_LATCH", None)
             with unittest.mock.patch.object(Path, "write_text", side_effect=AssertionError("must not write")):
-                res = controls.set_pause_after_cycle(FakeCell(), True)
+                res_deny = controls.set_pause_after_cycle(
+                    FakeCell(), True, run_status={"present": False, "stale": False, "error": None, "data": None}
+                )
+                self.assertFalse(res_deny["ok"])
+                self.assertEqual(res_deny["status"], 409)
+                res = controls.set_pause_after_cycle(FakeCell(), True, run_status=fresh_supported)
             self.assertTrue(res["ok"])
             self.assertTrue(res["paused"])
             self.assertTrue(res["simulated"])
+            self.assertTrue(res["supported"])
+
+
+class TestSafetyReviewFixes(unittest.TestCase):
+    """Regression tests for PR #59 safety review items (#1-#5) and L1-L3."""
+
+    def test_ui_safety_labels_and_guards(self):
+        static_dir = ROOT / "forgis" / "monitor" / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        # #1: Pause button disabled by default and clearly labeled until runner opts in
+        self.assertIn('id="run-pause" disabled>Pause after cycle (not wired to any runner yet)<', html)
+        self.assertIn("Pause after cycle (not wired to any runner yet)", js)
+        # #2: Run status never misleadingly claims "no active runner"
+        self.assertIn("Run status unknown (no runner reporting)", html)
+        self.assertIn("Run status unknown (no runner reporting)", js)
+        self.assertNotIn("no active runner", html.lower())
+        self.assertNotIn("no active runner", js.lower())
+        # #3: Confirm warning tells operator to stop the bench / active script first
+        self.assertIn("Stop the bench / any active script first!", js)
+
+    def test_concurrent_runner_guard_blocks_motion_and_allows_freedrive_off(self):
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "run_status.json"
+            with unittest.mock.patch.object(controls, "RUN_STATUS_PATH", sp):
+                f = ServerFixture(allow_motion=True)
+                try:
+                    wait_reachable(f.hub)
+                    # 1. Fresh run_status with active:true refuses motion actions
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "active": True,
+                        "stage": "STAGE2_PICK",
+                        "updated_at": time.time(),
+                    }), encoding="utf-8")
+                    for body in (
+                        {"action": "go_home", "confirm": True},
+                        {"action": "goto_pose", "pose": "source_above", "confirm": True},
+                        {"action": "gripper_open", "confirm": True},
+                    ):
+                        code, resp = post(f.port, "/api/action", body)
+                        self.assertEqual(code, 200)
+                        j = json.loads(resp)
+                        self.assertFalse(j["ok"], f"{body} should be refused while runner active")
+                        self.assertIn("stop the bench / active script first", j["error"].lower())
+
+                    # 2. Fresh run_status with non-idle stage (without explicit active key) also refuses
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "stage": "STAGE3_INSPECT",
+                        "updated_at": time.time(),
+                    }), encoding="utf-8")
+                    self.assertIsNotNone(controls.precondition(f.hub, "go_home"))
+
+                    # 3. freedrive_off is STILL allowed even while an external runner is active
+                    with f.fake._lock:
+                        f.fake._mode = "freedrive"
+                    time.sleep(0.25)
+                    self.assertIsNone(controls.precondition(f.hub, "freedrive_off"))
+
+                    # 4. Restore ready mode: idle/done/stopped/error, active:false, or stale allow motion again
+                    with f.fake._lock:
+                        f.fake._mode = "ready"
+                    time.sleep(0.25)
+                    for st_obj in (
+                        {"runner": "pickrim_bench", "stage": "idle", "updated_at": time.time()},
+                        {"runner": "pickrim_bench", "stage": "DONE", "updated_at": time.time()},
+                        {"runner": "pickrim_bench", "stage": "stopped", "updated_at": time.time()},
+                        {"runner": "pickrim_bench", "stage": "error", "updated_at": time.time()},
+                        {"runner": "pickrim_bench", "active": False, "stage": "STAGE2_PICK", "updated_at": time.time()},
+                        {"runner": "pickrim_bench", "active": True, "stage": "STAGE2_PICK", "updated_at": time.time() - 25.0},
+                    ):
+                        sp.write_text(json.dumps(st_obj), encoding="utf-8")
+                        self.assertIsNone(controls.precondition(f.hub, "go_home"), st_obj)
+                finally:
+                    f.close()
+
+    def test_stop_before_action_mid_stall_returns_409_and_zero_motion(self):
+        """#4 repro: STOP arrives during a 0.4 s stall inside start_action() -> 409 & 0 move_j/move_l calls."""
+        motion_calls = []
+
+        class SpyCell(FakeCell):
+            def move_j(self, *a, **kw):
+                motion_calls.append(("move_j", a, kw))
+                return super().move_j(*a, **kw)
+
+            def move_l(self, *a, **kw):
+                motion_calls.append(("move_l", a, kw))
+                return super().move_l(*a, **kw)
+
+        f = ServerFixture(fake=SpyCell(), allow_motion=True)
+        try:
+            wait_reachable(f.hub)
+            entered_stall = threading.Event()
+            orig_add = f.hub.logs.add
+
+            def stalled_add(level, source, msg):
+                if source == "action" and "requested" in msg:
+                    entered_stall.set()
+                    time.sleep(0.4)
+                return orig_add(level, source, msg)
+
+            result = {}
+
+            def fire_action():
+                code, body = post(f.port, "/api/action",
+                                  {"action": "goto_pose", "pose": "source_above", "confirm": True})
+                result["code"] = code
+                result["body"] = json.loads(body)
+
+            with unittest.mock.patch.object(f.hub.logs, "add", side_effect=stalled_add):
+                t = threading.Thread(target=fire_action, daemon=True)
+                t.start()
+                self.assertTrue(entered_stall.wait(2.0), "start_action never reached log stall")
+                time.sleep(0.05)
+                f.hub.stop(reason="operator STOP mid-stall")
+                t.join(5.0)
+
+            self.assertEqual(result.get("code"), 409, result)
+            self.assertFalse(result["body"]["ok"])
+            self.assertIn("stopped before start", result["body"]["error"])
+            time.sleep(0.2)
+            self.assertEqual(motion_calls, [], f"zero motion allowed after STOP, got {motion_calls}")
+            self.assertFalse(f.hub._busy)
+        finally:
+            f.close()
+
+    def test_goto_pose_allowlist_excludes_low_and_non_above_poses(self):
+        """#5: valid_poses() allows only 'home' or '*_above' with FK TCP z >= transit_z (>= 0.24 m)."""
+        import forgis.cell as cell_mod
+        from forgis.monitor import controls
+
+        real_poses = json.loads(Path(cell_mod.POSES).read_text(encoding="utf-8"))
+        # Realistic low table-level joint pose with FK TCP z ~ 0.199 m (< 0.24 m)
+        low_joints = [-130.0, -84.05, 106.14, -92.54, -92.41, -21.81]
+        self.assertLess(controls._pose_fk_z_m(low_joints), controls.POSE_MIN_TCP_Z_M)
+
+        synthetic = {
+            "_about": {"note": "synthetic test poses"},
+            "home": real_poses["home"],
+            "source_above": real_poses["source_above"],
+            "bin_bottom": real_poses["source_above"],  # high joints, but name is NOT home/*_above
+            "low_above": {"joints_deg": low_joints},   # *_above name, but FK z < 0.24 m
+            "bad_above": {"joints_deg": [0.0, 1.0]},   # malformed joint count
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            pfile = Path(td) / "poses.json"
+            pfile.write_text(json.dumps(synthetic), encoding="utf-8")
+            with unittest.mock.patch.object(cell_mod, "POSES", pfile):
+                self.assertEqual(controls.valid_poses(), ("home", "source_above"))
+                f = ServerFixture(allow_motion=True)
+                try:
+                    wait_reachable(f.hub)
+                    snap_poses = f.hub.snapshot[0]["poses"]
+                    self.assertEqual(snap_poses, ["home", "source_above"])
+                    for forbidden in ("bin_bottom", "low_above", "bad_above", "_about"):
+                        code, body = post(f.port, "/api/action",
+                                          {"action": "goto_pose", "pose": forbidden, "confirm": True})
+                        self.assertEqual(code, 200)
+                        j = json.loads(body)
+                        self.assertFalse(j["ok"], f"{forbidden} must be rejected")
+                        self.assertIn("unknown or disallowed pose", j["error"])
+                finally:
+                    f.close()
+
+    def test_overlay_detect_per_frame_cache_renders_once_for_multiple_clients(self):
+        """L1: N concurrent overlay=detect clients render at most once per raw frame ETag."""
+        import forgis.monitor.overlay as ov_mod
+
+        orig_render = ov_mod.render_detect_overlay
+        render_calls = []
+
+        def spy_render(jpg):
+            render_calls.append(len(jpg))
+            time.sleep(0.05)  # widen concurrency window so simultaneous clients coalesce on render lock
+            return orig_render(jpg)
+
+        f = ServerFixture(allow_motion=False, cam_fps=5.0)
+        try:
+            # Wait for initial cam2 frame, then pause camera loop so seq stays fixed
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 3.0:
+                code, _ = req(f.port, "GET", "/api/cam/cam2.jpg?v=warmup")
+                if code == 200:
+                    break
+                time.sleep(0.05)
+            f.hub.set_cam_pause(True)
+            time.sleep(0.1)
+
+            with unittest.mock.patch.object(ov_mod, "render_detect_overlay", side_effect=spy_render):
+                results = []
+                lock = threading.Lock()
+                barrier = threading.Barrier(4)
+
+                def fetch(idx):
+                    barrier.wait(timeout=3.0)
+                    c = http_client.HTTPConnection("127.0.0.1", f.port, timeout=10)
+                    c.request("GET", f"/api/cam/cam2.jpg?v=c{idx}&overlay=detect")
+                    r = c.getresponse()
+                    data = r.read()
+                    etag = r.getheader("ETag")
+                    c.close()
+                    with lock:
+                        results.append((r.status, etag, data))
+
+                threads = [threading.Thread(target=fetch, args=(i,), daemon=True) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(5.0)
+
+                self.assertEqual(len(results), 4)
+                self.assertTrue(all(st == 200 for st, _, _ in results))
+                etags = {et for _, et, _ in results}
+                bodies = {b for _, _, b in results}
+                self.assertEqual(len(etags), 1)
+                self.assertEqual(len(bodies), 1)
+                self.assertEqual(len(render_calls), 1, f"expected 1 render for 4 clients, got {len(render_calls)}")
+
+                # 304 Not Modified must not render
+                ov_etag = next(iter(etags))
+                c304 = http_client.HTTPConnection("127.0.0.1", f.port, timeout=10)
+                c304.request("GET", "/api/cam/cam2.jpg?v=c0&overlay=detect",
+                             headers={"If-None-Match": ov_etag})
+                r304 = c304.getresponse()
+                r304.read()
+                c304.close()
+                self.assertEqual(r304.status, 304)
+                self.assertEqual(len(render_calls), 1)
+
+                # Advancing raw frame seq triggers exactly one new render across 2 viewers
+                f.hub._cam_meta["cam2"]["seq"] += 1
+                for idx in (10, 11):
+                    c = http_client.HTTPConnection("127.0.0.1", f.port, timeout=10)
+                    c.request("GET", f"/api/cam/cam2.jpg?v=c{idx}&overlay=detect")
+                    r = c.getresponse()
+                    r.read()
+                    new_etag = r.getheader("ETag")
+                    c.close()
+                    self.assertEqual(r.status, 200)
+                    self.assertNotEqual(new_etag, ov_etag)
+                self.assertEqual(len(render_calls), 2)
+        finally:
+            f.close()
+
+    def test_frame_server_fallback_is_throttled(self):
+        """L2: failing frame server throttles fallback image_cell.image() to <= once per interval."""
+        class FailingFrameClient:
+            def image(self, cam):
+                raise RuntimeError("frame server down")
+
+        cell_img_calls = []
+
+        class CountingCell(FakeCell):
+            def image(self, camera="cam1"):
+                cell_img_calls.append((camera, time.monotonic()))
+                return super().image(camera)
+
+        f = ServerFixture(
+            fake=CountingCell(),
+            allow_motion=False,
+            cam_fps=10.0,
+            frame_client=FailingFrameClient(),
+            frame_server_fallback_interval_s=2.0,
+        )
+        try:
+            # Keep cam2 active for ~0.9 s at 10 fps: without throttling this would fire ~9 cell.image() calls
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 0.9:
+                req(f.port, "GET", "/api/cam/cam2.jpg?v=throttle")
+                time.sleep(0.1)
+            cam2_calls = [t for c, t in cell_img_calls if c == "cam2"]
+            self.assertEqual(len(cam2_calls), 1,
+                             f"expected 1 throttled fallback in 0.9 s (interval=2.0 s), got {len(cam2_calls)}")
+        finally:
+            f.close()
+
+    def test_go_home_ignores_body_pose_field(self):
+        """L3: go_home ignores any untrusted pose field in the JSON body; always executes & logs 'home'."""
+        import forgis.cell as cell_mod
+
+        seen = []
+        orig_go_home = cell_mod.go_home
+
+        def spy_go_home(cell, *a, **kw):
+            seen.append((a, kw))
+            return orig_go_home(cell, *a, **kw)
+
+        f = ServerFixture(allow_motion=True)
+        try:
+            wait_reachable(f.hub)
+            with unittest.mock.patch.object(cell_mod, "go_home", side_effect=spy_go_home):
+                code, body = post(f.port, "/api/action",
+                                  {"action": "go_home", "pose": "reject_above", "confirm": True})
+                self.assertEqual(code, 200)
+                j = json.loads(body)
+                self.assertTrue(j["ok"], j)
+                self.assertEqual(j.get("pose"), "home")
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 5.0:
+                    last = (f.hub.snapshot[0].get("motion") or {}).get("last")
+                    if last and last.get("action") == "go_home":
+                        break
+                    time.sleep(0.05)
+
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][1].get("pose"), "home")
+            last = f.hub.snapshot[0]["motion"]["last"]
+            self.assertTrue(last["ok"], last)
+            self.assertEqual(last.get("pose"), "home")
+            action_msgs = [e["msg"] for e in f.hub.logs.all() if e.get("source") == "action"]
+            self.assertTrue(any("go_home(home)" in m for m in action_msgs), action_msgs)
+            self.assertFalse(any("reject_above" in m for m in action_msgs), action_msgs)
+        finally:
+            f.close()
 
 
 if __name__ == "__main__":

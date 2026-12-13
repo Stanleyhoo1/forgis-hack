@@ -44,11 +44,12 @@ class CellHub:
                  cam_fps: float = 1.0, allow_motion: bool = False,
                  deadman_s: float = 2.0, cams=CAMS,
                  log_dir=None, log_prefix="cell_monitor",
-                 frame_client=None):
+                 frame_client=None, frame_server_fallback_interval_s: float = 2.0):
         self.state_cell = state_cell
         self.image_cell = image_cell or state_cell
         self.control_cell = control_cell or state_cell
         self.frame_client = frame_client
+        self.frame_server_fallback_interval_s = float(frame_server_fallback_interval_s)
         self.logs = LogBook(log_dir=log_dir, file_prefix=log_prefix)
         self._w_cell = watch.ReachWatch("cell")
         self._w_grip_reach = watch.ReachWatch("gripper")
@@ -84,9 +85,14 @@ class CellHub:
         self._cam_lock = threading.Lock()
         self._cam_frame = {c: None for c in self.cams}     # jpeg bytes
         self._cam_meta = {c: {"last_t": None, "error": None, "seq": 0, "source": None} for c in self.cams}
-        self._fs_warn_t = {c: 0.0 for c in self.cams}
+        self._fs_warn_t = {c: None for c in self.cams}
+        self._fs_last_fallback_t = {c: None for c in self.cams}
+        self._overlay_cache_lock = threading.Lock()
+        self._overlay_render_locks = {c: threading.Lock() for c in self.cams}
+        self._overlay_cache: dict[tuple[str, str], tuple[str, bytes]] = {}
 
         self._busy_lock = threading.Lock()
+        self._action_lock = self._busy_lock
         self._busy = False
         self._last_action = None
         self._stop_seq = 0            # bumped by every STOP: ends a running action
@@ -195,11 +201,16 @@ class CellHub:
                     try:
                         data = self.frame_client.image(cam)
                         source = "frame_server"
-                    except Exception as fe:  # noqa: BLE001 - fall back cleanly to image_cell
+                    except Exception as fe:  # noqa: BLE001 - throttled fallback to image_cell (L2)
                         now_m = time.monotonic()
-                        if now_m - self._fs_warn_t[cam] >= 15.0:
+                        if self._fs_warn_t[cam] is None or (now_m - self._fs_warn_t[cam]) >= 15.0:
                             self._fs_warn_t[cam] = now_m
                             self.logs.add("warn", cam, f"frame server fallback to cell.image(): {fe}")
+                        if (self._fs_last_fallback_t[cam] is not None
+                                and (now_m - self._fs_last_fallback_t[cam]) < self.frame_server_fallback_interval_s):
+                            self._cam_meta[cam]["error"] = str(fe)
+                            continue
+                        self._fs_last_fallback_t[cam] = now_m
                         data = self.image_cell.image(cam)
                 else:
                     data = self.image_cell.image(cam)
@@ -347,6 +358,7 @@ class CellHub:
         with self._busy_lock:
             busy, last = self._busy, self._last_action
         from forgis.monitor import controls
+        run_status = controls.read_run_status()
         return to_jsonable({
             "t": time.time(),
             "reachable": unreachable is None,
@@ -364,9 +376,9 @@ class CellHub:
             "clients": self._clients,
             "motion": {"busy": busy, "last": last},
             "last_stop": self._last_stop,
-            "run_status": controls.read_run_status(),
+            "run_status": run_status,
             "pause_after_cycle": controls.read_pause_state(
-                self.control_cell, fake_paused=self._fake_pause_after_cycle
+                self.control_cell, fake_paused=self._fake_pause_after_cycle, run_status=run_status
             ),
         })
 
@@ -406,6 +418,30 @@ class CellHub:
         etag = '"%s-%s"' % (self._boot_id, meta["seq"])
         age = (time.time() - meta["last_t"]) if meta["last_t"] else None
         return self._cam_frame[cam], etag, age
+
+    def cam_poll_overlay(self, cam, viewer, overlay: str = "detect", if_none_match: str | None = None):
+        """Per-frame cached read-only overlay poll: renders AT MOST ONCE per (cam, raw_etag)."""
+        raw_data, raw_etag, age = self.cam_poll(cam, viewer)
+        if raw_data is None or raw_etag is None:
+            return None, None, None, False
+        ov_etag = (raw_etag[:-1] + f'-{overlay}"') if raw_etag.endswith('"') else f"{raw_etag}-{overlay}"
+        if if_none_match and if_none_match == ov_etag:
+            return None, ov_etag, age, True
+        cache_key = (cam, overlay)
+        with self._overlay_cache_lock:
+            cached = self._overlay_cache.get(cache_key)
+            if cached is not None and cached[0] == raw_etag:
+                return cached[1], ov_etag, age, False
+        with self._overlay_render_locks[cam]:
+            with self._overlay_cache_lock:
+                cached = self._overlay_cache.get(cache_key)
+                if cached is not None and cached[0] == raw_etag:
+                    return cached[1], ov_etag, age, False
+            from forgis.monitor.overlay import render_detect_overlay
+            rendered = render_detect_overlay(raw_data)
+            with self._overlay_cache_lock:
+                self._overlay_cache[cache_key] = (raw_etag, rendered)
+        return rendered, ov_etag, age, False
 
     def _log(self, entries):
         for level, source, msg in entries:
@@ -468,16 +504,18 @@ class CellHub:
         return controls.start_action(self, name, tab=tab, pose=pose)
 
     def set_pause_after_cycle(self, paused: bool, tab=None) -> dict:
-        """Toggle pause-after-cycle latch (safe cooperative pause, no --allow-motion required)."""
+        """Toggle pause-after-cycle latch (refuses 409 when arming without a pause_supported runner)."""
         from forgis.monitor import controls
-        res = controls.set_pause_after_cycle(self.control_cell, paused)
+        res = controls.set_pause_after_cycle(self.control_cell, paused, run_status=controls.read_run_status())
+        who = f" by tab {str(tab)[:6]}" if tab else ""
         if res.get("ok"):
             self._fake_pause_after_cycle = bool(res.get("paused"))
-            who = f" by tab {str(tab)[:6]}" if tab else ""
             state_s = "enabled" if res["paused"] else "cleared"
             sim_s = " (fake)" if res.get("simulated") else ""
             self.logs.add("info", "action", f"pause_after_cycle {state_s}{sim_s}{who}")
             self._publish()
+        elif res.get("status") == 409:
+            self.logs.add("warn", "action", f"pause_after_cycle refused{who}: {res.get('error')}")
         else:
             self.logs.add("error", "action", f"pause_after_cycle failed: {res.get('error')}")
         return res

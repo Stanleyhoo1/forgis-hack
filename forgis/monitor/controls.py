@@ -10,6 +10,7 @@ the flag, never a motion call.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -34,15 +35,63 @@ RUN_STATUS_PATH = Path(os.environ.get("FORGIS_RUN_STATUS") or _DEFAULT_RUN_STATU
 _INITIAL_RUN_STATUS = RUN_STATUS_PATH
 RUN_STATUS_STALE_S = 10.0
 
+POSE_MIN_TCP_Z_M = 0.24
+_INACTIVE_RUNNER_STATES = frozenset({"idle", "done", "stopped", "error"})
+
+
+def _min_pose_tcp_z_m() -> float:
+    try:
+        from forgis.tool import transit_tcp_z_from_floor_json
+        return max(POSE_MIN_TCP_Z_M, float(transit_tcp_z_from_floor_json(0.25)))
+    except Exception:  # noqa: BLE001
+        return POSE_MIN_TCP_Z_M
+
+
+def _pose_fk_z_m(joints_deg) -> float | None:
+    """Return TCP z (m) from FK for a 6-joint pose in degrees, NaN if malformed, or None if FK is unavailable."""
+    if not isinstance(joints_deg, (list, tuple)) or len(joints_deg) != 6:
+        return float("nan")
+    try:
+        q = [math.radians(float(v)) for v in joints_deg]
+    except (TypeError, ValueError):
+        return float("nan")
+    if not all(math.isfinite(x) for x in q):
+        return float("nan")
+    try:
+        from forgis import fk
+        if hasattr(fk, "fk"):
+            T = fk.fk(q)
+            return float(T[2, 3])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from forgis.monitor.kinematics import fk_tcp
+        return float(fk_tcp(q)[2])
+    except Exception:  # noqa: BLE001
+        return None
+
 
 def valid_poses() -> tuple[str, ...]:
-    """Named poses defined in config/poses.json (excluding metadata keys starting with '_')."""
+    """Safe high named poses from config/poses.json: only 'home' or '*_above' with FK TCP z >= transit_z (>= 0.24 m)."""
     try:
         from forgis.cell import POSES
         data = json.loads(Path(POSES).read_text(encoding="utf-8"))
-        names = tuple(k for k in data if isinstance(k, str) and not k.startswith("_")
-                      and isinstance(data[k], dict) and "joints_deg" in data[k])
-        return names or ("home",)
+        if not isinstance(data, dict):
+            return ()
+        min_z = _min_pose_tcp_z_m()
+        names: list[str] = []
+        for k, entry in data.items():
+            if not isinstance(k, str) or k.startswith("_"):
+                continue
+            if not (k == "home" or k.endswith("_above")):
+                continue
+            if not isinstance(entry, dict) or "joints_deg" not in entry:
+                continue
+            fk_z = _pose_fk_z_m(entry["joints_deg"])
+            if fk_z is not None and (not math.isfinite(fk_z) or fk_z < min_z):
+                continue
+            names.append(k)
+        return tuple(names)
     except Exception:  # noqa: BLE001
         return ("home",)
 
@@ -95,39 +144,84 @@ def read_run_status() -> dict:
     }
 
 
-def read_pause_state(control_cell=None, fake_paused: bool = False) -> dict:
-    """Return current pause-after-cycle latch state."""
+def runner_supports_pause(run_status: dict | None = None) -> bool:
+    """True only when a fresh run_status.json explicitly declares pause_supported: true."""
+    rs = read_run_status() if run_status is None else run_status
+    if not rs or not rs.get("present") or rs.get("stale") or rs.get("error"):
+        return False
+    data = rs.get("data")
+    return isinstance(data, dict) and data.get("pause_supported") is True
+
+
+def active_runner_reason(run_status: dict | None = None) -> str | None:
+    """Return refusal reason if a fresh run_status.json reports an active external runner, else None."""
+    rs = read_run_status() if run_status is None else run_status
+    if not rs or not rs.get("present") or rs.get("stale") or rs.get("error"):
+        return None
+    data = rs.get("data")
+    if not isinstance(data, dict):
+        return None
+    runner = str(data.get("runner") or "external runner")
+    active_flag = data.get("active")
+    stage_raw = data.get("stage") if data.get("stage") is not None else data.get("state")
+    stage_s = str(stage_raw).strip().lower() if stage_raw is not None else ""
+    if active_flag is True:
+        detail = f" (stage={stage_raw})" if stage_s else ""
+        return f"external runner {runner!r} is active{detail}: stop the bench / active script first"
+    if active_flag is False:
+        return None
+    if stage_s and stage_s not in _INACTIVE_RUNNER_STATES:
+        return f"external runner {runner!r} is active (stage={stage_raw}): stop the bench / active script first"
+    return None
+
+
+def read_pause_state(control_cell=None, fake_paused: bool = False, run_status: dict | None = None) -> dict:
+    """Return current pause-after-cycle latch state plus whether an active runner supports it."""
+    supported = runner_supports_pause(run_status)
     p, overridden = _pause_latch_path()
     if getattr(control_cell, "is_fake", False) and not overridden:
-        return {"paused": bool(fake_paused), "since": None, "simulated": True}
+        return {"paused": bool(fake_paused), "since": None, "simulated": True, "supported": supported}
     try:
         if not p.is_file():
-            return {"paused": False, "since": None, "simulated": False}
+            return {"paused": False, "since": None, "simulated": False, "supported": supported}
         text = p.read_text(encoding="utf-8").strip()
         try:
             since = float(text)
         except ValueError:
             since = float(p.stat().st_mtime)
-        return {"paused": True, "since": since, "simulated": False}
+        return {"paused": True, "since": since, "simulated": False, "supported": supported}
     except OSError as e:
-        return {"paused": False, "since": None, "simulated": False, "error": str(e)}
+        return {"paused": False, "since": None, "simulated": False, "supported": supported, "error": str(e)}
 
 
-def set_pause_after_cycle(control_cell, paused: bool) -> dict:
-    """Create or remove the pause-after-cycle latch file (never touches real ~/.forgis under --fake)."""
+def set_pause_after_cycle(control_cell, paused: bool, run_status: dict | None = None) -> dict:
+    """Create or remove the pause-after-cycle latch file.
+
+    Refuses with status=409 when paused=True and no fresh runner reports pause_supported=true
+    (never arms a no-op pause); clearing a stale latch (paused=False) is always allowed.
+    """
     want = bool(paused)
+    supported = runner_supports_pause(run_status)
+    if want and not supported:
+        return {
+            "ok": False,
+            "status": 409,
+            "paused": False,
+            "supported": False,
+            "error": "no runner reporting pause_supported=true",
+        }
     p, overridden = _pause_latch_path()
     if getattr(control_cell, "is_fake", False) and not overridden:
-        return {"ok": True, "paused": want, "simulated": True}
+        return {"ok": True, "paused": want, "simulated": True, "supported": supported}
     try:
         if want:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f"{time.time()!r}\n", encoding="utf-8")
         else:
             p.unlink(missing_ok=True)
-        return {"ok": True, "paused": want, "simulated": False}
+        return {"ok": True, "paused": want, "simulated": False, "supported": supported}
     except OSError as e:
-        return {"ok": False, "paused": not want, "error": str(e)}
+        return {"ok": False, "paused": not want, "supported": supported, "error": str(e)}
 
 
 class StopPressed(RuntimeError):
@@ -227,6 +321,9 @@ def precondition(hub, name: str):
             return "the cell is unreachable: " + str(snap.get("unreachable_reason"))
         if (snap.get("staleness") or {}).get("stale"):
             return "the cell's state is stale"
+        ext = active_runner_reason()
+        if ext is not None:
+            return ext
     st = snap.get("state") or {}
     mode, moving = st.get("mode"), st.get("moving")
     if name in ("go_home", "goto_pose", "gripper_open", "gripper_close", "freedrive_on"):
@@ -251,46 +348,73 @@ def _log(hub, level, msg):
 
 
 def start_action(hub, name: str, tab=None, pose: str | None = None) -> dict:
-    label = f"{name}({pose})" if name == "goto_pose" and pose else name
+    # Capture _stop_seq FIRST THING before any log write, pose lookup, or precondition check so a STOP
+    # arriving while start_action() is still running (e.g. stalled log write) ALWAYS aborts before motion!
+    seq = hub._stop_seq
+    # L3: go_home ignores any untrusted pose field in the JSON body; non-pose actions carry pose=None.
+    if name == "go_home":
+        eff_pose: str | None = "home"
+        label = "go_home(home)"
+    elif name == "goto_pose":
+        eff_pose = pose
+        label = f"goto_pose({pose})" if pose else "goto_pose"
+    else:
+        eff_pose = None
+        label = name
     who = f" by tab {str(tab)[:6]}" if tab else ""
     _log(hub, "info", f"{label} requested{who}")
-    def refused(why):
+
+    def refused(why, status=None):
         _log(hub, "warn", f"{label} refused{who}: {why}")
-        return {"ok": False, "error": why}
+        res = {"ok": False, "error": why}
+        if status is not None:
+            res["status"] = status
+        return res
+
+    if hub._stop_seq != seq:
+        return refused("stopped before start", status=409)
     if not hub.allow_motion:
         return refused("motion disabled (no --allow-motion)")
     if name not in ACTIONS:
         return refused(f"unknown action {name!r}")
     if name == "goto_pose":
         poses = valid_poses()
-        if not isinstance(pose, str) or pose not in poses:
-            return refused(f"unknown pose {pose!r}; valid: {', '.join(poses)}")
+        if not isinstance(eff_pose, str) or eff_pose not in poses:
+            return refused(f"unknown or disallowed pose {eff_pose!r}; valid: {', '.join(poses)}")
     why = precondition(hub, name)
     if why:
         return refused(why)
-    with hub._busy_lock:
-        if hub._busy:
-            return refused("another action is running")
-        hub._busy = True
-    seq = hub._stop_seq  # a STOP from now on ends this action
-    threading.Thread(target=_run, args=(hub, name, seq, pose), daemon=True).start()
+    lock = getattr(hub, "_action_lock", hub._busy_lock)
+    refuse_why, refuse_status = None, None
+    with lock:
+        if hub._stop_seq != seq:
+            refuse_why, refuse_status = "stopped before start", 409
+        elif hub._busy:
+            refuse_why = "another action is running"
+        else:
+            hub._busy = True
+    if refuse_why is not None:
+        return refused(refuse_why, status=refuse_status)
+    threading.Thread(target=_run, args=(hub, name, seq, eff_pose), daemon=True).start()
     _log(hub, "info", f"{label} started")
     out = {"ok": True, "started": name}
-    if name == "goto_pose":
-        out["pose"] = pose
+    if name in ("go_home", "goto_pose"):
+        out["pose"] = eff_pose
     return out
 
 
 def _run(hub, name, seq, pose=None):
     ok, out, err = True, None, None
-    label = f"{name}({pose})" if name == "goto_pose" and pose else name
+    label = f"{name}({pose})" if name in ("go_home", "goto_pose") and pose else name
     cell = _StopGuard(hub.control_cell, hub, seq)
     hub._running_action = label
     hub._action_start = time.monotonic()
     try:
+        if hub._stop_seq != seq:
+            raise StopPressed("stopped before start")
         if name == "go_home":
             from forgis.cell import go_home
-            out = go_home(cell, verbose=False,
+            out = go_home(cell, pose="home", verbose=False,
                           should_stop=lambda: hub._stop_seq != seq)
         elif name == "goto_pose":
             from forgis.cell import go_home
@@ -313,12 +437,13 @@ def _run(hub, name, seq, pose=None):
         _log(hub, "info", f"{label} result: {out}")
     else:
         _log(hub, "error", f"{label} failed: {err}")
-    with hub._busy_lock:
+    lock = getattr(hub, "_action_lock", hub._busy_lock)
+    with lock:
         hub._busy = False
         last = {"action": name, "ok": ok,
                 "result": to_jsonable(out), "error": err,
                 "t": time.time()}
-        if pose is not None:
+        if name in ("go_home", "goto_pose") and pose is not None:
             last["pose"] = pose
         hub._last_action = last
     hub._publish()
