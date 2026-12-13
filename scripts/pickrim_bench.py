@@ -140,7 +140,7 @@ def which_side_up(jpeg: bytes) -> str:
         b = defect.find_block(img)
         if b is None:
             return "no block found near the centre (look at the photo)"
-        face, conf = defect.load_model(REPO / "data" / "inspector" / "model.json").face(b.color, defect.face_features(img, b))
+        face, conf = defect.load_model().face(b.color, defect.face_features(img, b))
         return f"{b.color}, {face.upper()} side up ({conf:.2f})"
     except Exception as e:  # the photo is what counts
         return f"(face check failed: {type(e).__name__})"
@@ -2208,7 +2208,7 @@ def inspect_part(part: dict) -> dict:
     OUT.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(OUT / f"inspect_{time.strftime('%H%M%S')}.jpg"), crop)
     d = _main_defect()
-    model = d.load_model(REPO / "data" / "inspector" / "model.json")
+    model = d.load_model()  # FORGIS_DEFECT_MODEL (--inspector-model) or the team's data/inspector/model.json
     blk = None
     if part.get("sam"):  # hand it FastSAM's outline: its colour-threshold finder misses lit black blocks (live 04:37)
         cm = (m[y0:y0 + ch, x0:x0 + cw] > 0).astype(np.uint8) * 255
@@ -2786,6 +2786,10 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
+    ap.add_argument("--inspector-model", default=None, help="kit / capture: forgis.defect model file. Default "
+                    "data/inspector/model_live.json if it exists (refit 2026-12-13 with Yubo's capture-mode shots, framed as "
+                    "the bench's hover frames blocks: today's falsely rejected good blocks pass, the caught defects still "
+                    "caught), else the team's data/inspector/model.json. '' = the team's")
     ap.add_argument("--kit-margin", type=float, default=1.0, help="kit mode: KIT only with every inspector score "
                     "under this x tau, else a second look; still borderline -> REJECT. Default 1.0 = the inspector's own "
                     "line (0.85 rejected a good blue, 07:40)")
@@ -2824,6 +2828,13 @@ def main() -> int:
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
+    im = args.inspector_model
+    if im is None:
+        live = REPO / "data" / "inspector" / "model_live.json"
+        im = str(live) if live.exists() else ""
+    if im:
+        os.environ["FORGIS_DEFECT_MODEL"] = im  # forgis.defect reads it on (re)load
+        print(f"inspector model: {im}")
     global SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N
     SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N = float(args.squeeze_short), float(args.grip_force_short)
     if args.grasp_lower is not None:
