@@ -956,6 +956,8 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
 
 
 DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once nothing can go into a box)
+SURVEY_EXTRA_AIR_M = 0.003  # the survey's pickable verdict keeps this much more air than the grasp itself
+SKIPPED: list = []   # this cycle: blocks the close-up found ungrippable (walls/neighbours): not candidates, nudgeable
 OPEN_METAL_FRAC = 0.008  # silver (V > 150, S < 70) inside a blue/black block's outline from the bin-wide view:
                          # open side up 3.9-6.6 %, closed 0 % (02:56 photo); beige is pale itself: no hint
 
@@ -999,12 +1001,22 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         if not (sb.x_min < x < sb.x_max and sb.y_min < y < sb.y_max):
             p["why"] = "outside"
             continue
+        if any(math.dist((x, y), d) < 0.02 for d in SKIPPED):
+            p["why"], p["by"] = "blocked", "walls"
+            print(f"   {p['colour']} ({x:.3f}, {y:.3f}): ungrippable up close earlier this cycle")
+            continue
         tag = f"{p['colour']} ({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
         if not p["single"]:
             p["why"] = "merged"
             print(f"   {tag}: not one block's size (lying on/in another?)")
             continue
-        ev = evaluate_part(runner, p, p["colour"], w3, yaw, others_than(p["pts"]))
+        # 3 mm of extra air in the survey: a block that clears the walls only by a hair here gets refused at the
+        # close-up (1 mm elsewhere, live 04:48) - call it blocked now and nudge it into the clear instead
+        runner.finger_pad_margin_m += SURVEY_EXTRA_AIR_M
+        try:
+            ev = evaluate_part(runner, p, p["colour"], w3, yaw, others_than(p["pts"]))
+        finally:
+            runner.finger_pad_margin_m -= SURVEY_EXTRA_AIR_M
         if ev is None:
             p["why"] = "blocked"
             by = "neighbours" if evaluate_part(runner, p, p["colour"], w3, yaw, None) is not None else "walls"
@@ -1684,7 +1696,14 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     q_now = np.asarray(st["position"], float)
     R_now = rot(st["tcp_pose"][3:7])
     yaw_now = math.atan2(R_now[1, 0], R_now[0, 0])
-    ev = evaluate_part(runner, part, colour, float(q_now[5]), yaw_now, others_than(part["pts"]), verbose=True)
+    others = others_than(part["pts"])
+    if part.get("survey_pts") is not None and len(part["survey_pts"]) and len(others):
+        # the block's own footprint in the bin-wide photo isn't quite where the close-up puts it: without this its own
+        # pixels count as a neighbour right at its fingers (live 04:48: 'pickable' in the survey, refused up close)
+        sp = np.asarray(part["survey_pts"])[::3]
+        d = np.min(np.hypot(others[:, None, 0] - sp[None, :, 0], others[:, None, 1] - sp[None, :, 1]), axis=1)
+        others = others[d > 0.008]
+    ev = evaluate_part(runner, part, colour, float(q_now[5]), yaw_now, others, verbose=True)
     best, grasp_w, side = (ev[2], ev[1], ev[0]) if ev else (None, runner.grasp_width_mm_for_color(colour), "")
     preopen = runner.preopen_actual_mm(colour)
     grasp_z = runner.safe_grasp_z_m(x, y, width_mm=grasp_w) - GRASP_LOWER_M
@@ -1957,11 +1976,13 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
     print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover and inspect")
     hover_over(cell, runner, stop, cand["c"], colour)
     part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+    part["survey_pts"] = cand.get("pts")
     res = inspect_part(part)
     route = decide(res, colour)
     if route == "UNKNOWN":  # one more look
         time.sleep(0.5)
         part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+        part["survey_pts"] = cand.get("pts")
         res = inspect_part(part)
         route = decide(res, colour)
     print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
@@ -2001,7 +2022,10 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
     GRIP = args.grip
     empty_ref = empty_reference(cell, runner, stop)
     route, tcp_over_underside, ref, colour = None, None, None, args.colour
-    for attempt in (1, 2):
+    SKIPPED.clear()
+    grip_tries = 0
+    for attempt in range(1, 7):
+        part = None
         ranked, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
         if not ranked:
             print(f"   no pickable {args.colour} block")
@@ -2022,7 +2046,14 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             break
         except RuntimeError as e:
             print(f"   pick try {attempt} failed: {e}")
-            if attempt == 2 or "clears the walls" in str(e) or "descent stopped" in str(e):
+            if "descent stopped" in str(e) or attempt == 6:
+                return False
+            if "clears the walls" in str(e) and part is not None:  # this block can't be gripped here: the next one
+                SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
+                print("   setting this block aside for this cycle: the next candidate (or a nudge)")
+                continue
+            grip_tries += 1
+            if grip_tries >= 2:
                 return False
             if args.grip == "auto" and LAST_SIDE:
                 GRIP = "long" if LAST_SIDE == "short" else "short"
