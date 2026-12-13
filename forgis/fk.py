@@ -22,7 +22,10 @@ Check: `python -m forgis.fk --check-samples` (FK against the controller's own tc
      source bin's floor over the bin): the closed fingertips' ends, the ring the open fingertips can reach, the
      plate the aluminium finger blocks (and the 2F-140's fingers) sweep along the closing direction, the gripper
      body, the elbow and wrist joints and the wrist camera, each with its own margin (FLOOR CLEARANCES below);
-  5. the TCP inside the workspace box (WORKSPACE_*).
+  5. the TCP inside the workspace box (WORKSPACE_*);
+  6. only with keep_out=True (default KEEP_OUT_ENABLED, env FORGIS_FENCE_KEEP_OUT=1; off for now): no part of the
+     arm (upper arm and forearm capsules, wrist spheres, camera, tool) inside a KEEP_OUT_BOXES box (cam1 and the
+     loose stack it stands on, next to the base).
 No table plane in config/floor.json -> every batch is refused: the table gets moved, so no height is a safe default.
 """
 
@@ -31,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -120,6 +124,23 @@ PLANE_Z_RANGE_M = (-0.20, 0.30)  # plausible plane height at the robot's base
 WORKSPACE_X_M = (-0.80, 0.45)
 WORKSPACE_Y_M = (0.25, 1.05)    # y >= 0.25: keeps the tool off the robot's own base and in front of it
 WORKSPACE_Z_MAX_M = 0.80
+
+# KEEP-OUT (check 6). Boxes: base frame, m, (x, y, z) ranges, 3 cm margin already inside; from Yubo's phone scan
+# registered to the base frame, 2026-12-13 (cam1's lens at about (0.295, 0.102, 0.413), looking +y, 25 deg down).
+KEEP_OUT_ENABLED = os.environ.get("FORGIS_FENCE_KEEP_OUT", "") == "1"
+KEEP_OUT_BOXES = (
+    ("cam1 + bucket", ((0.19, 0.41), (-0.08, 0.15), (0.22, 0.475))),
+    ("stack", ((0.17, 0.55), (-0.29, 0.13), (-0.02, 0.30))),
+)
+# (name, link frame, end a, end b (in that frame), radius): fitted to ur_description's ur10e collision meshes (the
+# UR12e's links), whose axis is offset along the joint axis from the frames' origins; mesh-tight radius 0.111 / 0.076.
+ARM_CAPSULES = (
+    ("upper arm", "upper_arm", (0.0, 0.0, 0.175), (-0.6122, 0.0, 0.175), 0.115),
+    ("forearm", "forearm", (0.0, 0.0, 0.051), (-0.5713, 0.0, 0.051), 0.085),
+)
+WRIST_KEEP_OUT_RADIUS_M = (0.085, 0.085, 0.070)  # wrist 1 / 2 / 3 housings round their frames' origins (mesh: 0.082,
+#                                                  0.081, 0.067)
+TOOL_KEEP_OUT_RADIUS_M = FINGER_BLOCK_REACH_M     # flange to fingertips, with the fingers fully open
 
 NO_FLOOR_REASON = "no config/floor.json table plane: run scripts/board_plane.py table"
 
@@ -440,9 +461,59 @@ def _in_box(xy, box) -> bool:
     return box is None or (box[0][0] <= xy[0] <= box[0][1] and box[1][0] <= xy[1] <= box[1][1])
 
 
-def evaluate(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floor=None) -> dict[str, Any]:
+def _segment_box_dist(a: np.ndarray, b: np.ndarray, box) -> float:
+    """Shortest distance between segment a-b and an axis-aligned box (0 inside)."""
+    return float(_segment_box_dists(np.asarray(a, float)[None], np.asarray(b, float)[None],
+                                    np.array([[r[0] for r in box]]), np.array([[r[1] for r in box]]))[0])
+
+
+def _segment_box_dists(a: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Row-wise distance between segments a-b and boxes lo-hi, all (n, 3). Point-box distance is convex along a
+    segment, so a ternary search finds its minimum (30 rounds: within (2/3)^30 of the length, ~3 um at 0.6 m)."""
+    d = b - a
+
+    def dist(t):
+        p = a + t[:, None] * d
+        return np.linalg.norm(np.maximum(np.maximum(lo - p, p - hi), 0.0), axis=1)
+
+    t0, t1 = np.zeros(len(a)), np.ones(len(a))
+    for _ in range(30):
+        m1, m2 = t0 + (t1 - t0) / 3, t1 - (t1 - t0) / 3
+        left = dist(m1) <= dist(m2)
+        t1 = np.where(left, m2, t1)
+        t0 = np.where(left, t0, m1)
+    return np.minimum.reduce([dist(np.zeros(len(a))), dist(np.ones(len(a))), dist((t0 + t1) / 2)])
+
+
+def keep_out_parts(f: dict[str, np.ndarray]):
+    """(name, end a, end b, radius) for every arm part checked against KEEP_OUT_BOXES (a sphere has a == b)."""
+    parts = []
+    for name, frame, pa, pb, r in ARM_CAPSULES:
+        T = f[frame]
+        parts.append((name, T[:3, :3] @ np.asarray(pa) + T[:3, 3], T[:3, :3] @ np.asarray(pb) + T[:3, 3], r))
+    for frame, r in zip(("wrist_1", "wrist_2", "wrist_3"), WRIST_KEEP_OUT_RADIUS_M):
+        c = f[frame][:3, 3]
+        parts.append((frame.replace("_", " "), c, c, r))
+    c = f["camera"][:3, 3]
+    parts.append(("camera", c, c, CAMERA_RADIUS_M))
+    parts.append(("tool", f["tool0"][:3, 3], f["fingertips"][:3, 3], TOOL_KEEP_OUT_RADIUS_M))
+    return parts
+
+
+def keep_out_clearance(f: dict[str, np.ndarray]) -> list[tuple[float, str, str]]:
+    """(gap m (< 0: inside), part, box) for every part and box."""
+    pairs = [(part, box) for part in keep_out_parts(f) for box in KEEP_OUT_BOXES]
+    gaps = _segment_box_dists(np.array([p[1] for p, _ in pairs]), np.array([p[2] for p, _ in pairs]),
+                              np.array([[r[0] for r in b[1]] for _, b in pairs]),
+                              np.array([[r[1] for r in b[1]] for _, b in pairs]))
+    return [(float(g) - p[3], p[0], b[0]) for g, (p, b) in zip(gaps, pairs)]
+
+
+def evaluate(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floor=None,
+             keep_out: bool | None = None) -> dict[str, Any]:
     """Every check on every row: {'violations': [str, ...], 'rows': [per-row dict], 'max_speed_rad_s': float}.
     Raises FenceError for a batch or a configuration it can't evaluate at all."""
+    keep_out = KEEP_OUT_ENABLED if keep_out is None else bool(keep_out)
     fl = load_floor(floor)
     q = _rows(positions)
     n = len(q)
@@ -503,20 +574,27 @@ def evaluate(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floo
                               f"{WORKSPACE_Y_M[1]:+.2f} m")
         if z > WORKSPACE_Z_MAX_M:
             violations.append(f"row {i}: TCP z {z:.3f} m above the workspace ceiling {WORKSPACE_Z_MAX_M} m")
+        if keep_out:
+            gaps = keep_out_clearance(f)
+            info["keep_out"] = min(gaps)
+            for gap, part, box in gaps:
+                if gap < 0:
+                    violations.append(f"row {i}: {part} {-gap * 1000:.0f} mm inside the {box} keep-out box")
         rows.append(info)
     return {"violations": violations, "rows": rows, "max_speed_rad_s": max_speed, "spacing_s": sp.tolist()}
 
 
-def check_batch(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floor=None) -> tuple[bool, str]:
+def check_batch(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floor=None,
+                keep_out: bool | None = None) -> tuple[bool, str]:
     """Safety fence for one servo batch. positions: N rows of 6 joint targets (rad), in order, the first one `dt`
     after `current` (or use `times`: each row's time in seconds). current: the measured joint position (optional,
     checks the first step too). With `current`, `times` must count from when `current` was measured, not from now:
     PR #2's servo times are from now, its obs['position'] is `elapsed` older, so pass t + elapsed (else the first
     step's time is understated by the observation + inference latency and safe batches are refused). floor:
     config/floor.json (default), another path or a loaded dict. Returns (True, summary) or (False, the first
-    violation); never raises (an error is a refusal)."""
+    violation); never raises (an error is a refusal). keep_out: check 6 (default KEEP_OUT_ENABLED)."""
     try:
-        res = evaluate(positions, current=current, dt=dt, times=times, floor=floor)
+        res = evaluate(positions, current=current, dt=dt, times=times, floor=floor, keep_out=keep_out)
     except FenceError as exc:
         return False, str(exc)
     except Exception as exc:  # anything unexpected refuses the batch rather than reach the servo loop
