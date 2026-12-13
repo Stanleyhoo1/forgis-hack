@@ -1695,8 +1695,7 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
         return False
     photo_landing(cell, runner, stop, "pickrim_result")
-    print("  ", runner._move_pose("staging_above", stop_event=stop))
-    return True
+    return True  # stays over the bin: the next cycle starts there (no trip to the old staging pad)
 
 
 def main() -> int:
