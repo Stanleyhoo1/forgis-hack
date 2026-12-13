@@ -73,7 +73,7 @@ def stop(control_cell) -> dict:
             results[key] = f"error: {e}"
     try:
         STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
-        STOP_LATCH.write_text(f"{time.time():.3f}\n")
+        STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
     except OSError as e:
         results["latch"] = f"error: {e}"
     return results
