@@ -155,6 +155,7 @@ class InspectionVerdict:
     anomaly_threshold: float | None = None
     outline_ok: bool = True
     explanation: str = ""  # Cosmos Reason UI explanation (does not override verdict unless cosmos_has_vote)
+    block_center_px: tuple[float, float] | None = None  # Full-frame pixel centroid (u, v) of inspected block when known (R3)
 
     def normalized_color(self) -> str | None:
         if not self.color:

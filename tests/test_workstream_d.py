@@ -3575,6 +3575,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             "wall_clearance",
             "tilted_hover",
             "hover_target_mismatch",
+            "cam2_unavailable",
         }
         self.assertEqual(set(RECOVERABLE_STAGE2_ERRORS), expected_recoverable)
         for kind in sorted(expected_recoverable):
@@ -3622,8 +3623,14 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 self.assertGreaterEqual(lift_calls, 1)
                 self.assertEqual(snap["kit"]["placed"]["blue"], 5)
                 self.assertEqual(len(snap["kit"]["history"]), 6)
-                self.assertIs(snap["kit"]["history"][0]["grasp_ok"], False)
-                self.assertIs(snap["kit"]["history"][0]["placed_ok"], False)
+                if kind in ("hover_target_mismatch", "cam2_unavailable"):
+                    self.assertIsNone(snap["kit"]["history"][0]["grasp_ok"])
+                    self.assertEqual(snap["kit"]["missed_grasps"], 0)
+                    if kind == "cam2_unavailable":
+                        self.assertEqual(snap["kit"]["skipped"], 1)
+                else:
+                    self.assertIs(snap["kit"]["history"][0]["grasp_ok"], False)
+                    self.assertIs(snap["kit"]["history"][0]["placed_ok"], False)
                 self.assertTrue(any(rec["kind"] == kind for rec in snap["recovery_log"]))
 
         # 2. Repeated recoverable failures > max_grasp_retries cleanly halt in Stage.ERROR (no infinite loop!).
@@ -7647,6 +7654,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 self.q = q_sa.copy()
                 self.tcp = list(tcp_sa)
                 self.width = gc.reading_m_for_actual_mm(60.5)
+                self.wide_opened = False
 
             def state(self) -> dict:
                 return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
@@ -7659,11 +7667,17 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 # Gripper refuses to close -> stays at preopen width!
                 return {"width": self.width}
 
+            def gripper_open(self) -> dict:
+                self.wide_opened = True
+                self.width = 0.138
+                return {"width": self.width}
+
             def gripper_state(self) -> dict:
                 return {"width": self.width}
 
             def image(self, _cam: str) -> bytes:
-                return held_jpg
+                # Up at transit height after gripper failed to close: jaws are empty (safe to reopen wide per R2!)
+                return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)
 
             def stop(self) -> str:
                 return "stopped"
@@ -7679,6 +7693,8 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertFalse(res_so.ok)
         self.assertEqual(res_so.error_kind, "missed_grasp")
         self.assertIn("stuck open", res_so.reason)
+        self.assertTrue(c_so.wide_opened, "R2: confirmed-empty stuck_open MUST reopen WIDE at transit height!")
+        self.assertGreaterEqual(c_so.width, 0.105)
 
     def test_151_dual_axis_short_to_long_and_30deg_widened_preopen_with_fail_closed_corner(self) -> None:
         fc, gc, poses = self._real_configs()
@@ -8266,21 +8282,28 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertEqual(st_smt, "empty", rsn_smt)
 
         img_shadow_wall = np.full((480, 640, 3), 145, dtype=np.uint8)
+        # Out-of-focus shadowed dark bin wall covering ~20% of SLOT_CORE (matches real 013002 frac=0.21 < 0.22,
+        # soft background edge so grad_ncc stays well below real held-block template match >= 0.45)
+        cv2.fillPoly(
+            img_shadow_wall,
+            [np.array([[284, 234], [356, 241], [356, 255], [284, 249]], dtype=np.int32)],
+            (22, 22, 24),
+        )
+        img_shadow_wall = cv2.GaussianBlur(img_shadow_wall, (9, 9), 0)
         cv2.rectangle(img_shadow_wall, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
         cv2.rectangle(img_shadow_wall, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
-        # Shadowed dark bin wall covering ~20% of SLOT_CORE (matches real 013002 frac=0.21 < 0.22 occupied, < 0.45 black cutoff)
-        cv2.rectangle(img_shadow_wall, (288, 240), (350, 250), (22, 22, 24), -1)
         shad_wall_jpg = cv2.imencode(".jpg", img_shadow_wall, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
         st_sw, rsn_sw = classify_held_block_cam2(ref_blk, shad_wall_jpg, "black", stage="after_lift")
         self.assertEqual(st_sw, "empty", rsn_sw)
 
-        # Heavy unmatched blue mass (frac ~ 0.38 >= 0.30, muted saturation s_med ~ 95 < 110 so cur.occupied=False) -> "uncertain"
+        # Heavy unmatched blue mass (frac ~ 0.38 >= 0.30, muted blue saturation s_med ~ 107 in [105, 110) so
+        # cur.occupied=False while above grey bin-floor S=53..56 gate (4)) -> "uncertain"
         img_heavy_unmatched = np.full((480, 640, 3), 145, dtype=np.uint8)
         cv2.rectangle(img_heavy_unmatched, (int(0.35 * 640), int(0.49 * 480)), (int(0.44 * 640), int(0.64 * 480)), (170, 90, 235), -1)
         cv2.rectangle(img_heavy_unmatched, (int(0.56 * 640), int(0.49 * 480)), (int(0.65 * 640), int(0.64 * 480)), (170, 90, 235), -1)
-        cv2.rectangle(img_heavy_unmatched, (295, 245), (343, 285), (185, 130, 110), -1)
+        cv2.rectangle(img_heavy_unmatched, (295, 245), (343, 285), (188, 126, 110), -1)
         for ry in range(250, 282, 6):
-            cv2.line(img_heavy_unmatched, (297, ry), (341, ry), (140, 95, 80), 2)
+            cv2.line(img_heavy_unmatched, (297, ry), (341, ry), (150, 99, 87), 2)
         heavy_um_jpg = cv2.imencode(".jpg", img_heavy_unmatched, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
         st_hum, rsn_hum = classify_held_block_cam2(full_blue, heavy_um_jpg, "blue", stage="after_lift")
         self.assertEqual(st_hum, "uncertain", rsn_hum)
@@ -8747,16 +8770,15 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 self.assertTrue(res_bs.ok, res_bs.reason)
                 # 1. Narrowed <= 85 mm FIRST before any horizontal centering or descent!
                 self.assertTrue(c_bs.shake_events and c_bs.shake_events[0].startswith("grip:"), c_bs.shake_events[:4])
-                # 2. ZERO 140 mm gripper_open() during inside-box shake or while hooked!
-                #    #221 #4: over reject_above (Small Box 7, 108 mm) NEVER reopen to 140 mm (keeps <=85 mm / 67 mm
-                #    actual and does NOT overwrite pose ref); over kit_above reopens wide cleanly UP and caches wide ref!
+                # 2. ZERO 140 mm gripper_open() during inside-box shake OR after shake over BOTH kit_above AND reject_above
+                #    ((7): both destination boxes are 108 mm Small Box 7 — NEVER open 140 mm at 0.297 m over either box!).
                 self.assertEqual(c_bs.opens_during_shake, 0, f"{pose_name} MUST NOT open 140 mm during box shake!")
-                if dec == RouteDecision.REJECT:
-                    self.assertEqual(c_bs.post_clear_wide_opens, 0, "reject_above MUST NEVER open 140 mm after box shake (#221 #4)!")
-                    self.assertLess(c_bs.width, 0.105)
-                else:
-                    self.assertEqual(c_bs.post_clear_wide_opens, 1, f"{pose_name} should reopen wide cleanly UP after cleared!")
-                    self.assertGreaterEqual(c_bs.width, 0.105)
+                self.assertEqual(
+                    c_bs.post_clear_wide_opens,
+                    0,
+                    f"(7) {pose_name} MUST NEVER open 140 mm after box shake over 108 mm destination box!",
+                )
+                self.assertLess(c_bs.width, 0.105)
                 self.assertTrue(c_bs.shake_grip_cmds_m)
                 max_shake_cmd_m = gc.actual_mm_to_command_m(POST_RELEASE_BOX_SHAKE_OPEN_MM)
                 for cmd_m in c_bs.shake_grip_cmds_m:
@@ -8769,16 +8791,8 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 self.assertTrue(any(abs(z - exp_rz) <= 0.002 for z in c_bs.shake_move_zs), c_bs.shake_move_zs)
                 self.assertGreaterEqual(c_bs.tcp[2], check_up_z - 0.002)
                 self.assertGreaterEqual(len(c_bs.move_j_twists), 3)
-                # 5. Pose-keyed empty ref updated for kit_above with fresh high-Z 138 mm wide-open frame, NOT cached for reject_above!
-                if dec == RouteDecision.KIT:
-                    self.assertIn(pose_name, fb_bs._empty_jaw_refs_by_pose)
-                    ref_stored = fb_bs._empty_jaw_refs_by_pose[pose_name]
-                    self.assertTrue(
-                        verify_jaws_empty_cam2(wide_open_ref_bgr, empty_ref_bgr=ref_stored, color="blue")[0],
-                        "stored pose ref must be a true wide-open high-Z frame, NOT a 67 mm narrow shake frame!",
-                    )
-                else:
-                    self.assertNotIn(pose_name, fb_bs._empty_jaw_refs_by_pose)
+                # 5. (7): Post-shake wide-open ref capture is dropped over BOTH kit_above and reject_above (never wide-open over 108 mm boxes!).
+                self.assertNotIn(pose_name, fb_bs._empty_jaw_refs_by_pose)
 
                 # Persistent hooked block in KittingOrchestrator -> Stage.ERROR, ZERO wide opens, ZERO kit/reject counts!
                 c_stuck = _BoxShakeCell(clear_after=99)
@@ -9195,7 +9209,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         br25_jpg = cv2.imencode(".jpg", img_br25, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
         ok_b25, rsn_b25 = _guard_run(0.0492, br25_jpg)
         self.assertFalse(ok_b25, f"#1 bright 2.5x black must refuse: {rsn_b25}")
-        self.assertIn("bright black", rsn_b25)
+        self.assertIn("black", rsn_b25)
 
         br_bge20 = _synth_cam2_held_jpeg("beige", held=True, open_jaws=False, exposure=2.0)
         self.assertFalse(_guard_run(0.0630, br_bge20)[0], "#1 bright 2.0x beige must refuse")
@@ -9218,18 +9232,18 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 ok_bl, rsn_bl = _guard_run(w_bl, bl_jpg)
                 self.assertFalse(ok_bl, f"#3 blank frame v={v_bl} at {w_bl*1000:.1f}mm must NEVER pass: {rsn_bl}")
 
-        # #4: _finalize_box_shake_empty over kit_above FAILS CLOSED when capture_empty_jaw_reference returns None
-        #     (0 kit count increment, block_stuck_on_tip)!
+        # (7): _finalize_box_shake_empty over kit_above NEVER opens to 140 mm and drops unused post-shake ref capture!
         q_kit = np.radians(poses["kit_above"]["joints_deg"])
         T_kit = fk.fk(q_kit)
         tcp_kit = list(T_kit[:3, 3]) + rotmat_to_quat_xyzw(T_kit[:3, :3])
 
-        class _FailFinalizeCell:
+        class _NoWideKitCell:
             def __init__(self) -> None:
                 self.q = q_kit.copy()
                 self.tcp = list(tcp_kit)
                 self.width = 0.138
                 self.checks = 0
+                self.wide_opens = 0
 
             def state(self) -> dict:
                 return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
@@ -9247,6 +9261,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 return {"width": self.width}
 
             def gripper_open(self) -> dict:
+                self.wide_opens += 1
                 self.width = 0.138
                 return {"width": self.width}
 
@@ -9257,9 +9272,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 self.checks += 1
                 if self.checks == 1:
                     return hooked_blue_1024  # initial check -> hooked -> enters box_shake
-                if self.checks == 2:
-                    return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)  # shake cycle 1 clears
-                return b"corrupt-wide-frame"  # post-shake wide-open capture fails -> MUST fail closed!
+                return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)  # shake cycle 1 clears
 
             def stop(self) -> str:
                 return "stopped"
@@ -9267,7 +9280,7 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             def gripper_stop(self) -> str:
                 return "stopped"
 
-        c_ff = _FailFinalizeCell()
+        c_ff = _NoWideKitCell()
         fb_ff = FallbackPolicyRunner(cell=c_ff, estop_cell=c_ff, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
         ok_ff, note_ff = fb_ff._verify_post_release_empty_and_shake(
             threading.Event(),
@@ -9280,7 +9293,9 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             ref_pose_name="kit_above",
             allow_wide_reopen_after_shake=True,
         )
-        self.assertFalse(ok_ff, f"#4 _finalize_box_shake_empty MUST fail closed when post-shake ref fails: {note_ff}")
+        self.assertTrue(ok_ff, note_ff)
+        self.assertEqual(c_ff.wide_opens, 0, "(7) kit_above MUST NEVER open 140 mm after box shake!")
+        self.assertLess(c_ff.width, 0.105)
 
         # #5: Learned Stage 1 + Scripted Stage 2 neighbour-swap guard: excluded A (0 mm) + neighbour B (+30 mm)
         #     returns hover_target_mismatch (recoverable!) in run_stage2 -> orchestrator lifts & recovers, NEVER places B!
@@ -9437,6 +9452,769 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertFalse(res_9b.ok)
         self.assertEqual(res_9b.error_kind, "jaws_occupied_at_start", res_9b)
         self.assertEqual(c_9b.grip_calls, 0, "#9b Stage-2 pre-open MUST NOT open jaws when block is clamped!")
+
+    def test_256_yubo_recheck6_r1_to_r3_medium_4_to_9_and_low_2_to_4(self) -> None:
+        """Yubo 06:39 re-check 6 (#256) regressions: R1+(9), R2, R3, (4), (6), (7), (8), L2, L3, L4."""
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import (
+            HELD_SINGLE_FRAME_BLACK_MIN_G90,
+            POST_RELEASE_TIP_BLUE_MIN_SAT,
+            _slot_has_ambiguous_occupancy,
+            assess_held_slot_cam2,
+            rotmat_to_quat_xyzw,
+        )
+        from forgis.inspector import CompositeInspector, MockInspector
+        from forgis.kit_state import InspectionVerdict, RouteDecision
+        from forgis.orchestrator import DryRunPolicyRunner, KittingOrchestrator, Stage, StageResult
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+
+        # ---- R1 + (9) + (4): g90=20, wide-open w>=105mm skips slot occupancy but keeps pink-tip contact, S>=105 blue gate ----
+        self.assertAlmostEqual(HELD_SINGLE_FRAME_BLACK_MIN_G90, 20.0, places=6)
+        self.assertEqual(POST_RELEASE_TIP_BLUE_MIN_SAT, 105)
+
+        # (4) Grey bin floor (HSV H~110, S~54, V~145) filling SLOT_CORE at w=0.068 <= 82 mm MUST NOT false-halt!
+        img_grey_floor = np.full((768, 1024, 3), (150, 134, 118), dtype=np.uint8)  # cool grey S~54, H~105
+        cv2.rectangle(img_grey_floor, (220, 415), (345, 575), (170, 90, 235), -1)
+        cv2.rectangle(img_grey_floor, (679, 415), (804, 575), (170, 90, 235), -1)
+        for ry in range(385, 475, 10):
+            cv2.line(img_grey_floor, (465, ry), (555, ry), (132, 118, 104), 2)
+        grey_floor_jpg = cv2.imencode(".jpg", img_grey_floor, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        s_grey = assess_held_slot_cam2(grey_floor_jpg, "blue", stage="before_release")
+        self.assertFalse(s_grey.occupied, f"(4) grey bin floor S~54 must not occupy blue slot: {s_grey}")
+        self.assertEqual(s_grey.frac, 0.0, f"(4) S>=105 gate should zero out S~54 grey floor: {s_grey}")
+        self.assertIsNone(_slot_has_ambiguous_occupancy(s_grey, img_grey_floor, target_color="blue", stage="before_release"))
+
+        # (R1/9) Low-texture dark wall (g90 ~ 14 < 20) does NOT trip closed-jaw black occupancy
+        img_smooth_wall = np.full((768, 1024, 3), 150, dtype=np.uint8)
+        cv2.rectangle(img_smooth_wall, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_smooth_wall, (569, 400), (664, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_smooth_wall, (458, 384), (566, 480), (26, 26, 28), -1)
+        cv2.rectangle(img_smooth_wall, (468, 394), (556, 470), (30, 30, 32), -1)
+        smooth_wall_jpg = cv2.imencode(".jpg", img_smooth_wall, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        s_sw = assess_held_slot_cam2(smooth_wall_jpg, "black", stage="before_release")
+        self.assertFalse(s_sw.occupied, f"R1/(9) g90=20 must reject low-texture dark wall: {s_sw}")
+
+        # (R1/9) Wide open w=0.138 >= 0.105 skips slot occupancy (block visible in SLOT_CORE passes)
+        #        while STILL catching a block hooked on a pink tip!
+        img_wide_slot_block = _synth_cam2_held_jpeg("blue", held=True, open_jaws=True)
+        img_wide_hooked = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color="blue")
+
+        class _GuardCell:
+            def __init__(self, width: float, jpg: bytes) -> None:
+                self.width = width
+                self.jpg = jpg
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        fb_g_grey = FallbackPolicyRunner(cell=_GuardCell(0.068, grey_floor_jpg), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_grey, note_grey = fb_g_grey._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertTrue(ok_grey, f"(4) empty 68mm jaws over grey bin floor must pass: {note_grey}")
+
+        fb_g_wide_bg = FallbackPolicyRunner(cell=_GuardCell(0.138, img_wide_slot_block), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_wbg, note_wbg = fb_g_wide_bg._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertTrue(ok_wbg, f"R1/(9) wide-open w=138mm must skip slot occupancy: {note_wbg}")
+
+        fb_g_wide_hook = FallbackPolicyRunner(cell=_GuardCell(0.138, img_wide_hooked), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_whk, note_whk = fb_g_wide_hook._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertFalse(ok_whk, f"R1/(9) wide-open w=138mm MUST still catch pink-tip contact: {note_whk}")
+
+        # ---- R2: Cycle 1 descent_contact or stuck_open -> lifts, confirms empty, reopens WIDE (138mm) -> Cycle 2 completes cleanly! ----
+        for r2_mode in ("descent_contact", "stuck_open"):
+            with self.subTest(r2_e2e=r2_mode):
+                empty_open_jpg = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)
+                held_blue_jpg = _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+                fb0_r2 = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+                gz_r2 = fb0_r2.safe_grasp_z_m(cx, cy, width_mm=46.5)
+                contact_z_r2 = gz_r2 + fb0_r2.guarded_step_m * 0.65
+
+                class _R2Cell:
+                    def __init__(self) -> None:
+                        self.q = q_sa.copy()
+                        self.tcp = list(tcp_sa)
+                        self.width = 0.138
+                        self.cycle = 0
+                        self.failed_once = False
+                        self.closed_ok = False
+                        self.released = False
+                        self.widths_after_fail: list[float] = []
+
+                    def state(self) -> dict:
+                        fz = -15.0 if (r2_mode == "descent_contact" and self.cycle == 1 and self.tcp[2] <= contact_z_r2) else 0.0
+                        return {
+                            "mode": "ready",
+                            "moving": False,
+                            "position": self.q.tolist(),
+                            "tcp_pose": list(self.tcp),
+                            "tcp_wrench": [0.0, 0.0, fz, 0.0, 0.0, 0.0],
+                        }
+
+                    def move_l(self, pose, **_kw) -> str:
+                        self.tcp = list(pose)
+                        return "ok"
+
+                    def move_j(self, joints, **_kw) -> str:
+                        self.q = np.asarray(joints, dtype=float).copy()
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        if width < gc.command_m_for_actual_mm(50.0):
+                            if r2_mode == "stuck_open" and self.cycle == 1:
+                                self.failed_once = True
+                                return {"width": self.width}  # stuck at preopen 60.5mm!
+                            self.closed_ok = True
+                            self.width = 0.068
+                        else:
+                            self.width = gc.reading_m_for_actual_mm(60.5)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        if self.closed_ok:
+                            self.released = True
+                        self.width = 0.138
+                        if self.cycle == 1:
+                            self.widths_after_fail.append(self.width)
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def image(self, _cam: str) -> bytes:
+                        if self.closed_ok and not self.released:
+                            return held_blue_jpg
+                        return empty_open_jpg
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                c_r2 = _R2Cell()
+                fb_r2 = FallbackPolicyRunner(cell=c_r2, estop_cell=c_r2, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                q_kit = np.radians(poses["kit_above"]["joints_deg"])
+                T_kit = fk.fk(q_kit)
+                tcp_kit = list(T_kit[:3, 3]) + rotmat_to_quat_xyzw(T_kit[:3, :3])
+
+                def _r2_stage1(_prompt, stop_event, **_kw):
+                    c_r2.cycle += 1
+                    c_r2.closed_ok = False
+                    c_r2.released = False
+                    c_r2.q = q_sa.copy()
+                    c_r2.tcp = list(tcp_sa)
+                    # Simulate real Cycle-2 start jaw guard at source_above!
+                    j_ok, j_note = fb_r2._check_jaws_empty_before_wide_open(stop_event, context="source_above")
+                    if not j_ok:
+                        return StageResult(ok=False, reason=j_note, error_kind="jaws_occupied_at_start")
+                    # Pick slightly shifted x on cycle 2 so it isn't excluded from cycle 1's descent_contact
+                    x_pick = cx if c_r2.cycle == 1 else cx + 0.035
+                    fb_r2._target_xyz = np.array([x_pick, cy, fc.z_at(x_pick, cy) + fb_r2.h_c_m])
+                    return StageResult(ok=True, reason="hovered")
+
+                fb_r2.run_stage1 = _r2_stage1  # type: ignore[method-assign]
+                fb_r2.hold_and_inspect = lambda _se, _fn: (InspectionVerdict("blue", True, 0.99, face="open"), empty_open_jpg)  # type: ignore[method-assign]
+
+                def _go_r2(_cell, *, pose="home", **_kw):
+                    if pose == "kit_above":
+                        c_r2.q = q_kit.copy()
+                        c_r2.tcp = list(tcp_kit)
+                    else:
+                        c_r2.q = q_sa.copy()
+                        c_r2.tcp = list(tcp_sa)
+                    return {"final_deg": poses.get(pose, poses["source_above"])["joints_deg"]}
+
+                with mock.patch.object(cellmod, "load_pose", side_effect=lambda name: list(poses[name]["joints_deg"])), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_go_r2):
+                    orch_r2 = KittingOrchestrator(
+                        runner=fb_r2,
+                        fallback_runner=fb_r2,
+                        inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 3, delay_s=0.0),
+                        instruction="5 blue",
+                        max_cycles=2,
+                        max_grasp_retries=2,
+                        inspect_log_dir=None,
+                    )
+                    orch_r2.start()
+                    orch_r2.wait(timeout=8.0)
+                snap_r2 = orch_r2.snapshot()
+                self.assertNotEqual(snap_r2["stage"], Stage.ERROR.value, f"R2 {r2_mode} must NEVER hit Stage.ERROR on Cycle 2: {snap_r2}")
+                self.assertTrue(c_r2.widths_after_fail and c_r2.widths_after_fail[-1] >= 0.105, f"R2 {r2_mode} must reopen WIDE!")
+                self.assertEqual(snap_r2["kit"]["placed"]["blue"], 1, f"R2 {r2_mode} Cycle 2 must pick & place cleanly: {snap_r2}")
+
+        # ---- R3: 90 mm off-centre learned hover PASSES when matching inspected block; neighbour B & wrong colour REFUSED! ----
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        floor_r3 = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        # Camera at z=0.271 m above z_plane=0.005+0.016=0.021 m -> dz=0.250 m -> 500 px/m * 0.090 m / 0.250 = 180 px!
+        # Wait: dx = (u - 320) * dz / fx -> for 90 mm = 0.090 m, u - 320 = 0.090 * 500 / 0.250 = 180 px -> u = 500!
+        tcp_r3 = [-0.200, 0.600, 0.271, 1.0, 0.0, 0.0, 0.0]
+
+        def _make_r3_jpg(blocks: list[tuple[int, int, tuple[int, int, int]]]) -> bytes:
+            im = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+            for bu, bv, bgr_col in blocks:
+                cv2.rectangle(im, (bu - 18, bv - 18), (bu + 18, bv + 18), bgr_col, -1)
+            return cv2.imencode(".jpg", im, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        blue_bgr = (210, 60, 20)
+        beige_bgr = (140, 185, 210)
+        jpg_90mm_blue = _make_r3_jpg([(500, 240, blue_bgr)])  # 90 mm off image centre (u=500)
+        jpg_90mm_neighbour_only = _make_r3_jpg([(440, 240, blue_bgr)])  # neighbour B at 60 mm (30 mm from inspected 90 mm!)
+        jpg_90mm_wrong_color = _make_r3_jpg([(500, 240, beige_bgr)])  # beige at inspected blue's 90 mm XY!
+
+        class _R3Cell:
+            def __init__(self, jpg: bytes) -> None:
+                self.jpg = jpg
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": list(tcp_r3)}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        c_r3 = _R3Cell(jpg_90mm_blue)
+        fb_r3 = FallbackPolicyRunner(
+            cell=c_r3, estop_cell=c_r3, calib=pinhole_calib, floor=floor_r3,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        # Hold & inspect records the 90 mm off-centre blue block's projected XY!
+        v_r3, _ = fb_r3.hold_and_inspect(
+            threading.Event(), lambda _b: InspectionVerdict("blue", True, 0.98, face="open")
+        )
+        self.assertIsNotNone(fb_r3._inspected_hover_xy)
+        assert fb_r3._inspected_hover_xy is not None
+        # ~95-100 mm off image centre (well inside Yubo's 76-107 mm learned hover offset range!)
+        self.assertGreater(abs(fb_r3._inspected_hover_xy[0] - (-0.200)), 0.085)
+        self.assertLess(abs(fb_r3._inspected_hover_xy[0] - (-0.200)), 0.110)
+        # 1. Matching 90 mm off-centre block PASSES cleanly!
+        hit_r3 = fb_r3._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNotNone(hit_r3, f"R3 90 mm off-centre inspected block must PASS: {fb_r3._last_hover_acquire_error}")
+        assert hit_r3 is not None
+        self.assertAlmostEqual(float(hit_r3[0]), fb_r3._inspected_hover_xy[0], delta=0.005)
+        # 2. Only neighbour B (+30 mm away from inspected block) -> REFUSED hover_target_mismatch!
+        c_r3.jpg = jpg_90mm_neighbour_only
+        hit_nb = fb_r3._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNone(hit_nb)
+        self.assertEqual(fb_r3._last_hover_acquire_error_kind, "hover_target_mismatch")
+        # 3. Wrong colour (beige) at the exact inspected blue XY -> REFUSED hover_target_mismatch (colour mismatch)!
+        c_r3.jpg = jpg_90mm_wrong_color
+        hit_wc = fb_r3._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNone(hit_wc)
+        self.assertEqual(fb_r3._last_hover_acquire_error_kind, "hover_target_mismatch")
+        self.assertIn("colour mismatch", fb_r3._last_hover_acquire_error)
+        # 4. CompositeInspector maps defect_fn block_center_px from 0.65 centre crop back to exact full-frame (u, v)!
+        comp_r3 = CompositeInspector(
+            defect_fn=lambda _crop: {
+                "color": "blue",
+                "intact": True,
+                "confidence": 0.99,
+                "face": "open",
+                "block_center_px": (250.0, 175.0),
+            },
+            crop_frac=0.65,
+        )
+        v_comp_r3 = comp_r3.inspect(jpg_90mm_blue)
+        self.assertIsNotNone(v_comp_r3.block_center_px)
+        assert v_comp_r3.block_center_px is not None
+        # 640*0.65=416 -> x0=112; 480*0.65=312 -> y0=84 => full-frame (362.0, 259.0)
+        self.assertAlmostEqual(v_comp_r3.block_center_px[0], 362.0, places=3)
+        self.assertAlmostEqual(v_comp_r3.block_center_px[1], 259.0, places=3)
+
+        # ---- (6): box_shake with stalled 140 mm gripper -> refuses fail-closed with 0 descent calls! ----
+        q_kit = np.radians(poses["kit_above"]["joints_deg"])
+        T_kit = fk.fk(q_kit)
+        tcp_kit = list(T_kit[:3, 3]) + rotmat_to_quat_xyzw(T_kit[:3, :3])
+        hooked_blue_1024 = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color="blue")
+
+        class _StalledGripperBoxCell:
+            def __init__(self) -> None:
+                self.q = q_kit.copy()
+                self.tcp = list(tcp_kit)
+                self.width = 0.140  # stalled wide open!
+                self.descents = 0
+
+            def state(self) -> dict:
+                return {
+                    "mode": "ready",
+                    "moving": False,
+                    "position": self.q.tolist(),
+                    "tcp_pose": list(self.tcp),
+                    "gripper_width_m": self.width,
+                }
+
+            def move_l(self, pose, **_kw) -> str:
+                if float(pose[2]) < float(self.tcp[2]) - 0.005:
+                    self.descents += 1
+                self.tcp = list(pose)
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                # Stalled at 140 mm — ignores narrow command!
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return hooked_blue_1024
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        c_st = _StalledGripperBoxCell()
+        fb_st = FallbackPolicyRunner(cell=c_st, estop_cell=c_st, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_st, note_st = fb_st._verify_post_release_empty_and_shake(
+            threading.Event(),
+            station_label="kit_above",
+            color="blue",
+            shake_center_xy=(tcp_kit[0], tcp_kit[1]),
+            shake_z_m=fb_st.safe_release_z_m(tcp_kit[0], tcp_kit[1], RouteDecision.KIT),
+            lift_after_shake_z_m=tcp_kit[2],
+            shake_max_open_mm=85.0,
+        )
+        self.assertFalse(ok_st, f"(6) stalled 140 mm gripper MUST refuse box_shake: {note_st}")
+        self.assertEqual(c_st.descents, 0, "(6) stalled 140 mm gripper MUST make ZERO descents into 108 mm box!")
+        self.assertIn("exceeds narrow box limit", note_st)
+
+        # ---- (8): after-lift verification uses w_lift -> clamped jaws NEVER open 140 mm even if cam2 says "empty"! ----
+        empty_blk_jpg = _synth_cam2_held_jpeg("blue", held=False, open_jaws=False)
+        full_blue_jpg = _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+
+        class _ClampedLiftCell:
+            def __init__(self) -> None:
+                self.q = q_sa.copy()
+                self.tcp = list(tcp_sa)
+                self.width = 0.138
+                self.closed_once = False
+                self.opens_after_close = 0
+                self.img_calls = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+            def move_l(self, pose, **_kw) -> str:
+                self.tcp = list(pose)
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                if width < gc.command_m_for_actual_mm(50.0):
+                    self.closed_once = True
+                    self.width = 0.068  # firmly clamped on 46.5 mm block (>> close_stop 49.2 mm)!
+                else:
+                    if self.closed_once:
+                        self.opens_after_close += 1
+                    self.width = gc.reading_m_for_actual_mm(60.5)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                if self.closed_once:
+                    self.opens_after_close += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                self.img_calls += 1
+                # Bottom sees block, after-lift cam2 erroneously looks "empty" while w_lift is still 68 mm clamped!
+                return full_blue_jpg if self.img_calls == 1 else empty_blk_jpg
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        c_w8 = _ClampedLiftCell()
+        fb_w8 = FallbackPolicyRunner(cell=c_w8, estop_cell=c_w8, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        res_w8 = fb_w8.grasp_and_lift_from_bin(
+            threading.Event(), expected_color="blue", target_xyz=[cx, cy, fc.z_at(cx, cy) + fb_w8.h_c_m]
+        )
+        self.assertFalse(res_w8.ok)
+        self.assertEqual(res_w8.error_kind, "cam2_verify_failed", res_w8)
+        self.assertIn("still clamped", res_w8.reason)
+        self.assertEqual(c_w8.opens_after_close, 0, "(8) clamped w_lift MUST NEVER open jaws at lift height!")
+
+        # ---- L2: Post-flip RouteDecision.SKIP records outcome, calls end_cycle, and lifts cleanly! ----
+        rec_l2_events: list[tuple[str, bool | None]] = []
+
+        class _FakeRecorderL2:
+            def begin_cycle(self, **_kw) -> None:
+                rec_l2_events.append(("begin", None))
+
+            def mark_skill_start(self) -> float:
+                return 0.0
+
+            def log_skill(self, *_a, **_kw) -> None:
+                pass
+
+            def end_cycle(self, success: bool = False) -> None:
+                rec_l2_events.append(("end", success))
+
+        l2_lifts = {"n": 0}
+
+        class _L2Runner(DryRunPolicyRunner):
+            def lift_straight_up(self, min_z_m: float = 0.25, **_kw) -> str:
+                l2_lifts["n"] += 1
+                return f"lifted {min_z_m}"
+
+            def prepare_post_flip_inspection(self, *_a, **_kw) -> None:
+                pass
+
+        r_l2 = _L2Runner(step_delay_s=0.0)
+        # Pass 1: closed blue -> FLIP; post-flip pass 2: cam2_unavailable -> RouteDecision.SKIP!
+        insp_l2 = MockInspector(
+            script=[
+                InspectionVerdict("blue", True, 0.99, face="closed"),
+                InspectionVerdict(None, False, 0.0, "cam2_unavailable", source="cam2_unavailable", face="unknown"),
+            ],
+            delay_s=0.0,
+        )
+        orch_l2 = KittingOrchestrator(
+            runner=r_l2,
+            fallback_runner=r_l2,
+            inspector=insp_l2,
+            recorder=_FakeRecorderL2(),  # type: ignore[arg-type]
+            instruction="5 blue",
+            flip_mode="tilt",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_l2.start()
+        orch_l2.wait(timeout=5.0)
+        snap_l2 = orch_l2.snapshot()
+        self.assertEqual(snap_l2["kit"]["skipped"], 1, f"L2 post-flip SKIP must record_outcome: {snap_l2}")
+        self.assertEqual(len(snap_l2["kit"]["history"]), 1)
+        self.assertIsNone(orch_l2.kit.active_block)
+        self.assertIn(("end", True), rec_l2_events, f"L2 post-flip SKIP must call end_cycle(True): {rec_l2_events}")
+        self.assertGreaterEqual(l2_lifts["n"], 1, "L2 post-flip SKIP must lift cleanly!")
+
+        # ---- L3: hover_target_mismatch does NOT count as missed_grasp, yet stays bounded ----
+        class _MismatchThenOkRunner(DryRunPolicyRunner):
+            def __init__(self, fail_n: int) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.fail_n = fail_n
+                self.s2_n = 0
+
+            def lift_straight_up(self, min_z_m: float = 0.25, **_kw) -> str:
+                return f"lifted {min_z_m}"
+
+            def run_stage2(self, prompt, decision, stop_event, expected_color=None, **_kw) -> StageResult:
+                self.s2_n += 1
+                if self.s2_n <= self.fail_n:
+                    return StageResult(ok=False, reason="neighbour mismatch", error_kind="hover_target_mismatch")
+                return StageResult(ok=True, reason="placed", min_gripper_width_m=0.021, last_gripper_width_m=0.138)
+
+        # 2 mismatches with max_grasp_retries=1 MUST NOT abort on grasp misses and places on cycle 3!
+        r_l3_ok = _MismatchThenOkRunner(fail_n=2)
+        orch_l3_ok = KittingOrchestrator(
+            runner=r_l3_ok,
+            fallback_runner=r_l3_ok,
+            inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 4, delay_s=0.0),
+            instruction="5 blue",
+            max_cycles=3,
+            max_grasp_retries=1,
+            inspect_log_dir=None,
+        )
+        orch_l3_ok.start()
+        orch_l3_ok.wait(timeout=5.0)
+        snap_l3_ok = orch_l3_ok.snapshot()
+        self.assertNotEqual(snap_l3_ok["stage"], Stage.ERROR.value, f"L3 mismatch must not trip max_grasp_retries=1: {snap_l3_ok}")
+        self.assertEqual(snap_l3_ok["kit"]["placed"]["blue"], 1)
+        self.assertEqual(snap_l3_ok["kit"]["missed_grasps"], 0)
+
+        # > max(max_grasp_retries, 3) consecutive hover_target_mismatches stays bounded -> Stage.ERROR
+        r_l3_cap = _MismatchThenOkRunner(fail_n=10)
+        orch_l3_cap = KittingOrchestrator(
+            runner=r_l3_cap,
+            fallback_runner=r_l3_cap,
+            inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 10, delay_s=0.0),
+            instruction="5 blue",
+            max_cycles=10,
+            max_grasp_retries=1,
+            inspect_log_dir=None,
+        )
+        orch_l3_cap.start()
+        orch_l3_cap.wait(timeout=5.0)
+        snap_l3_cap = orch_l3_cap.snapshot()
+        self.assertEqual(snap_l3_cap["stage"], Stage.ERROR.value, f"L3 repeated mismatch must stay bounded: {snap_l3_cap}")
+        self.assertEqual(snap_l3_cap["kit"]["missed_grasps"], 0)
+        self.assertEqual(r_l3_cap.s2_n, 4)
+
+        # ---- L4: _acquire_hover_target retries transient cam2 RPC drops (3x) and returns recoverable cam2_unavailable ----
+        class _FlakyHoverCell:
+            def __init__(self, fail_n: int) -> None:
+                self.fail_n = fail_n
+                self.calls = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": list(tcp_r3)}
+
+            def image(self, _cam: str) -> bytes:
+                self.calls += 1
+                if self.calls <= self.fail_n:
+                    raise RuntimeError("transient cam2 rpc drop")
+                return jpg_90mm_blue
+
+        c_l4_ok = _FlakyHoverCell(fail_n=2)
+        fb_l4_ok = FallbackPolicyRunner(
+            cell=c_l4_ok, estop_cell=c_l4_ok, calib=pinhole_calib, floor=floor_r3,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        fb_l4_ok.set_inspected_hover_target((-0.200 + 0.090, 0.600), color="blue")
+        hit_l4 = fb_l4_ok._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNotNone(hit_l4, "L4: 2 transient cam2 drops should recover on 3rd try!")
+        self.assertEqual(c_l4_ok.calls, 3)
+
+        c_l4_dead = _FlakyHoverCell(fail_n=10)
+        fb_l4_dead = FallbackPolicyRunner(
+            cell=c_l4_dead, estop_cell=c_l4_dead, calib=pinhole_calib, floor=floor_r3,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        fb_l4_dead.set_inspected_hover_target((-0.200 + 0.090, 0.600), color="blue")
+        hit_l4_dead = fb_l4_dead._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNone(hit_l4_dead)
+        self.assertEqual(fb_l4_dead._last_hover_acquire_error_kind, "cam2_unavailable")
+        self.assertEqual(c_l4_dead.calls, 3)
+
+        # ---- (5): Bright exposure (x1.6..x2.5) black & beige start guard + colour-agnostic grad_ncc>=0.45 after-lift ----
+        from forgis.fallback_pick import BLUE_SHADED_MAX_PRIM_FRAC, _bright_exposure_slot_note
+
+        self.assertAlmostEqual(BLUE_SHADED_MAX_PRIM_FRAC, 0.92, places=6)
+
+        # (5a) Bright beige (glared out so cur.occupied=False) with ref->cur*2.2 returns "uncertain" (NEVER "empty"!)
+        ref_beige_jpg = _synth_cam2_held_jpeg("beige", held=True, open_jaws=False, exposure=1.0)
+        ref_beige_bgr = cv2.imdecode(np.frombuffer(ref_beige_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        br_beige_bgr = np.clip(ref_beige_bgr.astype(np.float32) * 2.2, 0, 255).astype(np.uint8)
+        st_5a_bg, rsn_5a_bg = classify_held_block_cam2(ref_beige_bgr, br_beige_bgr, "beige", stage="after_lift")
+        self.assertNotEqual(st_5a_bg, "empty", f"(5a) bright 2.2x beige MUST NOT return empty: {rsn_5a_bg}")
+
+        # (5b) Start guard at w=49.2 mm catches bright x2.0 held black (pixels V=75..120 > 64, outer_v50>=150)
+        #      AND blown-out bright beige (warm + glare), while empty bright bin floor stays clear!
+        img_br_blk = np.full((768, 1024, 3), 215, dtype=np.uint8)  # bright ambient outer_v50=215 >= 150 -> v_cap=124.7
+        cv2.rectangle(img_br_blk, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_br_blk, (569, 400), (664, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_br_blk, (462, 388), (562, 476), (82, 82, 86), -1)  # V=86 > 64 (would miss old cv<=64!)
+        for ry in range(394, 472, 10):
+            cv2.line(img_br_blk, (466, ry), (558, ry), (115, 115, 118), 2)
+        br_blk_note = _bright_exposure_slot_note(img_br_blk)
+        self.assertIsNotNone(br_blk_note, "(5b) _bright_exposure_slot_note must catch x2.0 bright black (V=86..118)!")
+        self.assertIn("bright_black", br_blk_note or "")
+        br_blk_jpg = cv2.imencode(".jpg", img_br_blk, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        fb_5b_blk = FallbackPolicyRunner(cell=_GuardCell(0.0492, br_blk_jpg), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_5b_blk, note_5b_blk = fb_5b_blk._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertFalse(ok_5b_blk, f"(5b) start guard MUST catch bright x2.0 held black: {note_5b_blk}")
+
+        img_br_beige = np.full((768, 1024, 3), 210, dtype=np.uint8)
+        cv2.rectangle(img_br_beige, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_br_beige, (569, 400), (664, 560), (170, 90, 235), -1)
+        # Blown-out beige block in SLOT_CORE: mostly glare (V>245, S<25) + warm beige border ribs
+        cv2.rectangle(img_br_beige, (462, 388), (562, 476), (248, 250, 253), -1)
+        cv2.rectangle(img_br_beige, (462, 388), (478, 476), (175, 200, 220), -1)
+        cv2.rectangle(img_br_beige, (546, 388), (562, 476), (175, 200, 220), -1)
+        br_beige_note = _bright_exposure_slot_note(img_br_beige)
+        self.assertIsNotNone(br_beige_note, "(5b) _bright_exposure_slot_note must catch blown-out beige!")
+        self.assertIn("bright_beige", br_beige_note or "")
+
+        # Empty bright grey floor still returns None from _bright_exposure_slot_note
+        img_br_empty = np.full((768, 1024, 3), 205, dtype=np.uint8)
+        cv2.rectangle(img_br_empty, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(img_br_empty, (569, 400), (664, 560), (170, 90, 235), -1)
+        self.assertIsNone(_bright_exposure_slot_note(img_br_empty))
+
+        # ---- L1: Stage-2 shaded-blue rejects bright unshaded (>92% S>=130) shapes while keeping genuinely shaded blues ----
+        img_l1 = np.full((768, 1024, 3), 175, dtype=np.uint8)
+        # 1. Elongated bright bar (140x62 -> aspect=2.26 > 2.2 rejected by Stage-1) + 2 px S~118 halo
+        #    (140x66 -> aspect=2.12 <= 2.2, prim_frac=62/66=0.939 > 0.92 -> L1 REJECTS!)
+        cv2.rectangle(img_l1, (260, 200), (400, 266), (220, 145, 118), -1)  # S~118 outer
+        cv2.rectangle(img_l1, (260, 202), (400, 264), (220, 55, 25), -1)    # S~226 inner (93.9% of area!)
+        # 2. Genuinely shaded blue block (56x44): bulk S~117 with 41% inner S~201 (prim_frac~0.41 <= 0.92 -> Stage-2 RECOVERS!)
+        cv2.rectangle(img_l1, (560, 210), (616, 254), (210, 138, 114), -1)  # S~117 shaded bulk
+        cv2.rectangle(img_l1, (570, 218), (606, 246), (215, 75, 45), -1)    # S~201 core (~41% area -> p75>=130, prim_frac~0.41)
+        dets_l1 = [d for d in detect_blocks(img_l1) if d.color == "blue"]
+        self.assertEqual(len(dets_l1), 1, f"L1 must reject >92% unshaded bar and keep shaded block: {dets_l1}")
+        self.assertGreater(dets_l1[0].u, 520.0, f"L1 kept wrong detection: {dets_l1}")
+
+        # ---- #258 Addendum: inspected-block lock refusals -> hover_target_mismatch -> RECOVERING (keeps _excluded_targets_xy!),
+        #      and corrupt/empty cam2 frames -> cam2_unavailable (SKIP), NEVER REJECT/ERROR! ----
+        # 1. Disappeared block & excluded target under inspected-block lock BOTH return hover_target_mismatch (NEVER no_target!)
+        jpg_empty_bin = _make_r3_jpg([])
+        c_r3.jpg = jpg_empty_bin
+        fb_r3.set_inspected_hover_target((-0.200 + 0.093, 0.600), color="blue")
+        self.assertIsNone(fb_r3._acquire_hover_target(threading.Event(), expected_color="blue"))
+        self.assertEqual(fb_r3._last_hover_acquire_error_kind, "hover_target_mismatch")
+
+        c_r3.jpg = jpg_90mm_blue
+        fb_r3.record_excluded_target(fb_r3._inspected_hover_xy)
+        self.assertIsNone(fb_r3._acquire_hover_target(threading.Event(), expected_color="blue"))
+        self.assertEqual(fb_r3._last_hover_acquire_error_kind, "hover_target_mismatch")
+        self.assertIn("excluded", fb_r3._last_hover_acquire_error)
+
+        # 2. E2e orchestrator with _acquire_hover_target inspected-block lock refusal enters Stage.RECOVERING and re-inspects cleanly!
+        c_258 = _R3Cell(jpg_90mm_blue)
+        fb_258 = FallbackPolicyRunner(
+            cell=c_258, estop_cell=c_258, calib=pinhole_calib, floor=floor_r3,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        fb_258.lift_straight_up = lambda *_a, **_kw: "lifted"  # type: ignore[method-assign]
+        s1_258_calls = {"n": 0}
+
+        def _s1_258(_p, _se, **_kw):
+            s1_258_calls["n"] += 1
+            # Cycle 1 hover frame has blue at 90mm, then before Stage-2 acquire block disappears (empty frame -> mismatch -> RECOVERING!)
+            c_258.jpg = jpg_90mm_blue
+            fb_258._target_xyz = None
+            return StageResult(ok=True, reason="learned hover")
+
+        fb_258.run_stage1 = _s1_258  # type: ignore[method-assign]
+        orig_hold_258 = fb_258.hold_and_inspect
+
+        def _hold_258(se, fn):
+            v_h, j_h = orig_hold_258(se, fn)
+            if s1_258_calls["n"] == 1:
+                c_258.jpg = jpg_90mm_wrong_color  # colour mismatch on Stage-2 acquire!
+            return v_h, j_h
+
+        fb_258.hold_and_inspect = _hold_258  # type: ignore[method-assign]
+        seen_stages_258: list[str] = []
+        orch_258 = KittingOrchestrator(
+            runner=fb_258,
+            fallback_runner=fb_258,
+            inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 3, delay_s=0.0),
+            instruction="5 blue",
+            max_cycles=2,
+            inspect_log_dir=None,
+        )
+        orig_set_state_258 = orch_258._set_state
+
+        def _track_state_258(stage, *args, **kwargs):
+            seen_stages_258.append(stage.value)
+            return orig_set_state_258(stage, *args, **kwargs)
+
+        orch_258._set_state = _track_state_258  # type: ignore[method-assign]
+        orch_258.start()
+        orch_258.wait(timeout=5.0)
+        snap_258 = orch_258.snapshot()
+        self.assertIn(Stage.RECOVERING.value, seen_stages_258, f"#258 mismatch MUST enter RECOVERING: {seen_stages_258}")
+        self.assertNotEqual(snap_258["stage"], Stage.ERROR.value, f"#258 mismatch MUST NOT halt in ERROR: {snap_258}")
+        self.assertEqual(snap_258["kit"]["missed_grasps"], 0)
+        self.assertGreaterEqual(s1_258_calls["n"], 2, "#258 must re-inspect cleanly on Cycle 2!")
+
+        # 3. Corrupt cam2 frame in hold_and_inspect routes as cam2_unavailable -> SKIP (0 REJECT, NEVER ERROR)!
+        c_corrupt = _R3Cell(b"corrupt-non-jpeg-bytes")
+        fb_corrupt = FallbackPolicyRunner(
+            cell=c_corrupt, estop_cell=c_corrupt, calib=pinhole_calib, floor=floor_r3,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=False, settle_s=0.0,
+        )
+        fb_corrupt.run_stage1 = lambda _p, _se, **_kw: StageResult(ok=True, reason="hovered")  # type: ignore[method-assign]
+        fb_corrupt.lift_straight_up = lambda *_a, **_kw: "lifted"  # type: ignore[method-assign]
+        orch_corrupt = KittingOrchestrator(
+            runner=fb_corrupt,
+            fallback_runner=fb_corrupt,
+            inspector=CompositeInspector(),
+            instruction="5 blue",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_corrupt.start()
+        orch_corrupt.wait(timeout=5.0)
+        snap_corrupt = orch_corrupt.snapshot()
+        self.assertEqual(snap_corrupt["kit"]["skipped"], 1, f"#258 corrupt cam2 must route to SKIP: {snap_corrupt}")
+        self.assertEqual(snap_corrupt["kit"]["rejected"], 0, "#258 corrupt cam2 MUST NEVER REJECT!")
+        self.assertNotEqual(snap_corrupt["stage"], Stage.ERROR.value)
+
+        # ---- #267 R2 regression: _safe_wide_reopen_at_transit at preopen w=0.0605m & w=0.0782m ----
+        # Dark bin wall covering ~35% of SLOT_CORE (frac~0.35 < 0.45) with textured edge (g90 >= 25) PASSES & reopens
+        # wide (138 mm), while a wedged/held block (frac >= 0.45) OR hooked pink tip STILL refuses fail-closed!
+        img_wall35 = np.full((768, 1024, 3), 155, dtype=np.uint8)
+        # Preopen tips (gap ~ 0.12 < 0.19, matching real hover_* preopen frames!)
+        cv2.rectangle(img_wall35, (320, 405), (430, 565), (170, 90, 235), -1)
+        cv2.rectangle(img_wall35, (594, 405), (704, 565), (170, 90, 235), -1)
+        # Shadowed dark bin wall covering ~35% of SLOT_CORE (y=384..418 of 384..480 -> ~35% height)
+        cv2.rectangle(img_wall35, (460, 384), (560, 417), (22, 22, 24), -1)
+        wall35_jpg = cv2.imencode(".jpg", img_wall35, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        s_w35 = assess_held_slot_cam2(wall35_jpg, "black", stage="before_release")
+        self.assertGreater(s_w35.frac, 0.25, f"test wall35 fixture frac too small: {s_w35}")
+        self.assertLess(s_w35.frac, 0.44, f"test wall35 fixture frac too big: {s_w35}")
+
+        class _ReopenTransitCell:
+            def __init__(self, width: float, jpg: bytes) -> None:
+                self.width = width
+                self.jpg = jpg
+                self.wide_opens = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.wide_opens += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        for pre_w in (0.0605, 0.0782):
+            with self.subTest(r2_reopen_preopen_w=pre_w):
+                c_ok_w35 = _ReopenTransitCell(pre_w, wall35_jpg)
+                fb_ok_w35 = FallbackPolicyRunner(cell=c_ok_w35, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_re, note_re = fb_ok_w35._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="descent_contact_reopen"
+                )
+                self.assertTrue(ok_re, f"#267 wall35 at w={pre_w} must pass & reopen wide: {note_re}")
+                self.assertEqual(c_ok_w35.wide_opens, 1)
+                self.assertGreaterEqual(c_ok_w35.width, 0.105)
+
+                # Wedged/held block (frac >= 0.45) at preopen width -> MUST REFUSE fail-closed (0 wide opens)!
+                c_wedged = _ReopenTransitCell(pre_w, full_blue_jpg)
+                fb_wedged = FallbackPolicyRunner(cell=c_wedged, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_wg, note_wg = fb_wedged._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="descent_contact_reopen"
+                )
+                self.assertFalse(ok_wg, f"#267 wedged block at w={pre_w} MUST refuse: {note_wg}")
+                self.assertEqual(c_wedged.wide_opens, 0)
+
+                # Hooked tip at preopen width -> MUST REFUSE fail-closed (0 wide opens)!
+                c_hook = _ReopenTransitCell(pre_w, img_wide_hooked)
+                fb_hook = FallbackPolicyRunner(cell=c_hook, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_hk, note_hk = fb_hook._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="stuck_open_reopen"
+                )
+                self.assertFalse(ok_hk, f"#267 hooked tip at w={pre_w} MUST refuse: {note_hk}")
+                self.assertEqual(c_hook.wide_opens, 0)
 
 
 class TestTwoPhaseForceLimitedClose(unittest.TestCase):
