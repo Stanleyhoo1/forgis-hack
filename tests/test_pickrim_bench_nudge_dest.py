@@ -43,3 +43,10 @@ def test_needs_the_undershoot_margin(monkeypatch):
 def test_none_when_nothing_is_pickable(monkeypatch):
     _with_pickable(monkeypatch, lambda c: False)
     assert pb.nudge_destination(RUNNER, BLOCK, np.zeros((0, 2)), 0.0, 0.0) is None
+
+
+def test_no_drag_longer_than_the_cap(monkeypatch):
+    """Only a spot 14 cm away is pickable: no destination beyond NUDGE_MAX_DRAG_M (the fallback is None here)."""
+    _with_pickable(monkeypatch, lambda c: c[1] < 0.565)
+    d = pb.nudge_destination(RUNNER, BLOCK, np.zeros((0, 2)), 0.0, 0.0)
+    assert d is None or math.dist(d, BLOCK["c"]) <= pb.NUDGE_MAX_DRAG_M + 1e-9

@@ -2331,6 +2331,8 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
         dist = math.dist(d, b["c"])
         if dist < NUDGE_MIN_DRAG_M:
             continue
+        if dist > NUDGE_MAX_DRAG_M:  # full-pile run 15:23: a 14 cm drag across the bin ploughs through other blocks
+            break                    # (the grid is nearest-first: nothing nearer qualified -> the fallback)
         if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
             continue
         ok, ev = pick_ok(d)
@@ -2345,6 +2347,7 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
 
 NUDGE_MIN_DRAG_M = 0.035   # nudge_destination: drag at least this far (was 2 cm)
 NUDGE_UNDERSHOOT_M = 0.012  # ... to a spot still pickable this much short of it
+NUDGE_MAX_DRAG_M = 0.08     # ... and at most this far
 
 
 NUDGE_FAILS: list = []  # where a nudge felt nothing (missed the block): not planned again this run
