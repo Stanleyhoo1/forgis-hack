@@ -661,6 +661,7 @@ class LiveCellPolicyRunner:
         self._builtin_fk = _builtin_fk_checker()
         self._estop_latched = threading.Event()
         self._soft_stopped = threading.Event()
+        self._stop_latch_since = time.time()  # a cell-monitor STOP latch from now on (or since the last Reset) trips
         self.max_servo_speed_rad_s = float(max_servo_speed_rad_s)
         self.max_servo_jump_rad = float(max_servo_jump_rad)
         self.step_s = float(step_s)
@@ -909,6 +910,27 @@ class LiveCellPolicyRunner:
 
     def clear_estop_latch(self) -> None:
         self._estop_latched.clear()
+        self._stop_latch_since = time.time()
+
+    def _check_stop_latch(self) -> bool:
+        """The cell monitor's STOP (forgis/monitor/controls.stop()) writes time.time() to FORGIS_STOP_LATCH (default
+        ~/.forgis/stop_latch) before cell.stop(). One that lands while the arm stands still between chunks leaves the
+        cell 'ready' with nothing to remember it by: a latch at or after this runner's start / last Reset E-STOPs."""
+        path = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis" / "stop_latch")
+        try:
+            try:
+                t = float(path.read_text().strip())
+                if not math.isfinite(t):
+                    raise ValueError(t)
+            except ValueError:  # not a finite time: the file's time instead
+                t = path.stat().st_mtime
+        except FileNotFoundError:
+            return False
+        except OSError:
+            t = math.inf  # there but unreadable: fail closed
+        if t >= self._stop_latch_since and not self._estop_latched.is_set():
+            self.emergency_stop()
+        return t >= self._stop_latch_since
 
     def lift_straight_up(
         self,
@@ -1016,6 +1038,7 @@ class LiveCellPolicyRunner:
             self.cell.servo_start()
             # A stop whose servo_stop/stop reached the cell during servo_start's round trip found nothing to stop,
             # and the cell keeps no memory of it: re-check before sending the chunk.
+            self._check_stop_latch()
             if stopping():
                 self._safe_servo_stop()
                 return False
@@ -1077,12 +1100,15 @@ class LiveCellPolicyRunner:
                 servo_started = True
             hover_misses = 0
             streaming_from_rest = False  # streaming restarts after a hover check: time the batch like stop-and-go
+            stream_end_t, stream_last_q = 0.0, None  # streaming: when the chunk in flight runs out, and its last target
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
                 and not self._soft_stopped.is_set()
                 and time_left()
             ):
+                if self._check_stop_latch():
+                    break
                 obs, width_m, mode = self._observe_for_policy()
                 if "protective" in mode.lower():
                     return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
@@ -1098,36 +1124,42 @@ class LiveCellPolicyRunner:
                     start_pos = obs["position"].copy()
                 if stop_on_pause and self.stage1_handover == "hover" and self._hover_gates(obs) is None:
                     # In the hover band, tool near vertical: check at rest now, not only after a pause (a policy that
-                    # keeps descending never pauses). Stop-and-go stands still between chunks; streaming stops here.
+                    # keeps descending never pauses). Stop-and-go stands still between chunks; streaming holds here
+                    # with its servo alive (as hold_and_inspect does): a STOP from another program (stop() +
+                    # servo_stop()) during the check then ends that servo, and the resume's servo() is refused and
+                    # E-STOPs. Ending the servo ourselves left the cell nothing to stop, and it remembers no STOP.
                     if servo_started and not self.stop_and_go:
-                        try:
-                            self.cell.servo_stop()
-                        except Exception as first:
-                            try:
-                                self.estop_cell.servo_stop()
-                            except Exception as second:
-                                self.emergency_stop()
-                                return StageResult(
-                                    ok=False,
-                                    reason=f"servo_stop before the hover check failed: {first}; retry: {second}",
-                                    error_kind="error",
-                                    steps=steps,
-                                    elapsed_s=time.monotonic() - t0,
-                                )
-                        servo_started = False
+                        # Let the chunk in flight run out (its targets passed the fences), then hold at its last
+                        # target: a hold at a pose read while moving would pull the arm back in one unchecked step.
+                        while time.monotonic() < stream_end_t and not (
+                            stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                        ):
+                            if self._check_stop_latch():
+                                break
+                            time.sleep(0.02)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        if not time_left():
+                            break  # the chunk ran past the deadline: the timeout's fallback, not a late handover
+                        hold_q = stream_last_q if stream_last_q is not None else list(self.cell.state()["position"])
+                        self.cell.servo([round((k + 1) * self.step_s, 4) for k in range(22)], [hold_q] * 22)
                         streaming_from_rest = True
                         settle_end = time.monotonic() + self.stop_and_go_settle_s
                         while time.monotonic() < settle_end and not (
                             stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
                         ):
                             time.sleep(0.02)
+                        self._check_stop_latch()
                         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                             break
-                        obs, width_m, mode = self._observe_for_policy(at_rest=True)  # frames from after the stop
+                        obs, width_m, mode = self._observe_for_policy(at_rest=True)  # frames from after the hold
                         if "protective" in mode.lower():
                             return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                                steps=steps, elapsed_s=time.monotonic() - t0)
+                        if self._hover_gates(obs) is not None:
+                            continue  # the chunk ran out of the band: no check, no miss; the policy resumes from rest
                     done, why = self._stage1_done(obs, prompt)
+                    self._check_stop_latch()  # a STOP during the check: no handover to the scripted grasp
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
                     if done:
@@ -1276,6 +1308,7 @@ class LiveCellPolicyRunner:
                             elapsed_s=time.monotonic() - t0,
                         )
                 if times:
+                    self._check_stop_latch()
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
                     if self.stop_and_go:
@@ -1283,16 +1316,25 @@ class LiveCellPolicyRunner:
                             break  # stopped before the chunk was sent
                         servo_started = True
                         policy_s += float(times[-1])
-                    elif not servo_started:
-                        # resuming after a hover check at rest: servo_start, stop re-check and the 'not servoing' retry
+                    elif streaming_from_rest:
+                        # resuming from the hover check's hold, timed from rest. The cell ends a held servo 1 s after
+                        # its batch runs out ('no batch'): a slow check. Nothing moved then; start a new one. Any
+                        # other refusal (a STOP ended the servo) raises and E-STOPs.
                         if not time_left():
                             break  # the deadline passed during inference: no new motion from rest
-                        if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
-                            break
-                        servo_started = True
+                        try:
+                            self.cell.servo(times, positions)
+                        except Exception as exc:
+                            text = str(exc).lower()
+                            if "not servoing" not in text or "no batch" not in text:
+                                raise
+                            if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
+                                break
                         streaming_from_rest = False
                     else:
                         self.cell.servo(times, positions)
+                    if not self.stop_and_go:
+                        stream_end_t, stream_last_q = time.monotonic() + float(times[-1]), list(positions[-1])
                 # stage 1 only approaches and hovers: hold the jaws as they are, so a policy's gripper output can't
                 # open or close them over the bin (scripted stage 1 / the grasp set the width they need)
                 if grip_act is not None and not stop_on_pause and not (
@@ -1304,7 +1346,9 @@ class LiveCellPolicyRunner:
                     # let the arm settle on its last target, then end this chunk's servo before observing again.
                     chunk_end = time.monotonic() + (float(times[-1]) if times else 0.0) + self.stop_and_go_settle_s
                     while time.monotonic() < chunk_end:
-                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        if self._check_stop_latch() or stop_event.is_set() or self._estop_latched.is_set() or (
+                            self._soft_stopped.is_set()
+                        ):
                             break
                         time.sleep(0.02)
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1388,8 +1432,11 @@ class LiveCellPolicyRunner:
                 self._safe_servo_stop()  # before joining the gripper worker (up to 1 s): stop the arm first
             gripper.close()
 
+        self._check_stop_latch()  # a STOP since the last read, then the deadline: no timeout fallback's lift
         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped",
+            # an E-STOP latched here (the monitor's STOP latch) must not read as a plain stop the orchestrator lifts from
+            return StageResult(ok=False, reason="stopped by operator",
+                               error_kind="estopped" if self._estop_latched.is_set() else "stopped",
                                steps=steps, elapsed_s=time.monotonic() - t0)
 
         # Item 3: Stage-2 timeout MUST return ok=False and lift straight up before anything else!
@@ -2124,6 +2171,8 @@ class KittingOrchestrator:
                 return r.run_stage1(prompt, self._stop_event)
 
         res = _invoke(primary)
+        if res.error_kind == "estopped" and not self._estop_latched.is_set():
+            self.emergency_stop()  # the runner latched it (the monitor's STOP latch): latch everything, move nothing
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res, primary
         if use_learned:
@@ -2173,6 +2222,8 @@ class KittingOrchestrator:
                 res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
             except TypeError:
                 res = primary.run_stage2(prompt, decision, self._stop_event)
+        if res.error_kind == "estopped" and not self._estop_latched.is_set():
+            self.emergency_stop()  # the runner latched it (the monitor's STOP latch): latch everything, move nothing
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":

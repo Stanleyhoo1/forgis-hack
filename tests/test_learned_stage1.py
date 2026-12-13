@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -16,6 +17,7 @@ from forgis.orchestrator import (  # noqa: E402
     DryRunPolicyRunner,
     KittingOrchestrator,
     LiveCellPolicyRunner,
+    StageResult,
     hover_target_centred,
 )
 
@@ -80,7 +82,7 @@ def run(z, handover, check=None, quat=(1, 0, 0, 0), **kw):
     runner = LiveCellPolicyRunner(
         cell=_Cell(z, quat), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
         fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
-        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check, **kw)
+        stage1_timeout_s=kw.pop("stage1_timeout_s", 0.6), stage1_handover=handover, hover_check=check, **kw)
     return runner.run_stage1(PROMPT, threading.Event())
 
 
@@ -126,7 +128,7 @@ def test_settled_hover_misses_hand_to_scripted(z, misses, calls, why):
         n["k"] += 1
         return False, "beige block centred in cam2, want blue"
 
-    res = run(z, "hover", wrong_block, hover_max_misses=misses)
+    res = run(z, "hover", wrong_block, hover_max_misses=misses, stage1_timeout_s=2.5)  # a 1.07 s chunk runs out
     assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
     assert calls is None or n["k"] == calls
 
@@ -427,37 +429,153 @@ def test_stage1_floor_checks_every_waypoint_not_just_the_last():
     assert not sent
 
 
-def test_streaming_resume_after_a_hover_check_retries_a_not_servoing_refusal():
+def _band_start():
     q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
     for _ in range(18):
         q = _descend(q, -0.015)  # TCP z 0.175: the first chunks reach the band
+    return q
 
-    class SlowWifi(_DescendingCell):
-        stopped, refused = False, 0
 
-        def servo_stop(self):
-            self.stopped = True
-            return "ok"
+def _descends(obs, _p):
+    end = _descend(np.asarray(obs["position"], float), -0.015)
+    return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
 
-        def servo(self, t, p):
-            if self.stopped and not self.refused:
-                self.refused += 1
-                raise RuntimeError("not servoing (no batch within 1 s of servo_start)")
-            return super().servo(t, p)
 
-    cell = SlowWifi(q)
+class _ServoCell(_DescendingCell):
+    """A servo the cell ends on stop()/servo_stop() and forgets: servo() without one is refused."""
 
-    def descends(obs, _p):
-        end = _descend(np.asarray(obs["position"], float), -0.015)
-        return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
+    def __init__(self, q):
+        super().__init__(q)
+        self.active, self.batches, self.ended = False, [], "no servo_start"
+
+    def servo_start(self):
+        self.active = True
+        return "ok"
+
+    def servo(self, t, p):
+        if not self.active:
+            raise RuntimeError(f"not servoing: servo ended ({self.ended})")
+        self.batches.append((list(t), [list(r) for r in p]))
+        return super().servo(t, p)
+
+    def servo_stop(self):
+        was, self.active, self.ended = self.active, False, "servo_stop()"
+        return "ok" if was else "not servoing"
+
+    def stop(self):
+        self.active, self.ended = False, "stop()"
+        return super().stop()
+
+
+def test_streaming_hover_check_keeps_the_servo_so_a_stop_from_elsewhere_is_not_lost():
+    """The monitor's STOP (stop() then servo_stop()) lands during the at-rest hover check: no more motion, E-STOP."""
+    cell = _ServoCell(_band_start())
+
+    def stop_from_the_monitor(_f, _p):
+        cell.stop()
+        cell.servo_stop()
+        return False, "no block"
 
     runner = LiveCellPolicyRunner(
-        cell=cell, policy_fn=descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        cell=cell, policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=stop_from_the_monitor,
+        hover_max_misses=3, stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind != "timeout", res.reason
+    assert runner._estop_latched.is_set()
+    held = [i for i, (_t, p) in enumerate(cell.batches) if all(r == p[0] for r in p)]
+    assert held and len(cell.batches) == held[0] + 1  # the hold was the last batch the cell took
+
+
+def test_streaming_resume_after_a_slow_hover_check_restarts_an_idle_ended_servo():
+    """The cell ended the held servo 1 s after its batch ran out ('no batch'): a new servo, no E-STOP."""
+
+    class SlowCheck(_ServoCell):
+        refused = 0
+
+        def servo(self, t, p):
+            if self.batches and all(r == self.batches[-1][1][0] for r in self.batches[-1][1]) and not self.refused:
+                self.refused, self.active = 1, False
+                raise RuntimeError("not servoing (no batch within 1 s)")
+            return super().servo(t, p)
+
+    cell = SlowCheck(_band_start())
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
         step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=lambda f, p: (False, "no block"),
         hover_max_misses=2, stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout" and "at hover height 2x" in res.reason, res.reason
     assert cell.refused == 1 and cell.estops == 0 and not runner._estop_latched.is_set()
+
+
+class _TimedCell(_ServoCell):
+    """Follows each batch in time from where the arm is when it arrives."""
+
+    def __init__(self, q):
+        super().__init__(q)
+        self.plan = None  # (received at, start q, times, positions)
+        self.recv = []  # the arm's q as each batch arrived
+
+    def _now_q(self):
+        if self.plan is None:
+            return self.q
+        t0, q0, ts, ps = self.plan
+        dt, prev_t, prev_q = time.monotonic() - t0, 0.0, q0
+        for t, p in zip(ts, ps):
+            if dt <= t:
+                return prev_q + (dt - prev_t) / (t - prev_t) * (np.asarray(p) - prev_q)
+            prev_t, prev_q = t, np.asarray(p, float)
+        return prev_q
+
+    def state(self):
+        self.q = np.asarray(self._now_q(), float)
+        return super().state()
+
+    def servo(self, t, p):
+        q0 = np.asarray(self._now_q(), float)
+        self.recv.append(q0)
+        super().servo(t, p)
+        self.plan, self.q = (time.monotonic(), q0, list(t), [list(r) for r in p]), q0
+        return "ok"
+
+
+def test_streaming_resume_after_the_hover_check_is_timed_from_rest():
+    """A cell that follows each batch in time and a 0.3 s policy: the first chunk after the hold starts one step from
+    the held pose (not shifted by the inference time) and its first step stays under the speed cap."""
+    import time as _time
+
+    cell = _TimedCell(_band_start())
+    checks = []
+
+    def slow_policy(obs, p):
+        _time.sleep(0.3)
+        return _descends(obs, p)
+
+    def wrong_block(_f, _p):
+        checks.append(len(cell.batches))
+        return False, "no block"
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=slow_policy, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.0667, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=wrong_block,
+        hover_max_misses=2, stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "at hover height 2x" in res.reason, res.reason
+    assert checks and checks[0] < len(cell.batches)
+    hold_t, hold_p = cell.batches[checks[0] - 1]
+    resume_t, resume_p = cell.batches[checks[0]]
+    assert all(r == hold_p[0] for r in hold_p)
+    # the 2nd check lands with the resumed chunk in flight: it runs out, then the hold is at its last target
+    assert len(checks) == 2 and cell.batches[checks[1] - 1][1][0] == cell.batches[checks[1] - 2][1][-1]
+    for c in checks:
+        pull = float(np.max(np.abs(np.asarray(cell.batches[c - 1][1][0]) - cell.recv[c - 1])))
+        assert pull / cell.batches[c - 1][0][0] <= runner.max_servo_speed_rad_s
+        assert pull < 1e-3
+    assert resume_t[0] == pytest.approx(runner.step_s, abs=1e-4)
+    step = float(np.max(np.abs(np.asarray(resume_p[0]) - np.asarray(hold_p[0]))))
+    assert step / resume_t[0] <= runner.max_servo_speed_rad_s
+    assert cell.estops == 0 and not runner._estop_latched.is_set()
 
 
 def test_stage1_never_moves_the_gripper():
@@ -478,3 +596,166 @@ def test_stage1_never_moves_the_gripper():
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout", res.reason
     assert moves == []
+
+
+@pytest.mark.parametrize("stop_and_go", [True, False])
+@pytest.mark.parametrize("where", ["policy", "hover_check"])
+def test_a_monitor_stop_latch_between_chunks_estops_with_no_more_motion(_own_stop_latch, stop_and_go, where):
+    """The monitor's STOP writes time.time() to FORGIS_STOP_LATCH; its stop() reached no servo. Next send: none."""
+    import time as _time
+
+    cell = _ServoCell(_band_start())
+    n = {"policy": 0, "batches": None}
+
+    def press_stop():
+        if n["batches"] is None:
+            _own_stop_latch.write_text(f"{_time.time()}\n")
+            n["batches"] = len(cell.batches)
+
+    def policy(obs, p):
+        n["policy"] += 1
+        if where == "policy" and n["policy"] == 2:
+            press_stop()
+        return _descends(obs, p)
+
+    def check(_f, _p):
+        if where == "hover_check":
+            press_stop()
+        return False, "no block"
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=policy, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=check, hover_max_misses=3,
+        stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "estopped", res.reason
+    assert n["batches"] is not None and len(cell.batches) == n["batches"]
+    assert runner._estop_latched.is_set() and cell.estops >= 1
+
+
+@pytest.mark.parametrize("stop_and_go", [True, False])
+def test_a_monitor_stop_during_a_matching_hover_check_does_not_hand_over(_own_stop_latch, stop_and_go):
+    import time as _time
+
+    cell = _ServoCell(_band_start())
+
+    def match_but_stopped(_f, _p):
+        _own_stop_latch.write_text(f"{_time.time()}\n")
+        return True, "blue centred"
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=match_but_stopped,
+        hover_max_misses=3, stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "estopped", res.reason
+    assert runner._estop_latched.is_set()
+
+
+def test_a_runner_estop_latches_the_orchestrator_and_nothing_lifts():
+    lifts = []
+
+    class Latched(DryRunPolicyRunner):
+        def run_stage1(self, prompt, stop_event, **_):
+            return StageResult(ok=False, reason="stopped by operator", error_kind="estopped")
+
+    class Fallback(DryRunPolicyRunner):
+        def lift_straight_up(self, *a, **k):
+            lifts.append(a)
+
+    orch = _orch(Fallback(step_delay_s=0.0), Latched(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert orch._estop_latched.is_set() and orch.snapshot()["stage"] == "stopped"
+    assert lifts == []
+
+
+@pytest.mark.parametrize("text,trips", [("old", False), (b"\xff\xfe", True), ("nan", True), ("inf", True),
+                                        ("new", True), ("unreadable", True)])
+def test_stop_latch_time(_own_stop_latch, text, trips):
+    import os
+    import time as _time
+
+    runner = LiveCellPolicyRunner(cell=_Cell(0.3), policy_fn=None, fk_checker=lambda *a, **k: (True, ""),
+                                  camera_views={})
+    if text == "old":
+        _own_stop_latch.write_text(f"{runner._stop_latch_since - 5.0}")
+    elif text == "new":
+        _own_stop_latch.write_text(f"{_time.time()}")
+    elif text == "unreadable":  # fails closed: only a missing file means no STOP
+        _own_stop_latch.mkdir()
+    else:  # not a finite time: the file's own time counts: the file's own time counts
+        _own_stop_latch.write_bytes(text if isinstance(text, bytes) else text.encode())
+        os.utime(_own_stop_latch, (runner._stop_latch_since,) * 2)
+    assert runner._check_stop_latch() is trips
+    assert runner._estop_latched.is_set() is trips
+    if trips and text != "unreadable":  # Reset clears it until the next STOP
+        _time.sleep(0.01)
+        runner.clear_estop_latch()
+        assert not runner._check_stop_latch() and not runner._estop_latched.is_set()
+
+
+def test_a_deadline_passed_while_the_streaming_chunk_runs_out_times_out_without_a_check():
+    calls = []
+    runner = LiveCellPolicyRunner(
+        cell=_ServoCell(_band_start()), policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={},
+        every_s=0.0, step_s=0.1, stage1_timeout_s=0.8, stage1_handover="hover",
+        hover_check=lambda f, p: calls.append(1) or (True, "blue centred"), hover_max_misses=3,
+        stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())  # the first chunk (1.6 s) ends in the band, past the 0.8 s
+    assert not res.ok and res.error_kind == "timeout", res.reason
+    assert calls == []
+
+
+def test_a_streaming_chunk_that_runs_out_of_the_hover_band_is_no_miss():
+    """Checked once at rest in the band, then seen in it as a rising chunk starts and out of it (above) when that has
+    run out: no second check and no second miss."""
+    calls, n = [], {"policy": 0}
+    start = _descend(_band_start(), -0.03)  # TCP z 0.145, in the band
+
+    def up_then_hold(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], float)
+        end = _descend(q, 0.04) if n["policy"] == 1 else q  # 0.145 -> 0.185, out of the band
+        return q + np.linspace(1 / 16, 1, 16)[:, None] * (end - q), None
+
+    runner = LiveCellPolicyRunner(
+        cell=_TimedCell(start), policy_fn=up_then_hold, fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, step_s=0.05, stage1_timeout_s=2.5, stage1_handover="hover",
+        hover_check=lambda f, p: calls.append(1) or (False, "no block"), hover_max_misses=2,
+        stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and res.reason == "stage 1 timeout reached", res.reason
+    assert calls == [1] and n["policy"] >= 2
+
+
+def test_a_monitor_stop_then_the_deadline_ends_estopped_not_on_the_timeout(_own_stop_latch):
+    """The STOP lands during the at-rest look after a chunk ran out of the band, and the deadline passes before the
+    loop reads the latch again: E-STOP, not the timeout the orchestrator lifts and runs scripted stage 1 from."""
+    n = {"policy": 0}
+    start = _descend(_band_start(), -0.03)
+
+    def up_then_hold(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], float)
+        end = _descend(q, 0.04) if n["policy"] == 1 else q
+        return q + np.linspace(1 / 16, 1, 16)[:, None] * (end - q), None
+
+    runner = LiveCellPolicyRunner(
+        cell=_TimedCell(start), policy_fn=up_then_hold, fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, step_s=0.05, stage1_timeout_s=1.5, stage1_handover="hover",
+        hover_check=lambda f, p: (False, "no block"), hover_max_misses=2, stage1_min_tcp_z_m=0.085,
+        stop_and_go_settle_s=0.0)
+    observe = runner._observe_for_policy
+
+    def stop_then_late(at_rest=False):
+        out = observe(at_rest=at_rest)
+        if at_rest and n["policy"] == 1:
+            _own_stop_latch.write_text(f"{time.time()}\n")
+            time.sleep(1.6)
+        return out
+
+    runner._observe_for_policy = stop_then_late
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "estopped", res.reason
+    assert runner._estop_latched.is_set()
