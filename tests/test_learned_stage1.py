@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -88,7 +89,7 @@ def run(z, handover, check=None, quat=(1, 0, 0, 0), **kw):
     runner = LiveCellPolicyRunner(
         cell=_Cell(z, quat), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
         fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
-        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check, **kw)
+        stage1_timeout_s=kw.pop("stage1_timeout_s", 0.6), stage1_handover=handover, hover_check=check, **kw)
     return runner.run_stage1(PROMPT, threading.Event())
 
 
@@ -134,7 +135,7 @@ def test_settled_hover_misses_hand_to_scripted(z, misses, calls, why):
         n["k"] += 1
         return False, "beige block centred in cam2, want blue"
 
-    res = run(z, "hover", wrong_block, hover_max_misses=misses)
+    res = run(z, "hover", wrong_block, hover_max_misses=misses, stage1_timeout_s=2.5)  # a 1.07 s chunk runs out
     assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
     assert calls is None or n["k"] == calls
 
@@ -515,40 +516,43 @@ def test_streaming_resume_after_a_slow_hover_check_restarts_an_idle_ended_servo(
     assert cell.refused == 1 and cell.estops == 0 and not runner._estop_latched.is_set()
 
 
+class _TimedCell(_ServoCell):
+    """Follows each batch in time from where the arm is when it arrives."""
+
+    def __init__(self, q):
+        super().__init__(q)
+        self.plan = None  # (received at, start q, times, positions)
+        self.recv = []  # the arm's q as each batch arrived
+
+    def _now_q(self):
+        if self.plan is None:
+            return self.q
+        t0, q0, ts, ps = self.plan
+        dt, prev_t, prev_q = time.monotonic() - t0, 0.0, q0
+        for t, p in zip(ts, ps):
+            if dt <= t:
+                return prev_q + (dt - prev_t) / (t - prev_t) * (np.asarray(p) - prev_q)
+            prev_t, prev_q = t, np.asarray(p, float)
+        return prev_q
+
+    def state(self):
+        self.q = np.asarray(self._now_q(), float)
+        return super().state()
+
+    def servo(self, t, p):
+        q0 = np.asarray(self._now_q(), float)
+        self.recv.append(q0)
+        super().servo(t, p)
+        self.plan, self.q = (time.monotonic(), q0, list(t), [list(r) for r in p]), q0
+        return "ok"
+
+
 def test_streaming_resume_after_the_hover_check_is_timed_from_rest():
     """A cell that follows each batch in time and a 0.3 s policy: the first chunk after the hold starts one step from
     the held pose (not shifted by the inference time) and its first step stays under the speed cap."""
     import time as _time
 
-    class TimedCell(_ServoCell):
-        def __init__(self, q):
-            super().__init__(q)
-            self.plan = None  # (received at, start q, times, positions)
-            self.recv = []  # the arm's q as each batch arrived
-
-        def _now_q(self):
-            if self.plan is None:
-                return self.q
-            t0, q0, ts, ps = self.plan
-            dt, prev_t, prev_q = _time.monotonic() - t0, 0.0, q0
-            for t, p in zip(ts, ps):
-                if dt <= t:
-                    return prev_q + (dt - prev_t) / (t - prev_t) * (np.asarray(p) - prev_q)
-                prev_t, prev_q = t, np.asarray(p, float)
-            return prev_q
-
-        def state(self):
-            self.q = np.asarray(self._now_q(), float)
-            return super().state()
-
-        def servo(self, t, p):
-            q0 = np.asarray(self._now_q(), float)
-            self.recv.append(q0)
-            super().servo(t, p)
-            self.plan, self.q = (_time.monotonic(), q0, list(t), [list(r) for r in p]), q0
-            return "ok"
-
-    cell = TimedCell(_band_start())
+    cell = _TimedCell(_band_start())
     checks = []
 
     def slow_policy(obs, p):
@@ -693,3 +697,37 @@ def test_stop_latch_time(_own_stop_latch, text, trips):
         _time.sleep(0.01)
         runner.clear_estop_latch()
         assert not runner._check_stop_latch() and not runner._estop_latched.is_set()
+
+
+def test_a_deadline_passed_while_the_streaming_chunk_runs_out_times_out_without_a_check():
+    calls = []
+    runner = LiveCellPolicyRunner(
+        cell=_ServoCell(_band_start()), policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={},
+        every_s=0.0, step_s=0.1, stage1_timeout_s=0.8, stage1_handover="hover",
+        hover_check=lambda f, p: calls.append(1) or (True, "blue centred"), hover_max_misses=3,
+        stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())  # the first chunk (1.6 s) ends in the band, past the 0.8 s
+    assert not res.ok and res.error_kind == "timeout", res.reason
+    assert calls == []
+
+
+def test_a_streaming_chunk_that_runs_out_of_the_hover_band_is_no_miss():
+    """Checked once at rest in the band, then seen in it as a rising chunk starts and out of it (above) when that has
+    run out: no second check and no second miss."""
+    calls, n = [], {"policy": 0}
+    start = _descend(_band_start(), -0.03)  # TCP z 0.145, in the band
+
+    def up_then_hold(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], float)
+        end = _descend(q, 0.04) if n["policy"] == 1 else q  # 0.145 -> 0.185, out of the band
+        return q + np.linspace(1 / 16, 1, 16)[:, None] * (end - q), None
+
+    runner = LiveCellPolicyRunner(
+        cell=_TimedCell(start), policy_fn=up_then_hold, fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, step_s=0.05, stage1_timeout_s=2.5, stage1_handover="hover",
+        hover_check=lambda f, p: calls.append(1) or (False, "no block"), hover_max_misses=2,
+        stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and res.reason == "stage 1 timeout reached", res.reason
+    assert calls == [1] and n["policy"] >= 2
