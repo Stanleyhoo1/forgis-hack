@@ -449,14 +449,19 @@ class ResilientCell:
     def _retry(self, name, fn, a, k):
         from cell_api.client import NoAnswer
         t0 = time.monotonic()
+        motion = name not in self.READS
         while True:
+            if motion:  # a gripper command sent again after reconnecting: never once the run halted meanwhile
+                self._guard(name)
             try:
                 return fn(*a, **k)
             except NoAnswer as e:
                 if time.monotonic() - t0 > self._budget:
                     self.halt(f"{name}: no answer from the cell")
                     raise RunAborted(f"{name}: no answer from the cell ({e})") from e
-                self._state_when_back(f"{name}: {e}", t0)
+                st = self._state_when_back(f"{name}: {e}", t0)
+                if motion and _halt_like(st.get("mode")):
+                    self.halt(f"{name}: arm mode {st.get('mode')!r} after reconnecting")
 
     def _grip(self, name, fn, a, k):
         from cell_api import CellError

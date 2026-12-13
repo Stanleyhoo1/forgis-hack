@@ -267,3 +267,24 @@ def test_a_lost_block_or_still_stuck_after_a_release_ends_the_run(monkeypatch, h
         pb.place_in_box(rc, _Runner(rc), threading.Event(), "KIT", "blue", None, b"ref")
     assert rc.halted
     _all_motion_refused(rc, stub)
+
+
+@pytest.mark.parametrize("via", ["watch", "mode"])
+def test_a_gripper_command_is_not_resent_after_a_halt_during_reconnect(via):
+    stub = StubCell()
+    rc = pb.ResilientCell(stub, budget_s=60.0)
+    stub.fail.append(NoAnswer("no answer from the cell in 60 s: gripper_stop sent (ok)"))
+    state = stub.state
+
+    def back():  # the cell answers again: a stop was latched (or is showing) meanwhile, then reset
+        if via == "watch":
+            rc.halt("arm mode 'protective_stop'")
+            return state()
+        return dict(state(), mode="protective_stop")
+
+    stub.state = back
+    with pytest.raises(pb.RunAborted):
+        rc.gripper_move(0.05, 40.0)
+    stub.state = state
+    assert stub.motions == ["gripper_move"]
+    _all_motion_refused(rc, stub)
