@@ -33,7 +33,7 @@
 - **Optical inspection limits (`cam2` hover, recall-biased — not "zero-leak"):**
   - **`beige 1`** — missing middle metal column (good/defect metal score overlaps `0–0.11` on every labelled `cam2` shot).
   - **`black 3`** — hairline crack on the black housing ridge.
-  - **`blue 3`** — closed-side scratches *(open-side `cam2` cannot see the underside; `cam1` pass-only mode routes failed blue presentations to rim flip rather than rejecting directly)*.
+  - **`blue 3`** — closed-side scratches *(known miss: open-side `cam2` cannot see the underside, and `cam1` sees the OPEN face of a closed-side-up block, so `cam1` cannot catch `blue 3` either)*.
   - **`black 1`** — single missing clamp screw recessed down a dark shaft *(opt-in `--black-metal-gate` under review: `5/5` caught offline, `0/38` good false rejects)*.
 - **Workspace safety limit:** **`cam1` 7 cm keep-out corner** — the planner refuses picks/knock-offs inside `cam1`'s keep-out capsule to prevent camera collision; blocks resting there are safely left untouched. **During a judged run, do NOT move keep-out blocks by hand** *(outside a judged run, or only if judges explicitly ask after the run has stopped, slide them ~10 cm toward the middle with the arm idle and relaunch)*.
 
@@ -45,7 +45,7 @@
 2. **False `STILL STUCK` halt** *(both pink tips visually empty, block already in box)*:
    - Relaunch with a timestamped log (never overwrite the first log):
      ```bash
-     ~/forgis-bench/run_kit.sh --repeat 0 --fast 2>&1 | tee -i logs/kit_run_$(date +%H%M%S).log
+     ~/forgis-bench/run_kit.sh --repeat 0 --fast 2>&1 | tee -i ~/forgis-bench/logs/kit_run_$(date +%H%M%S).log
      ```
    - Already-boxed blocks stay put; counts & drop heights reset cleanly (`85 mm` kit / `145 mm` reject) and the bench continues on remaining blocks (~30 s total cost).
 3. **Block actually hooked on a pink fingertip:**
