@@ -67,3 +67,16 @@ def test_off_by_default(monkeypatch):
 
 def test_the_cap_stays_below_every_fast_speed():
     assert pb.FAST_INBIN_MAX < 0.10
+
+
+def test_no_inbin_keeps_the_runner_speed_below_and_fast_above():
+    """Safety review: nudge:down (no_inbin) ends 16 mm over the floor right above a block: its part under the rims
+    keeps the runner's speed, its free-air part above them still runs fast."""
+    r = _Runner([0.30, 0.50, 0.32])
+    pb.move_l(r, [0.20, 0.60, 0.08], Q, None, no_inbin=True)
+    assert [m[1] for m in r.moves] == [pb.FAST["lin"], None]
+
+
+def test_nudge_down_is_marked():
+    import inspect
+    assert 'label="nudge:down",\n           no_inbin=True' in inspect.getsource(pb.nudge)

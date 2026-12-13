@@ -645,6 +645,7 @@ class _ik_speed:
 def move_l(runner, xyz, q, stop, **kw):
     """runner._safe_move_l, dropping keywords this checkout's version doesn't take (check_platform is #37's).
     --fast: free-space legs at FAST["lin"] (see FAST); a move crossing the threshold height is split there."""
+    no_inbin = bool(kw.pop("no_inbin", False))  # --fast-inbin: not for this move (it ends right above a block)
     if FAST["on"] and kw.get("speed") is None:
         fs = _fast_speed(runner, xyz)
         if fs is not None:
@@ -655,11 +656,12 @@ def move_l(runner, xyz, q, stop, **kw):
                 mid, descending = sp
                 k1, k2 = dict(kw), dict(kw)
                 (k1 if descending else k2)["speed"] = FAST["lin"]
+                k1["no_inbin"] = k2["no_inbin"] = no_inbin
                 k1["label"] = f"{kw.get('label') or 'move'}:{'fast' if descending else 'slow'}-part"
                 k2["label"] = f"{kw.get('label') or 'move'}:{'slow' if descending else 'fast'}-part"
                 move_l(runner, mid, q, stop, **k1)
                 return move_l(runner, xyz, q, stop, **k2)
-    if FAST["on"] and FAST["inbin"] and kw.get("speed") is None:
+    if FAST["on"] and FAST["inbin"] and kw.get("speed") is None and not no_inbin:
         # --fast-inbin (Stanley 12-13, 'quite slow'): a default-speed move_l the --fast rule keeps slow (under the
         # rims) is a NON-contact move by construction - every contact move passes its own explicit speed (feel 5 mm/s,
         # drag 2 cm/s, set-downs 1 cm/s) and the guarded descent is the runner's own (runner.move_l_speed, untouched)
@@ -2446,7 +2448,9 @@ def nudge(cell, runner, stop, plan) -> bool:
     transit = runner._effective_transit_z_m()
     move_l(runner, [float(press[0]), float(press[1]), transit], q, stop, check_walls=True, opening_mm=0.0, label="nudge:above")
     move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(0.016)], q, stop, check_walls=True, opening_mm=0.0,
-           monotonic_z_dir="down", label="nudge:down")
+           monotonic_z_dir="down", label="nudge:down",
+           no_inbin=True)  # ends 16 mm over the floor right above a block (a stacked pair is 10-12 mm): never at
+           # --fast-inbin's speed (safety review 12-13); the --fast split above the rims still applies
     f0 = _force(cell)
     tips = 0.016
     touched = False
