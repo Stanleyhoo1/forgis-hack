@@ -1404,8 +1404,9 @@ def annotate_survey(jpeg: bytes, parts: list[dict], chosen) -> None:
         print(f"   (no survey picture: {e})")
 
 
-def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> None:
-    """cam2 straight over the block at the inspection height (source_above's orientation), gripper pre-opened."""
+def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> float:
+    """cam2 straight over the block at the inspection height (source_above's orientation), gripper pre-opened.
+    Returns the hover's actual offset from the usual height (dz, plus any rise to clear a wall or cam1's zone)."""
     from forgis import fk
     T = fk.fk(np.radians(json.loads((WT / "config" / "poses.json").read_text())["source_above"]["joints_deg"]))
     qs = quat_from_R(T[:3, :3])
@@ -1427,11 +1428,24 @@ def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> None:
         if hz > fz + runner.inspect_height_m + 1e-6:
             print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
         open_gripper_mm(runner, pre, stop)
+        if not CAM1_HOVER and cell is not None:
+            # a lowered close-up: the wall check sees the move's ends only, so a straight move that crosses cam1's
+            # zone goes up to rim-clearing height first, across, then straight down
+            from forgis import tool as Tl
+            cx, cy, cz = (float(v) for v in cell.state()["tcp_pose"][:3])
+            if cam1_crosses(runner, (cx, cy), (hx, hy)):
+                sb = runner.floor.source_bin
+                safe = max(cz, hz, float(sb.wall_top_z_m) + Tl.RIM_TIPS_CLEARANCE_M + Tl.FINGERTIP_BELOW_TCP_M)
+                if safe > cz + 1e-6:
+                    move_l(runner, [cx, cy, safe], qs, stop, check_walls=True, opening_mm=pre,
+                           monotonic_z_dir="up", label="hover lift (cam1 zone)")
+                move_l(runner, [hx, hy, safe], qs, stop, check_walls=True, opening_mm=pre, label="hover across")
         move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
     finally:
         CAM1_HOVER = False
     time.sleep(0.5)
     runner._target_xyz = [x, y, fz]
+    return hz - fz - runner.inspect_height_m
 
 
 ALIGN_MAX_DEG = 30  # jaws this far off a flat block's short axis still turn it square onto that side (< 45)
@@ -2050,8 +2064,8 @@ def knock_off(cell, runner, stop, side: int, tips_above_rim: float) -> None:
 
 def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     """After a release: back to check_pose, fully open, compare with the empty reference. A block stuck on a finger is
-    knocked off against the near wall's rim (tips 12 mm over it, then 6 mm), re-checking after each. True if the jaws
-    end up empty."""
+    knocked off against the near wall's rim (tips 12 mm over it, then 6 mm), re-checking after each; not while cam1's
+    keep-out is on (that rim is in it): then any stuck block returns False at once. True if the jaws end up empty."""
     pose, qv = check_pose()
     move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
     cell.gripper_open()
@@ -2078,8 +2092,8 @@ STUCK_MSG = ("jaws not clear after the release (STILL STUCK after the knocks, or
 
 
 class StuckBlock(RunAborted):
-    """A block stays on a finger after the knocks: the run stops (someone takes it off by hand). A RunAborted, so no
-    pick-retry handler catches it."""
+    """A block stays on a finger after the release (after the knocks, or at once while cam1's keep-out is on: no
+    knock-off there): the run stops (someone takes it off by hand). A RunAborted, so no pick-retry handler catches it."""
 
 
 GRASP_LOWER_M = 0.0  # --grasp-lower: tips this much under #34's mid-block height (2.5 mm over the floor)
@@ -2654,7 +2668,7 @@ def capture_block(cell, runner, stop, args) -> bool:
     saved = 0
     for dx, dy, dz in shots:
         try:
-            hover_over(cell, runner, stop, (p["c"][0] + dx, p["c"][1] + dy), colour, dz=dz)
+            dz_actual = hover_over(cell, runner, stop, (p["c"][0] + dx, p["c"][1] + dy), colour, dz=dz)
         except RuntimeError as e:
             retryable(cell, stop, e)
             print(f"   (skip a shot: {e})")
@@ -2669,7 +2683,8 @@ def capture_block(cell, runner, stop, args) -> bool:
         with open(out_dir / "labels.jsonl", "a") as f:
             f.write(json.dumps({"file": f"{stamp}_{args.label}.jpg", "label": args.label, "camera": "cam2",
                                 "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "tcp_pose": list(st["tcp_pose"]),
-                                "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, dz]}) + "\n")
+                                "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, dz_actual],
+                                "dz_requested_m": dz}) + "\n")
         saved += 1
     print(f"   saved {saved} shots to {out_dir}")
     return saved > 0
@@ -3009,6 +3024,13 @@ def main() -> int:
     AUTO = args.auto
     global RIM_WALL
     RIM_WALL = args.rim_wall
+    if args.cam1_wall < 0:
+        print("not moving: --cam1-wall must be >= 0 (0 turns cam1's keep-out off)")
+        return 1
+    if args.cam1_wall > 0 and args.mode in ("empty", "block", "pick"):
+        print(f"not moving: --mode {args.mode} (the tilt flip) puts the upper arm in cam1's keep-out margin; "
+              "use --mode kit/pickrim/rim (or --cam1-wall 0)")
+        return 1
 
     from cell_api import Cell
     load_dotenv(REPO / ".env")
@@ -3092,11 +3114,15 @@ def main() -> int:
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
+            if getattr(cell, "halted", None) or stop.is_set():
+                print(f"aborted ({getattr(cell, 'halted', None) or 'stop requested'}): the arm stays where it is "
+                      "(jog_home.py h lifts first, then goes home)")
+                return 1
             if ok == "cam1":
                 print(f"\nDONE: {CAM1_LEFT} block(s) left within {CAM1_WALL_M * 100:.0f} cm of the near wall (cam1 "
                       "keep-out): move them toward the middle by hand to go on")
                 return 1
-            if not ok or getattr(cell, "halted", None):
+            if not ok:
                 print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
                 return 1
         return 0
