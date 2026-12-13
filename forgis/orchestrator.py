@@ -1073,6 +1073,7 @@ class LiveCellPolicyRunner:
                 self.cell.servo_start()
                 servo_started = True
             hover_misses = 0
+            streaming_from_rest = False  # streaming restarts after a hover check: time the batch like stop-and-go
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
@@ -1098,6 +1099,7 @@ class LiveCellPolicyRunner:
                     if servo_started and not self.stop_and_go:
                         self._safe_servo_stop()
                         servo_started = False
+                        streaming_from_rest = True
                         settle_end = time.monotonic() + self.stop_and_go_settle_s
                         while time.monotonic() < settle_end and not (
                             stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
@@ -1157,6 +1159,7 @@ class LiveCellPolicyRunner:
                         elapsed_s=time.monotonic() - t0,
                     )
                 elapsed = time.monotonic() - obs["at"]
+                from_rest = self.stop_and_go or streaming_from_rest
 
                 times, positions = [], []
                 for idx, row in enumerate(targets_arr):
@@ -1167,8 +1170,8 @@ class LiveCellPolicyRunner:
                             break
                         t_rel = (idx + 1) * self.step_s
                     else:
-                        t_rel = (idx + 1) * self.step_s - elapsed
-                    if (t_rel <= 0.02 and not self.stop_and_go) or t_rel > 2.95:
+                        t_rel = (idx + 1) * self.step_s - (0.0 if from_rest else elapsed)
+                    if (t_rel <= 0.02 and not from_rest) or t_rel > 2.95:
                         continue
                     clamped = np.clip(row, low, high)
                     times.append(round(t_rel, 4))
@@ -1204,7 +1207,7 @@ class LiveCellPolicyRunner:
                         times,
                         max_speed_rad_s=self.max_servo_speed_rad_s,
                         max_first_jump_rad=self.max_servo_jump_rad,
-                        obs_latency_s=0.0 if self.stop_and_go else elapsed,
+                        obs_latency_s=0.0 if from_rest else elapsed,
                         q_send=q_send,
                     )
                     if not spd_ok:
@@ -1221,8 +1224,8 @@ class LiveCellPolicyRunner:
                     # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
                     # obs["position"] + [t + elapsed for t in times] so inference latency doesn't cause false refusals).
                     arm_moved = float(np.max(np.abs(q_send - obs["position"]))) > 1e-4
-                    fk_current = q_send if (arm_moved or self.stop_and_go) else obs["position"]
-                    fk_times = times if (arm_moved or self.stop_and_go) else [round(t + max(0.0, elapsed), 4) for t in times]
+                    fk_current = q_send if (arm_moved or from_rest) else obs["position"]
+                    fk_times = times if (arm_moved or from_rest) else [round(t + max(0.0, elapsed), 4) for t in times]
                     try:
                         fk_ok, fk_reason = active_fk(positions, current=fk_current, times=fk_times)
                     except TypeError:
@@ -1265,6 +1268,7 @@ class LiveCellPolicyRunner:
                         if not servo_started and hasattr(self.cell, "servo_start"):
                             self.cell.servo_start()  # after a hover check at rest
                             servo_started = True
+                            streaming_from_rest = False
                             # a stop that reached the idle cell during servo_start found nothing to stop: re-check
                             if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                                 break
