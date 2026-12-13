@@ -478,6 +478,32 @@ def check_servo_speed_fence(
     return True, "ok"
 
 
+HOVER_TCP_Z_M = (0.08, 0.16)  # run 2's 13 stage-1 demos hold their final hover at TCP z 0.089-0.146 m (FK)
+HOVER_MAX_TILT_DEG = 10.0  # fallback_pick's MAX_WALL_TILT_DEG: a more tilted hover makes the grasp's descent refuse
+STAGE1_HANDOVERS = ("pause", "hover")
+
+
+def hover_target_centred(bgr: np.ndarray, prompt: str, max_center_frac: float = 0.15) -> tuple[bool, str]:
+    """(done, why): cam2 shows a block of the prompt's colour (any colour for a colour-agnostic prompt) centred."""
+    import re
+
+    from forgis.defect import CROP_FRAC, find_block
+    from forgis.kit_state import VALID_COLORS
+
+    # find_block's area limits are for the inspector's CROP_FRAC centre crop, not the full frame
+    h, w = bgr.shape[:2]
+    ch, cw = round(h * CROP_FRAC), round(w * CROP_FRAC)
+    crop = bgr[(h - ch) // 2 : (h - ch) // 2 + ch, (w - cw) // 2 : (w - cw) // 2 + cw]
+    block = find_block(crop, max_center_dist_frac=max_center_frac / CROP_FRAC)
+    if block is None:
+        return False, "no block centred in cam2"
+    m = re.search(r"the (\w+) terminal block", prompt.lower())
+    want = m.group(1) if m and m.group(1) in VALID_COLORS else None
+    if want and block.color != want:
+        return False, f"{block.color} block centred in cam2, want {want}"
+    return True, f"{block.color} block centred in cam2"
+
+
 class LiveCellPolicyRunner:
     """Connects the orchestrator to UR12e_2 via forgis.cell and a pluggable GR00T policy callable.
 
@@ -512,6 +538,11 @@ class LiveCellPolicyRunner:
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
         camera_views: dict[str, Any] | None = None,
+        stage1_handover: str = "pause",
+        hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
+        hover_max_tilt_deg: float = HOVER_MAX_TILT_DEG,
+        hover_max_misses: int = 2,
+        hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
         stop_and_go: bool = False,
         stop_and_go_steps: int = 16,
         stop_and_go_settle_s: float = 0.3,
@@ -519,6 +550,17 @@ class LiveCellPolicyRunner:
         stop_and_go_still_tol_rad: float = 0.002,
         frame_source: Any | None = None,
     ) -> None:
+        if stage1_handover not in STAGE1_HANDOVERS:
+            raise ValueError(f"stage1_handover must be one of {STAGE1_HANDOVERS}")
+        # "pause": stage 1 ends at the first still_hold_s pause. "hover": a pause ends it only at hover height with
+        # the named block centred in cam2; run 2's demos pause mid-approach (9/13 would stop 16-59 % of the way).
+        self.stage1_handover = stage1_handover
+        self.hover_tcp_z_m = (float(hover_tcp_z_m[0]), float(hover_tcp_z_m[1]))
+        self.hover_max_tilt_deg = float(hover_max_tilt_deg)
+        # settled hovers at hover height without the named block under cam2 before handing to scripted stage 1
+        # (0: wait for the timeout). Live, run 2 settles over remembered spots, not the named block.
+        self.hover_max_misses = int(hover_max_misses)
+        self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
         self.policy_fn = policy_fn
@@ -870,6 +912,7 @@ class LiveCellPolicyRunner:
             if hasattr(self.cell, "servo_start") and not self.stop_and_go:  # stop-and-go: one servo per chunk
                 self.cell.servo_start()
                 servo_started = True
+            hover_misses = 0
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
@@ -1049,13 +1092,41 @@ class LiveCellPolicyRunner:
                 disp = float(np.max(np.abs(obs["position"] - start_pos)))
                 cmd_speed = float(np.max(np.abs(targets_arr[0] - obs["position"]))) / self.step_s
                 if stop_on_pause:
-                    if disp >= 0.05 and cmd_speed < self.still_rad_s:
+                    # the whole chunk, not just its first step: stop-and-go has already run it from this obs
+                    sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
+                    steps_s = self.step_s * np.arange(1, len(sent) + 1)
+                    chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
+                    if disp >= 0.05 and chunk_speed < self.still_rad_s:
                         still_since = still_since or time.monotonic()
                         if time.monotonic() - still_since >= self.still_hold_s:
+                            # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
+                            settled = self.stop_and_go and self.stage1_handover == "hover"
+                            chk = self._observe_for_policy()[0] if settled else obs
+                            done, why = self._stage1_done(chk, prompt)
+                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                                break
+                            if not done and self.stage1_handover == "hover" and self._hover_gates(chk) is None:
+                                hover_misses += 1
+                                if self.hover_max_misses and hover_misses >= self.hover_max_misses:
+                                    # a clean, settled end like the timeout's: the orchestrator lifts and runs scripted
+                                    return StageResult(
+                                        ok=False,
+                                        reason=f"settled at hover height {hover_misses}x without the named block "
+                                               f"({why})",
+                                        error_kind="timeout",
+                                        min_gripper_width_m=min_width,
+                                        last_gripper_width_m=last_width,
+                                        steps=steps,
+                                        elapsed_s=time.monotonic() - t0,
+                                    )
+                            if not done:
+                                still_since = None  # a pause on the way: keep servoing
+                                time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
+                                continue
                             keep_servo_alive = True
                             return StageResult(
                                 ok=True,
-                                reason="inspection pause reached",
+                                reason=f"inspection pause reached ({why})",
                                 min_gripper_width_m=min_width,
                                 last_gripper_width_m=last_width,
                                 steps=steps,
@@ -1108,6 +1179,36 @@ class LiveCellPolicyRunner:
             steps=steps,
             elapsed_s=time.monotonic() - t0,
         )
+
+    def _stage1_done(self, obs: dict[str, Any], prompt: str) -> tuple[bool, str]:
+        if self.stage1_handover == "pause":
+            return True, "pause"
+        why = self._hover_gates(obs)
+        if why is not None:
+            return False, why
+        try:
+            return self.hover_check(obs["images"]["cam2"], prompt)
+        except Exception as exc:
+            return False, f"hover check error: {exc}"
+
+    def _hover_gates(self, obs: dict[str, Any]) -> str | None:
+        """Why the latest pose / obs can't be a hover (None: hover height, tool near vertical, cam2 frame)."""
+        tcp = self._last_telemetry.tcp_pose
+        lo, hi = self.hover_tcp_z_m
+        if len(tcp) < 3 or not lo <= tcp[2] <= hi:
+            return f"TCP z {tcp[2]:.3f} m outside hover {lo}-{hi} m" if len(tcp) >= 3 else "no TCP pose"
+        if len(tcp) < 7:
+            return "no TCP orientation"
+        qx, qy, qz, qw = (float(v) for v in tcp[3:7])
+        n2 = qx * qx + qy * qy + qz * qz + qw * qw
+        if not n2 > 0.0:
+            return "bad TCP orientation"
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, 2.0 * (qx * qx + qy * qy) / n2 - 1.0))))
+        if tilt > self.hover_max_tilt_deg:
+            return f"tool tilted {tilt:.1f} deg from straight down (max {self.hover_max_tilt_deg:g})"
+        if obs.get("images", {}).get("cam2") is None:
+            return "no cam2 frame"
+        return None
 
     def run_stage1(self, prompt: str, stop_event: threading.Event, **_: Any) -> StageResult:
         return self._run_servo_loop(prompt, stop_event, stop_on_pause=True, timeout_s=self.stage1_timeout_s)
@@ -1728,6 +1829,37 @@ class KittingOrchestrator:
                     return
                 if self.kit.is_complete():
                     break
+                if (
+                    self.stage1_mode == "learned"
+                    and (cycle > 1 or not self.auto_home_on_start)
+                    and getattr(self.runner, "policy_fn", True) is not None  # no policy: stage 1 refuses, don't move
+                ):
+                    # run 2's demos all start near home; a learned stage 1 from anywhere else is off its data
+                    self._set_state(Stage.HOMING, f"Cycle {cycle}: homing before learned stage 1...", "", "")
+                    servo_stop = getattr(self.runner, "_safe_servo_stop", None)
+                    if callable(servo_stop):
+                        servo_stop()  # a skipped block leaves stage 1's hover servo running; go_home needs 'ready'
+                    try:
+                        self._call_go_home(self.fallback_runner)
+                    except Exception as exc:
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
+                        else:
+                            try:
+                                from forgis.cell import MoveRefused
+                            except ImportError:
+                                MoveRefused = ()  # type: ignore[assignment,misc]
+                            if not isinstance(exc, MoveRefused):  # a move may have been sent: stop the arm
+                                self.emergency_stop()
+                            else:  # nothing was sent, but the servo_stop above may have failed: stop, unlatched
+                                soft = getattr(self.runner, "soft_stop", None)
+                                if callable(soft):
+                                    soft()
+                            self._set_state(Stage.ERROR, f"Homing before learned stage 1 failed: {exc}", "", "")
+                        return
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
+                        return
                 # Always clear previous cycle's fallback target so learned Stage 1 + scripted Stage 2 can NEVER reuse it!
                 clear_t = getattr(self.fallback_runner, "clear_target", None)
                 if callable(clear_t):
