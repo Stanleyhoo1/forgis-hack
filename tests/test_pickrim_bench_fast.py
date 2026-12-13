@@ -278,3 +278,25 @@ def test_landing_error_at_the_split_keeps_the_fast_part_over_the_rule(descending
     assert len(seen) == 2 and len(fast) == 1
     for s0, s1 in fast:
         assert min(s0[2], s1[2]) >= Z_THR - 1e-9
+
+
+
+def test_ik_fallback_keeps_its_speed_inside_move_l_and_descents():
+    """--fast's move_j 0.25 is for named-pose moves: during a move_l (and a guarded descent) the runner's
+    move_j_speed - fallback_pick's ik_speed - is the pre-fast value, and 0.25 again after (Yubo's review MEDIUM)."""
+    r = _Runner([0.24, 0.60, 0.30])
+    pb.FAST["ik_speed"], r.move_j_speed = 0.15, 0.25
+    seen = []
+    def _ml(xyz, q, stop, **kw):
+        seen.append(r.move_j_speed)
+        r.tcp = list(xyz)
+
+    r._safe_move_l = _ml
+    r._guarded_descend = lambda xyz, q, stop, **kw: seen.append(r.move_j_speed) or (True, "")
+    pb.move_l(r, [0.24, 0.60, 0.05], Q, None)  # split: two _safe_move_l calls
+    pb.guarded_descend(r, [0.24, 0.60, 0.03], Q, None, lift_to_z=0.30)
+    assert seen and all(v == 0.15 for v in seen) and r.move_j_speed == 0.25
+    pb.FAST["on"] = False  # without --fast nothing is swapped
+    r.move_j_speed = 0.15
+    pb.move_l(r, [0.24, 0.60, 0.29], Q, None)
+    assert seen[-1] == 0.15 and r.move_j_speed == 0.15

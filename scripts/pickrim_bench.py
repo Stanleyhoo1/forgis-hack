@@ -582,7 +582,7 @@ def _kw_ok(fn, kw: dict) -> dict:
 
 
 FAST = {"on": False, "lin": 0.15, "clear_m": 0.03, "held_m": 0.008, "rim_ref_m": 0.125, "pre_tips_m": 0.045,
-        "descent": False, "log": None, "split_margin_m": 0.002}
+        "descent": False, "log": None, "split_margin_m": 0.002, "ik_speed": None}
 # --fast (Yubo's review 09:51: approach OK in principle, opt-in, every contact move unchanged): a move_l asked for at
 # the default speed runs at FAST["lin"] only when the fingertips - and a held block, held_m below them - stay at least
 # clear_m above max(the grey bin's rim, rim_ref_m: the boxes' rims) at BOTH ends: a straight line between two such
@@ -624,6 +624,24 @@ def _fast_split(runner, xyz):
     return [cur[i] + t * (float(xyz[i]) - cur[i]) for i in range(3)], z1 < z0
 
 
+class _ik_speed:
+    """--fast sets runner.move_j_speed 0.25 for the named-pose move_j's; inside a move_l or guarded descent the IK
+    fallback (fallback_pick's ik_speed=self.move_j_speed: its in-bin rotations) keeps the speed it had before --fast
+    (Yubo's --fast review MEDIUM, 12-13)."""
+
+    def __init__(self, runner):
+        self.r, self.saved = runner, None
+
+    def __enter__(self):
+        if FAST["on"] and FAST["ik_speed"] is not None:
+            self.saved, self.r.move_j_speed = self.r.move_j_speed, FAST["ik_speed"]
+
+    def __exit__(self, *exc):
+        if self.saved is not None:
+            self.r.move_j_speed = self.saved
+        return False
+
+
 def move_l(runner, xyz, q, stop, **kw):
     """runner._safe_move_l, dropping keywords this checkout's version doesn't take (check_platform is #37's).
     --fast: free-space legs at FAST["lin"] (see FAST); a move crossing the threshold height is split there."""
@@ -649,12 +667,14 @@ def move_l(runner, xyz, q, stop, **kw):
         FAST["log"].append({"kind": "move_l", "label": kw.get("label"), "speed": kw.get("speed"), "start": start,
                             "end": [float(v) for v in xyz] + [float(v) for v in q],
                             "opening_mm": kw.get("opening_mm")})
-    return runner._safe_move_l([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._safe_move_l, kw))
+    with _ik_speed(runner):
+        return runner._safe_move_l([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._safe_move_l, kw))
 
 
 def guarded_descend(runner, xyz, q, stop, lift_to_z: float, **kw) -> None:
     """runner._guarded_descend; #34's newer version returns (ok, reason): on a failed descent lift straight up, raise."""
-    res = runner._guarded_descend([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._guarded_descend, kw))
+    with _ik_speed(runner):
+        res = runner._guarded_descend([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._guarded_descend, kw))
     if isinstance(res, tuple) and not res[0]:
         move_l(runner, [xyz[0], xyz[1], lift_to_z], q, stop, check_walls=False, monotonic_z_dir="up",
                label="descent-abort:up")
@@ -3251,6 +3271,7 @@ def main() -> int:
         FAST["on"], FAST["lin"] = True, min(0.15, float(args.fast_speed))
         if args.fast_descent is not None:
             FAST["descent"], FAST["pre_tips_m"] = True, max(0.04, float(args.fast_descent))
+        FAST["ik_speed"] = runner.move_j_speed  # the IK fallback inside move_l keeps it (_ik_speed)
         runner.move_j_speed = 0.25
         FAST["log"] = []  # every move, checked after the run (fast_log_report)
         print(f"--fast: free-space move_l {FAST['lin']:.2f} m/s (tips >= {FAST['clear_m'] * 100:.0f} cm over the rims), "
@@ -3369,7 +3390,7 @@ def fast_log_report(runner) -> None:
     f.write_text(json.dumps(log, default=float))
     print(f"\n--fast check: {len(log)} moves logged -> {f}")
     print(f"  fast move_l legs {len(fast)}: lowest tips (held block incl.) {min(lows, default=float('nan')) - ref:.3f} m over "
-          f"the reference rim {ref:.3f} (rule >= {FAST['clear_m']:.3f}); below the rule: {len(bad)}"
+          f"the reference rim {ref:.3f} (rule >= {FAST['clear_m']:.3f}); below the rule: {len(bad)}{' -> FAIL' if bad else ' -> PASS'}"
           + (f" -> {[m.get('label') for m in bad]}" if bad else " (none)"))
     print(f"  fast grasp descents: {len(pre)} ({'--fast-descent on' if FAST['descent'] else 'off'}); "
           f"move_j at {runner.move_j_speed} rad/s")
