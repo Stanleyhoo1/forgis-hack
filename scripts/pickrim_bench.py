@@ -2574,6 +2574,53 @@ GRIP_FORCE_SHORT_N = 60.0  # --grip-force-short: the short grip (fingers on the 
 RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
 
 
+LOW_APPROACH = {"on": True}  # --no-low-approach turns it off
+
+
+def low_approach_target(runner, cur, x: float, y: float, grasp_z: float, above_z: float, preopen: float, colour: str):
+    """Stanley (12-13): 'it's quite slow redoing a lot of moves'. After the hover close-up the TCP is low (z ~0.12, tips
+    ~9 cm over the floor, under the rim) a few cm from the block; G1 went back UP to above_z (the transit height, 0.26)
+    only to turn the claw, then G2 came down 25 cm under guard: ~7 s a cycle. Turn lower instead:
+    - at hover height, when the open gripper clears the walls in EVERY direction (check_bin_wall_clearance without a
+      quat: the largest reach all round) at both the current and the target xy - the turn and the short straight move
+      between can't reach a (straight) wall; blocks are 5-12 mm tall, the tips 9 cm over the floor;
+    - else at rim height: rise STRAIGHT UP first (no turn) until the tips are RIM_TURN_CLEAR_M over the rim, then turn
+      there (nothing below the rim to reach; checked the same way).
+    Returns (rise_z or None, [x, y, turn z]) or None: the usual high route."""
+    if not LOW_APPROACH["on"]:
+        return None
+    hz = float(cur[2])
+    if not (grasp_z + 0.03 < hz < above_z - 0.03):
+        return None
+    if math.dist((float(cur[0]), float(cur[1])), (x, y)) > 0.08:  # not hovering over this block: the high route
+        return None
+    from forgis import tool as _T
+
+    def clear(z):
+        for px, py in ((float(cur[0]), float(cur[1])), (x, y)):
+            ok, why = runner.check_bin_wall_clearance(px, py, z, opening_mm=preopen, quat=None, color=colour)
+            if not ok:
+                return False, why
+        return True, ""
+    ok, why = clear(hz)
+    if ok:
+        return None, [x, y, hz]
+    # the lowest height (5 mm steps from just over the rim) where the wall check passes all round: it has its own
+    # margin for the open tips (live model: near the walls ~0.15-0.20)
+    rz = max(hz + 0.005, float(runner.floor.source_bin.wall_top_z_m) + _T.FINGERTIP_BELOW_TCP_M + RIM_TURN_CLEAR_M)
+    why2 = ""
+    while rz < above_z - 0.03:
+        ok2, why2 = clear(rz)
+        if ok2:
+            return rz, [x, y, rz]
+        rz += 0.005
+    print(f"   claw turns up high: no lower height clears the walls all round ({str(why2)[:80]})")
+    return None
+
+
+RIM_TURN_CLEAR_M = 0.015  # low approach: tips this far over the grey bin's rim for a turn near the walls
+
+
 def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
                    expect: dict | None = None) -> tuple[list[float], float, tuple]:
     """After run_stage1's hover: yaw from the block itself, pre-open, approach, guarded descent, partial close-stop,
@@ -2612,8 +2659,25 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     print(f"   grasp: {side} grip, claw {a_deg:+d} deg off (at {math.degrees(th) % 360:.0f} deg), pre-open "
           f"{preopen:.0f} mm{' - the jaws turn it square as they close' if a_deg else ''}")
     open_gripper_mm(runner, preopen, stop)
-    ask(f"G1) above the block at the grasp angle: {[round(v, 4) for v in above]}")
-    move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach")
+    cur = cell.state()["tcp_pose"]
+    plan_low = low_approach_target(runner, cur[:3], x, y, grasp_z, float(above[2]), preopen, colour)
+    low = None
+    if plan_low is not None:
+        rise_z, low = plan_low
+        try:
+            if rise_z is not None:  # near a wall: straight up first, no turn, until the tips clear the rim
+                ask(f"G1a) straight up to rim height: TCP z {rise_z:.4f}")
+                move_l(runner, [float(cur[0]), float(cur[1]), rise_z], [float(v) for v in cur[3:7]], stop,
+                       check_walls=True, opening_mm=preopen, monotonic_z_dir="up", label="pick:rise-to-rim")
+            ask(f"G1) turn the claw to the grasp angle {'at rim height' if rise_z else 'at hover height'}: "
+                f"{[round(v, 4) for v in low]}")
+            move_l(runner, low, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach-low")
+        except ValueError as e:  # refused before moving: the usual high route
+            print(f"   low approach refused ({str(e)[:90]}): up to the transit height instead")
+            low = None
+    if low is None:
+        ask(f"G1) above the block at the grasp angle: {[round(v, 4) for v in above]}")
+        move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach")
     if FAST["on"] and FAST["descent"]:  # --fast-descent: fast straight down to pre_tips_m over the floor, then guarded
         from forgis import tool as _T
         pre_z = float(runner.floor.z_at(x, y)) + FAST["pre_tips_m"] + _T.FINGERTIP_BELOW_TCP_M
@@ -3656,6 +3720,8 @@ def main() -> int:
                     "data/inspector/model_live.json if it exists (refit 2026-12-13 with Yubo's capture-mode shots, framed as "
                     "the bench's hover frames blocks: today's falsely rejected good blocks pass, the caught defects still "
                     "caught), else the team's data/inspector/model.json. '' = the team's")
+    ap.add_argument("--no-low-approach", action="store_true",
+                    help="turn the claw to the grasp angle up at the transit height (the old route), never at hover height")
     ap.add_argument("--black-metal-gate", action="store_true",
                     help="kit mode: also REJECT a black open face with excess metal in a clamp cell (a missing screw, "
                          "black 1); offline 5/5 black 1, 0/38 good blacks - opt-in until validated live")
@@ -3708,6 +3774,8 @@ def main() -> int:
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
+    if getattr(args, "no_low_approach", False):
+        LOW_APPROACH["on"] = False
     if getattr(args, "black_metal_gate", False):
         BLACK_GATE["on"] = True
         print("black metal check ON: a black open face with excess metal in a clamp cell (missing screw) -> REJECT")
