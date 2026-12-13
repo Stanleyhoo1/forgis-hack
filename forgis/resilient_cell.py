@@ -1,0 +1,925 @@
+"""Resilient proxy around ``cell_api.Cell`` that rides out transient Wi-Fi / ZMQ drops safely.
+
+Design principles (fail-closed robotics safety):
+- Strict timeouts: ``15 s`` for quick reads/control, ``60 s`` for arm/gripper motions (never ``cell_api``'s
+  600 s default hang), and ``5 s`` for stop commands.
+- Real ``CellError`` replies from the cell (4xx / robot fault / protective stop / soft stop / IK refusal /
+  mode error) are **never** retried and are re-raised immediately.
+- Reads (``state``, ``image``, ``image_array``, ``gripper_state``, ``jog_status``, ``capabilities``,
+  ``record_status``): retried on transient transport drops with short backoff while honoring ``stop_event``.
+- **Absolute targets only**: ``move_l``, ``move_j``, ``gripper_move``, ``gripper_open``, and ``gripper_close``
+  are absolute targets (idempotent when re-sent to the exact same absolute target). Any relative / delta
+  motion (e.g. shake-off twists, nudges, or ``move_c`` arcs through a via point) MUST NEVER auto-resume after
+  an unanswered drop — callers must recompute from fresh ``state()`` (see ``run_motion(...,
+  allow_unanswered_resume=False)``).
+- **Short-outage cap (``max_auto_resume_outage_s = 5.0 s``)**: a dropped motion may auto-resume ONLY when the
+  outage from disconnect to reconnect is strictly ``< 5.0 s``. For outages ``>= 5.0 s``, people may have
+  walked up to a stopped cell, so ``confirm_resume_fn(outage_s, op_name) -> bool`` is consulted (default
+  ``None`` -> fail closed without moving).
+- Unsent absolute moves (``Unreachable``, ``ConnectionRefusedError``, DNS errors before anything reached the
+  cell): wait for reconnect, check outage cap, confirm ``mode == "ready"``, then re-send (capped by
+  ``max_move_retries`` & ``budget_s``).
+- Unanswered absolute moves (``NoAnswer`` after send, read timeout, broken pipe, connection reset):
+  1. Best-effort ``stop()`` / ``gripper_stop()`` so the robot does not move blind.
+  2. Wait for reconnect (honoring ``stop_event`` & ``budget_s``).
+  3. Confirm ``mode == "ready"`` and arm **stillness** across 2 consecutive ``state()`` reads
+     (``moving`` not ``True``, ``max(|dq|) < 0.002 rad`` and ``max(|dp|) < 0.001 m``).
+     If faulted / protective_stop / non-ready / still moving past ``still_timeout_s``, fail closed.
+  4. **Already-at-target check**: if the arm (or gripper for ``gripper_move``) is already at the requested
+     target within tolerance, return cleanly without re-sending!
+  5. Check the short-outage cap (``< 5.0 s`` or explicit ``confirm_resume_fn`` approval), then resume to the
+     exact same absolute target (capped by ``max_move_retries``).
+- **Servo streams (``servo``, ``servo_start``, ``servo_step``, ``servo_move``)**: NEVER auto-retried. On any
+  transient transport error, aggressively attempt ``servo_stop()`` and re-raise immediately so the caller
+  re-observes and sends a fresh chunk from rest through the first-jump fence.
+- **Stop commands (``stop``, ``servo_stop``, ``gripper_stop``, ``jog_stop``)**: always retried aggressively
+  with short ``5 s`` timeout on transient drops (even when ``stop_event`` is set!) so a stop is never lost.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import socket
+import threading
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+try:
+    from cell_api.client import NoAnswer, Unreachable
+    from cell_api.protocol import CellError
+except Exception:  # pragma: no cover - fallback when cell_api is absent in minimal envs
+    class CellError(RuntimeError):
+        pass
+
+    class NoAnswer(CellError):
+        pass
+
+    class Unreachable(NoAnswer):
+        pass
+
+try:
+    import zmq as _zmq
+    _ZMQ_ERROR_TYPES: tuple[type[BaseException], ...] = (_zmq.ZMQError,)
+except Exception:  # pragma: no cover
+    _ZMQ_ERROR_TYPES = ()
+
+try:
+    from forgis.cell import StopRequested
+except Exception:  # pragma: no cover
+    class StopRequested(RuntimeError):
+        pass
+
+
+DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_MOVE_TIMEOUT_S = 60.0
+DEFAULT_STOP_TIMEOUT_S = 5.0
+DEFAULT_BUDGET_S = 180.0
+DEFAULT_STOP_BUDGET_S = 30.0
+DEFAULT_MAX_MOVE_RETRIES = 2
+DEFAULT_MAX_STOP_RETRIES = 6
+DEFAULT_MAX_AUTO_RESUME_OUTAGE_S = 5.0
+DEFAULT_READ_BACKOFF_S = 0.5
+DEFAULT_MAX_READ_BACKOFF_S = 2.0
+DEFAULT_STOP_BACKOFF_S = 0.25
+DEFAULT_POLL_INTERVAL_S = 0.5
+DEFAULT_STILL_SETTLE_S = 0.25
+DEFAULT_STILL_TIMEOUT_S = 30.0
+STILL_MAX_DQ_RAD = 0.002
+STILL_MAX_DP_M = 0.001
+GRIPPER_AT_TARGET_TOL_M = 0.002
+
+_UNSENT_EXTRA_ERRORS: tuple[type[BaseException], ...] = (
+    ConnectionRefusedError,
+    socket.gaierror,
+)
+_UNANSWERED_EXTRA_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+) + _ZMQ_ERROR_TYPES
+
+
+def is_real_cell_error(exc: BaseException) -> bool:
+    """True when ``exc`` is an authoritative ``CellError`` from the cell (NOT a transport drop)."""
+    return isinstance(exc, CellError) and not isinstance(exc, NoAnswer)
+
+
+def is_unsent_error(exc: BaseException) -> bool:
+    """True when ``exc`` indicates the request never left the client (safe to re-send once ready)."""
+    return isinstance(exc, Unreachable) or isinstance(exc, _UNSENT_EXTRA_ERRORS)
+
+
+def is_unanswered_error(exc: BaseException) -> bool:
+    """True when ``exc`` indicates a transport drop AFTER the request may have been sent."""
+    if is_unsent_error(exc):
+        return False
+    if isinstance(exc, NoAnswer):
+        return True
+    return isinstance(exc, _UNANSWERED_EXTRA_ERRORS)
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """True for any retryable transport/timeout drop; strictly False for real ``CellError`` replies."""
+    if is_real_cell_error(exc):
+        return False
+    return is_unsent_error(exc) or is_unanswered_error(exc)
+
+
+def _positive_float(val: float, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {val!r}")
+    return f
+
+
+def _nonneg_float(val: float, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {val!r}")
+    return f
+
+
+def _nonneg_int(val: int, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return int(val)
+
+
+def _finite_vec(values: Any, min_len: int) -> list[float] | None:
+    if not isinstance(values, (list, tuple)) and not hasattr(values, "__iter__"):
+        return None
+    try:
+        out = [float(v) for v in values]
+    except (TypeError, ValueError):
+        return None
+    if len(out) < min_len or not all(math.isfinite(v) for v in out):
+        return None
+    return out
+
+
+class ResilientCell:
+    """Safety-hardened proxy around ``cell_api.Cell`` for unreliable Wi-Fi links."""
+
+    READ_METHODS: frozenset[str] = frozenset({
+        "state",
+        "image",
+        "image_array",
+        "gripper_state",
+        "jog_status",
+        "capabilities",
+        "record_status",
+    })
+    STOP_METHODS: frozenset[str] = frozenset({
+        "stop",
+        "servo_stop",
+        "gripper_stop",
+        "jog_stop",
+    })
+    # Absolute-target arm moves safe to resume after stillness + ready + short-outage checks.
+    # Relative / delta motions and arc moves (move_c) must NEVER auto-resume on unanswered drops.
+    MOVE_METHODS: frozenset[str] = frozenset({
+        "move_l",
+        "move_j",
+    })
+    # Non-absolute arm moves (e.g. arc through via point): retry unsent only, NEVER auto-resume unanswered.
+    NON_ABSOLUTE_MOVE_METHODS: frozenset[str] = frozenset({
+        "move_c",
+    })
+    GRIPPER_MOVE_METHODS: frozenset[str] = frozenset({
+        "gripper_move",
+        "gripper_open",
+        "gripper_close",
+    })
+    # Servo streaming calls: NEVER retried; on transient drop attempt servo_stop() and re-raise immediately.
+    NO_RETRY_SERVO_METHODS: frozenset[str] = frozenset({
+        "servo",
+        "servo_start",
+        "servo_step",
+        "servo_move",
+    })
+
+    def __init__(
+        self,
+        cell: Any,
+        *,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        move_timeout_s: float = DEFAULT_MOVE_TIMEOUT_S,
+        stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
+        connect_timeout_s: float | None = None,
+        budget_s: float = DEFAULT_BUDGET_S,
+        stop_budget_s: float = DEFAULT_STOP_BUDGET_S,
+        max_move_retries: int = DEFAULT_MAX_MOVE_RETRIES,
+        max_stop_retries: int = DEFAULT_MAX_STOP_RETRIES,
+        max_auto_resume_outage_s: float = DEFAULT_MAX_AUTO_RESUME_OUTAGE_S,
+        confirm_resume_fn: Callable[[float, str], bool] | None = None,
+        read_backoff_s: float = DEFAULT_READ_BACKOFF_S,
+        max_read_backoff_s: float = DEFAULT_MAX_READ_BACKOFF_S,
+        stop_backoff_s: float = DEFAULT_STOP_BACKOFF_S,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        still_settle_s: float = DEFAULT_STILL_SETTLE_S,
+        still_timeout_s: float = DEFAULT_STILL_TIMEOUT_S,
+        still_max_dq_rad: float = STILL_MAX_DQ_RAD,
+        still_max_dp_m: float = STILL_MAX_DP_M,
+        stop_event: Any = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if cell is None:
+            raise ValueError("ResilientCell requires a non-None cell instance")
+        if confirm_resume_fn is not None and not callable(confirm_resume_fn):
+            raise ValueError("confirm_resume_fn must be callable or None")
+        self._cell = cell
+        self._timeout_s = _positive_float(timeout_s, "timeout_s")
+        self._move_timeout_s = _positive_float(move_timeout_s, "move_timeout_s")
+        self._stop_timeout_s = _positive_float(stop_timeout_s, "stop_timeout_s")
+        self._connect_timeout_s = (
+            _positive_float(connect_timeout_s, "connect_timeout_s")
+            if connect_timeout_s is not None
+            else None
+        )
+        self._budget_s = _nonneg_float(budget_s, "budget_s")
+        self._stop_budget_s = _nonneg_float(stop_budget_s, "stop_budget_s")
+        self._max_move_retries = _nonneg_int(max_move_retries, "max_move_retries")
+        self._max_stop_retries = _nonneg_int(max_stop_retries, "max_stop_retries")
+        self._max_auto_resume_outage_s = _nonneg_float(max_auto_resume_outage_s, "max_auto_resume_outage_s")
+        self._confirm_resume_fn = confirm_resume_fn
+        self._read_backoff_s = _nonneg_float(read_backoff_s, "read_backoff_s")
+        self._max_read_backoff_s = max(self._read_backoff_s, _nonneg_float(max_read_backoff_s, "max_read_backoff_s"))
+        self._stop_backoff_s = _nonneg_float(stop_backoff_s, "stop_backoff_s")
+        self._poll_interval_s = _nonneg_float(poll_interval_s, "poll_interval_s")
+        self._still_settle_s = _nonneg_float(still_settle_s, "still_settle_s")
+        self._still_timeout_s = _positive_float(still_timeout_s, "still_timeout_s")
+        self._still_max_dq_rad = _positive_float(still_max_dq_rad, "still_max_dq_rad")
+        self._still_max_dp_m = _positive_float(still_max_dp_m, "still_max_dp_m")
+        self._stop_event = stop_event
+        self._sleep_fn = sleep_fn
+        self._monotonic = monotonic_fn or time.monotonic
+        self._log = logger or logging.getLogger(__name__)
+
+        self._lock = threading.RLock()
+        self._active_stops = 0
+
+        # Telemetry counters
+        self._retries = 0
+        self._read_retries = 0
+        self._move_retries = 0
+        self._stop_retries = 0
+        self._reconnects = 0
+        self._last_error: str | None = None
+        self._last_error_ts: float | None = None
+
+        # Enforce strict quick/motion timeouts on wrapped Cell immediately (never 600 s default hang)
+        if hasattr(self._cell, "timeout_s"):
+            self._cell.timeout_s = self._timeout_s
+        if hasattr(self._cell, "move_timeout_s"):
+            self._cell.move_timeout_s = self._move_timeout_s
+        if self._connect_timeout_s is not None and hasattr(self._cell, "connect_timeout_s"):
+            self._cell.connect_timeout_s = self._connect_timeout_s
+
+    def __repr__(self) -> str:  # never exposes tokens
+        return (
+            f"ResilientCell({self._cell!r}, timeout_s={self._timeout_s:g}, "
+            f"move_timeout_s={self._move_timeout_s:g}, retries={self.retries}, reconnects={self.reconnects})"
+        )
+
+    @property
+    def cell(self) -> Any:
+        """Underlying wrapped ``Cell`` object."""
+        return self._cell
+
+    @property
+    def timeout_s(self) -> float:
+        return self._timeout_s
+
+    @property
+    def move_timeout_s(self) -> float:
+        return self._move_timeout_s
+
+    @property
+    def stop_timeout_s(self) -> float:
+        return self._stop_timeout_s
+
+    @property
+    def max_auto_resume_outage_s(self) -> float:
+        return self._max_auto_resume_outage_s
+
+    @property
+    def retries(self) -> int:
+        with self._lock:
+            return self._retries
+
+    @property
+    def reconnects(self) -> int:
+        with self._lock:
+            return self._reconnects
+
+    @property
+    def last_error(self) -> str | None:
+        with self._lock:
+            return self._last_error
+
+    def telemetry(self) -> dict[str, Any]:
+        """Thread-safe snapshot of resilience counters for UI / logging."""
+        with self._lock:
+            return {
+                "retries": self._retries,
+                "read_retries": self._read_retries,
+                "move_retries": self._move_retries,
+                "stop_retries": self._stop_retries,
+                "reconnects": self._reconnects,
+                "last_error": self._last_error,
+                "last_error_ts": self._last_error_ts,
+                "timeout_s": self._timeout_s,
+                "move_timeout_s": self._move_timeout_s,
+                "stop_timeout_s": self._stop_timeout_s,
+                "max_auto_resume_outage_s": self._max_auto_resume_outage_s,
+            }
+
+    # ----- stop_event & timing helpers
+
+    def _is_stopped(self) -> bool:
+        ev = self._stop_event
+        if ev is None:
+            return False
+        is_set = getattr(ev, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
+        if callable(ev):
+            return bool(ev())
+        return bool(ev)
+
+    def _check_not_stopped(self, action: str) -> None:
+        if self._is_stopped():
+            raise StopRequested(f"stop requested: aborted {action}")
+
+    def _sleep(self, seconds: float, *, honor_stop: bool) -> None:
+        dt = max(0.0, float(seconds))
+        if honor_stop:
+            self._check_not_stopped("retry wait")
+        if dt <= 0.0:
+            return
+        if self._sleep_fn is not None:
+            self._sleep_fn(dt)
+            if honor_stop:
+                self._check_not_stopped("retry wait")
+            return
+        if honor_stop and self._stop_event is not None and callable(getattr(self._stop_event, "wait", None)):
+            if self._stop_event.wait(timeout=dt):
+                raise StopRequested("stop requested: aborted retry wait")
+            return
+        time.sleep(dt)
+        if honor_stop:
+            self._check_not_stopped("retry wait")
+
+    def _record_error(self, where: str, exc: BaseException) -> None:
+        msg = f"{where}: {type(exc).__name__}: {exc}"
+        with self._lock:
+            self._last_error = msg
+            self._last_error_ts = self._monotonic()
+
+    def _inc_retry(self, kind: str) -> None:
+        with self._lock:
+            self._retries += 1
+            if kind == "read":
+                self._read_retries += 1
+            elif kind == "move":
+                self._move_retries += 1
+            elif kind == "stop":
+                self._stop_retries += 1
+
+    def _inc_reconnect(self) -> None:
+        with self._lock:
+            self._reconnects += 1
+
+    def _check_outage_resume_allowed(self, outage_s: float, op_name: str, exc: BaseException) -> bool:
+        """Gate automatic motion resume on short-outage cap (< 5.0 s) or explicit operator confirmation.
+
+        Returns True when ``confirm_resume_fn`` was consulted and approved (caller should re-verify state).
+        """
+        if outage_s < self._max_auto_resume_outage_s:
+            return False
+        if self._confirm_resume_fn is None:
+            raise RuntimeError(
+                f"{op_name}: outage lasted {outage_s:.2f} s (>= {self._max_auto_resume_outage_s:g} s); "
+                f"refusing to auto-resume without confirmation"
+            ) from exc
+        approved = bool(self._confirm_resume_fn(outage_s, op_name))
+        if not approved:
+            raise RuntimeError(
+                f"{op_name}: resume declined after {outage_s:.2f} s outage"
+            ) from exc
+        return True
+
+    # ----- dynamic attribute / method forwarding
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._cell, name)
+        if not callable(attr):
+            return attr
+        if name in self.READ_METHODS:
+            return lambda *a, **kw: self._retry_read(name, attr, a, kw)
+        if name in self.STOP_METHODS:
+            return lambda *a, **kw: self._retry_stop(name, attr, a, kw)
+        if name in self.MOVE_METHODS:
+            return lambda *a, **kw: self._resilient_move(name, attr, a, kw, allow_unanswered_resume=True)
+        if name in self.NON_ABSOLUTE_MOVE_METHODS:
+            return lambda *a, **kw: self._resilient_move(name, attr, a, kw, allow_unanswered_resume=False)
+        if name in self.GRIPPER_MOVE_METHODS:
+            return lambda *a, **kw: self._resilient_gripper_move(name, attr, a, kw)
+        if name in self.NO_RETRY_SERVO_METHODS:
+            return lambda *a, **kw: self._fail_closed_servo(name, attr, a, kw)
+        return attr
+
+    def run_motion(
+        self,
+        method_name: str,
+        *args: Any,
+        allow_unanswered_resume: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke a cell motion method with explicit ``allow_unanswered_resume`` control.
+
+        Defaults to ``allow_unanswered_resume=False`` so relative/delta moves (shake-off twists,
+        nudges, arcs) never auto-resume blindly after an unanswered drop; callers must recompute
+        targets from fresh ``state()`` instead.
+        """
+        fn = getattr(self._cell, method_name)
+        if not callable(fn):
+            raise TypeError(f"{method_name!r} on wrapped cell is not callable")
+        if method_name in self.NO_RETRY_SERVO_METHODS:
+            return self._fail_closed_servo(method_name, fn, args, kwargs)
+        return self._resilient_move(
+            method_name,
+            fn,
+            args,
+            kwargs,
+            allow_unanswered_resume=bool(allow_unanswered_resume),
+        )
+
+    # ----- reads
+
+    def _retry_read(self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        t0 = self._monotonic()
+        backoff = self._read_backoff_s
+        while True:
+            self._check_not_stopped(name)
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                self._record_error(name, exc)
+                if not is_transient_error(exc):
+                    raise
+                self._check_not_stopped(name)
+                elapsed = self._monotonic() - t0
+                if elapsed >= self._budget_s:
+                    raise
+                self._inc_retry("read")
+                self._log.warning("ResilientCell %s transient error (%s); retrying in %.2fs", name, exc, backoff)
+                self._sleep(min(backoff, max(0.0, self._budget_s - elapsed)), honor_stop=True)
+                backoff = min(self._max_read_backoff_s, max(backoff * 1.5, self._read_backoff_s))
+
+    # ----- stops (always aggressive, short 5s timeout, NEVER aborted by stop_event)
+
+    def _call_with_stop_timeout(self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        has_timeout = hasattr(self._cell, "timeout_s")
+        if has_timeout:
+            with self._lock:
+                self._active_stops += 1
+                self._cell.timeout_s = self._stop_timeout_s
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if has_timeout:
+                with self._lock:
+                    self._active_stops = max(0, self._active_stops - 1)
+                    if self._active_stops == 0:
+                        self._cell.timeout_s = self._timeout_s
+
+    def _retry_stop(self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        t0 = self._monotonic()
+        attempts = 0
+        while True:
+            try:
+                return self._call_with_stop_timeout(fn, args, kwargs)
+            except Exception as exc:
+                self._record_error(name, exc)
+                if not is_transient_error(exc):
+                    raise
+                elapsed = self._monotonic() - t0
+                if attempts >= self._max_stop_retries or elapsed >= self._stop_budget_s:
+                    raise
+                attempts += 1
+                self._inc_retry("stop")
+                self._log.warning(
+                    "ResilientCell %s transient error (%s); aggressive stop retry %d/%d",
+                    name, exc, attempts, self._max_stop_retries,
+                )
+                self._sleep(min(self._stop_backoff_s, max(0.0, self._stop_budget_s - elapsed)), honor_stop=False)
+
+    def _best_effort_stop(self, stop_method: str) -> bool:
+        """Send one quick short-timeout stop command; returns True if the cell answered cleanly."""
+        fn = getattr(self._cell, stop_method, None)
+        if not callable(fn):
+            return False
+        try:
+            self._call_with_stop_timeout(fn, (), {})
+            return True
+        except Exception as exc:
+            self._record_error(stop_method, exc)
+            if not is_transient_error(exc):
+                self._log.warning("ResilientCell best-effort %s returned CellError: %s", stop_method, exc)
+                return True
+            return False
+
+    # ----- servo (strict fail-closed + aggressive servo_stop on transport drop)
+
+    def _fail_closed_servo(
+        self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            self._record_error(name, exc)
+            if is_transient_error(exc):
+                servo_stop_fn = getattr(self._cell, "servo_stop", None)
+                if callable(servo_stop_fn):
+                    try:
+                        self._retry_stop("servo_stop", servo_stop_fn, (), {})
+                    except Exception as stop_exc:
+                        self._log.warning(
+                            "ResilientCell aggressive servo_stop after %s drop failed: %s", name, stop_exc
+                        )
+            raise
+
+    # ----- reconnect & stillness verification
+
+    def _wait_for_reconnect(
+        self,
+        reason: str,
+        t0: float,
+        *,
+        t_disconnect: float | None = None,
+    ) -> tuple[dict[str, Any], float]:
+        """Poll ``cell.state()`` until the cell responds; returns ``(state, outage_s)``."""
+        t_disc = self._monotonic() if t_disconnect is None else float(t_disconnect)
+        self._log.warning("ResilientCell connection drop (%s); waiting for reconnect (budget %.0fs)", reason, self._budget_s)
+        backoff = self._poll_interval_s
+        while True:
+            self._check_not_stopped(f"reconnect after {reason}")
+            try:
+                st = self._cell.state()
+            except Exception as exc:
+                self._record_error("reconnect:state", exc)
+                if not is_transient_error(exc):
+                    raise
+                elapsed = self._monotonic() - t0
+                if elapsed >= self._budget_s:
+                    raise NoAnswer(f"no connection to cell for {elapsed:.1f} s ({exc})") from exc
+                self._sleep(min(backoff, max(0.0, self._budget_s - elapsed)), honor_stop=True)
+                backoff = min(self._max_read_backoff_s, max(backoff * 1.25, self._poll_interval_s))
+                continue
+            outage_s = max(0.0, self._monotonic() - t_disc)
+            self._inc_reconnect()
+            self._log.info("ResilientCell reconnected after %.2fs (mode=%r)", outage_s, st.get("mode"))
+            return st, outage_s
+
+    def _states_confirm_still(self, st1: dict[str, Any], st2: dict[str, Any]) -> bool:
+        """True iff two consecutive ``state()`` reads confirm arm is not moving and |dq|<2mrad & |dp|<1mm."""
+        if st1.get("moving") is True or st2.get("moving") is True:
+            return False
+        q1 = _finite_vec(st1.get("position"), 1)
+        q2 = _finite_vec(st2.get("position"), 1)
+        if q1 is None or q2 is None or len(q1) != len(q2):
+            return False
+        max_dq = max(abs(a - b) for a, b in zip(q1, q2))
+        if max_dq >= self._still_max_dq_rad:
+            return False
+        p1 = _finite_vec(st1.get("tcp_pose"), 3)
+        p2 = _finite_vec(st2.get("tcp_pose"), 3)
+        if p1 is None or p2 is None:
+            return False
+        max_dp = max(abs(a - b) for a, b in zip(p1[:3], p2[:3]))
+        return max_dp < self._still_max_dp_m
+
+    def _wait_until_still_and_ready(self, name: str, first_state: dict[str, Any], t0: float) -> dict[str, Any]:
+        """Confirm ``mode == 'ready'`` AND arm stillness across 2 consecutive ``state()`` reads."""
+        t_still_start = self._monotonic()
+        st1 = first_state
+        while True:
+            self._check_not_stopped(f"{name} stillness check")
+            mode1 = st1.get("mode")
+            if mode1 != "ready":
+                raise RuntimeError(
+                    f"{name}: arm mode is {mode1!r} (not 'ready') after reconnect; refusing to resume"
+                )
+            elapsed_still = self._monotonic() - t_still_start
+            elapsed_total = self._monotonic() - t0
+            if elapsed_still >= self._still_timeout_s or elapsed_total >= self._budget_s:
+                raise RuntimeError(
+                    f"{name}: arm still moving after {elapsed_still:.1f} s; refusing to resume"
+                )
+            self._sleep(
+                min(self._still_settle_s, max(0.0, self._still_timeout_s - elapsed_still)),
+                honor_stop=True,
+            )
+            st2 = self._retry_read("state", self._cell.state, (), {})
+            mode2 = st2.get("mode")
+            if mode2 != "ready":
+                raise RuntimeError(
+                    f"{name}: arm mode changed to {mode2!r} (not 'ready') during stillness check; refusing to resume"
+                )
+            if self._states_confirm_still(st1, st2):
+                return st2
+            st1 = st2
+
+    @staticmethod
+    def _extract_move_target(name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[float] | None:
+        raw: Any = None
+        if name == "move_j":
+            raw = args[0] if len(args) >= 1 else kwargs.get("joints")
+        elif name == "move_l":
+            raw = args[0] if len(args) >= 1 else kwargs.get("pose")
+        elif name == "move_c":
+            raw = args[1] if len(args) >= 2 else kwargs.get("pose")
+        if raw is None:
+            return None
+        return _finite_vec(raw, 1)
+
+    @staticmethod
+    def _target_reached(name: str, target: Sequence[float] | None, st: dict[str, Any]) -> bool:
+        if target is None:
+            return False
+        if name == "move_j":
+            q = _finite_vec(st.get("position"), len(target))
+            if q is None or len(q) != len(target):
+                return False
+            return max(abs(a - b) for a, b in zip(q, target)) < math.radians(0.5)
+        if len(target) < 7:
+            return False
+        p = _finite_vec(st.get("tcp_pose"), 7)
+        if p is None:
+            return False
+        dpos = math.dist(p[:3], target[:3])
+        if dpos >= 0.002:
+            return False
+        n1 = math.sqrt(sum(v * v for v in p[3:7]))
+        n2 = math.sqrt(sum(v * v for v in target[3:7]))
+        if n1 < 1e-9 or n2 < 1e-9:
+            return False
+        dot = abs(sum((a / n1) * (b / n2) for a, b in zip(p[3:7], target[3:7])))
+        ang = 2.0 * math.acos(min(1.0, dot))
+        return ang < math.radians(1.0)
+
+    # ----- arm motions
+
+    def _resilient_move(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        allow_unanswered_resume: bool,
+    ) -> Any:
+        target = self._extract_move_target(name, args, kwargs) if allow_unanswered_resume else None
+        t0 = self._monotonic()
+        attempt_retries = 0
+        while True:
+            self._check_not_stopped(name)
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                t_disconnect = self._monotonic()
+                self._record_error(name, exc)
+                if not is_transient_error(exc):
+                    raise
+
+                if is_unsent_error(exc):
+                    self._check_not_stopped(name)
+                    if attempt_retries >= self._max_move_retries or (self._monotonic() - t0) >= self._budget_s:
+                        raise
+                    st, outage_s = self._wait_for_reconnect(f"{name} unsent: {exc}", t0, t_disconnect=t_disconnect)
+                    mode = st.get("mode")
+                    if mode != "ready":
+                        raise RuntimeError(
+                            f"{name}: arm mode is {mode!r} (not 'ready') after reconnect; refusing to retry unsent move"
+                        ) from exc
+                    if self._check_outage_resume_allowed(outage_s, name, exc):
+                        self._check_not_stopped(name)
+                        st_post = self._retry_read("state", self._cell.state, (), {})
+                        if st_post.get("mode") != "ready":
+                            raise RuntimeError(
+                                f"{name}: arm mode is {st_post.get('mode')!r} after confirmation; refusing to retry"
+                            ) from exc
+                    self._check_not_stopped(name)
+                    attempt_retries += 1
+                    self._inc_retry("move")
+                    self._log.warning(
+                        "ResilientCell retrying unsent %s (%d/%d) after %.2fs outage",
+                        name, attempt_retries, self._max_move_retries, outage_s,
+                    )
+                    continue
+
+                # Unanswered move: request may have been executed! Stop first!
+                stop_answered = self._best_effort_stop("stop")
+                if self._is_stopped():
+                    if not stop_answered and callable(getattr(self._cell, "stop", None)):
+                        try:
+                            self._retry_stop("stop", self._cell.stop, (), {})
+                        except Exception:
+                            pass
+                    raise StopRequested(f"stop requested: aborted {name} recovery") from exc
+                if not allow_unanswered_resume:
+                    if not stop_answered and callable(getattr(self._cell, "stop", None)):
+                        try:
+                            self._retry_stop("stop", self._cell.stop, (), {})
+                        except Exception:
+                            pass
+                    raise RuntimeError(
+                        f"{name}: unanswered transport drop on non-absolute/relative motion ({exc}); "
+                        f"refusing to auto-resume (recompute from fresh state())"
+                    ) from exc
+                if attempt_retries >= self._max_move_retries or (self._monotonic() - t0) >= self._budget_s:
+                    raise
+
+                st, outage_s = self._wait_for_reconnect(f"{name} unanswered: {exc}", t0, t_disconnect=t_disconnect)
+                if not stop_answered or st.get("moving") is True:
+                    # Ensure arm receives stop once reachable so it decelerates cleanly along the path
+                    if callable(getattr(self._cell, "stop", None)):
+                        try:
+                            self._retry_stop("stop", self._cell.stop, (), {})
+                        except Exception as stop_exc:
+                            if not is_real_cell_error(stop_exc):
+                                raise
+                        st = self._retry_read("state", self._cell.state, (), {})
+
+                st = self._wait_until_still_and_ready(name, st, t0)
+                if self._target_reached(name, target, st):
+                    self._log.info("ResilientCell %s already reached target before drop; returning", name)
+                    return "reached (answer lost)"
+
+                if self._check_outage_resume_allowed(outage_s, name, exc):
+                    self._check_not_stopped(name)
+                    st_post = self._retry_read("state", self._cell.state, (), {})
+                    if st_post.get("mode") != "ready" or st_post.get("moving") is True:
+                        raise RuntimeError(
+                            f"{name}: arm not ready/still after confirmation (mode={st_post.get('mode')!r}); refusing"
+                        ) from exc
+                self._check_not_stopped(name)
+                attempt_retries += 1
+                self._inc_retry("move")
+                self._log.warning(
+                    "ResilientCell resuming unanswered %s (%d/%d) after %.2fs outage & stillness+ready check",
+                    name, attempt_retries, self._max_move_retries, outage_s,
+                )
+
+    # ----- gripper motions (idempotent absolute width / open / close)
+
+    @staticmethod
+    def _extract_gripper_target_width(args: tuple[Any, ...], kwargs: dict[str, Any]) -> float | None:
+        raw = args[0] if len(args) >= 1 else kwargs.get("width")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
+    def _gripper_already_at_target(self, target_width_m: float | None) -> dict[str, Any] | None:
+        if target_width_m is None or not callable(getattr(self._cell, "gripper_state", None)):
+            return None
+        gs = self._retry_read("gripper_state", self._cell.gripper_state, (), {})
+        if not isinstance(gs, dict) or gs.get("busy") is True:
+            return None
+        raw_w = gs.get("width")
+        if raw_w is None:
+            return None
+        try:
+            w = float(raw_w)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(w):
+            return None
+        if abs(w - target_width_m) < GRIPPER_AT_TARGET_TOL_M:
+            return {
+                "width": w,
+                "holding": bool(gs.get("holding", gs.get("grip_detected", False))),
+                "reached_goal": True,
+                "already_at_target": True,
+            }
+        return None
+
+    def _resilient_gripper_move(
+        self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        target_w = self._extract_gripper_target_width(args, kwargs) if name == "gripper_move" else None
+        t0 = self._monotonic()
+        attempt_retries = 0
+        while True:
+            self._check_not_stopped(name)
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                t_disconnect = self._monotonic()
+                self._record_error(name, exc)
+                if not is_transient_error(exc):
+                    raise
+                unanswered = is_unanswered_error(exc)
+                stop_answered = self._best_effort_stop("gripper_stop") if unanswered else True
+                self._check_not_stopped(name)
+                if attempt_retries >= self._max_move_retries or (self._monotonic() - t0) >= self._budget_s:
+                    raise
+                st, outage_s = self._wait_for_reconnect(f"{name}: {exc}", t0, t_disconnect=t_disconnect)
+                if unanswered and not stop_answered and callable(getattr(self._cell, "gripper_stop", None)):
+                    try:
+                        self._retry_stop("gripper_stop", self._cell.gripper_stop, (), {})
+                    except Exception as stop_exc:
+                        if not is_real_cell_error(stop_exc):
+                            raise
+                mode = st.get("mode")
+                if mode != "ready":
+                    raise RuntimeError(
+                        f"{name}: arm mode is {mode!r} (not 'ready') after reconnect; refusing to retry gripper command"
+                    ) from exc
+                if unanswered and name == "gripper_move":
+                    done_reply = self._gripper_already_at_target(target_w)
+                    if done_reply is not None:
+                        self._log.info(
+                            "ResilientCell gripper_move already at target %.4f m; skipping re-send",
+                            float(done_reply["width"]),
+                        )
+                        return done_reply
+                if self._check_outage_resume_allowed(outage_s, name, exc):
+                    self._check_not_stopped(name)
+                    st_post = self._retry_read("state", self._cell.state, (), {})
+                    if st_post.get("mode") != "ready":
+                        raise RuntimeError(
+                            f"{name}: arm mode is {st_post.get('mode')!r} after confirmation; refusing"
+                        ) from exc
+                self._check_not_stopped(name)
+                attempt_retries += 1
+                self._inc_retry("move")
+                self._log.warning(
+                    "ResilientCell retrying %s (%d/%d) after %.2fs outage",
+                    name, attempt_retries, self._max_move_retries, outage_s,
+                )
+
+
+def wrap_resilient_cell(
+    cell: Any,
+    *,
+    stop_event: Any = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    move_timeout_s: float = DEFAULT_MOVE_TIMEOUT_S,
+    stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
+    connect_timeout_s: float | None = None,
+    budget_s: float = DEFAULT_BUDGET_S,
+    max_move_retries: int = DEFAULT_MAX_MOVE_RETRIES,
+    max_auto_resume_outage_s: float = DEFAULT_MAX_AUTO_RESUME_OUTAGE_S,
+    confirm_resume_fn: Callable[[float, str], bool] | None = None,
+    **kwargs: Any,
+) -> ResilientCell:
+    """Wrap ``cell`` in a ``ResilientCell`` with strict ``15 s`` / ``60 s`` / ``5 s`` timeouts.
+
+    If ``cell`` is already a ``ResilientCell``, unwraps the inner cell so retries never double-stack.
+    """
+    inner = cell.cell if isinstance(cell, ResilientCell) else cell
+    return ResilientCell(
+        inner,
+        timeout_s=timeout_s,
+        move_timeout_s=move_timeout_s,
+        stop_timeout_s=stop_timeout_s,
+        connect_timeout_s=connect_timeout_s,
+        budget_s=budget_s,
+        max_move_retries=max_move_retries,
+        max_auto_resume_outage_s=max_auto_resume_outage_s,
+        confirm_resume_fn=confirm_resume_fn,
+        stop_event=stop_event,
+        **kwargs,
+    )
+
+
+__all__ = [
+    "DEFAULT_BUDGET_S",
+    "DEFAULT_MAX_AUTO_RESUME_OUTAGE_S",
+    "DEFAULT_MAX_MOVE_RETRIES",
+    "DEFAULT_MAX_STOP_RETRIES",
+    "DEFAULT_MOVE_TIMEOUT_S",
+    "DEFAULT_STOP_BUDGET_S",
+    "DEFAULT_STOP_TIMEOUT_S",
+    "DEFAULT_TIMEOUT_S",
+    "GRIPPER_AT_TARGET_TOL_M",
+    "STILL_MAX_DP_M",
+    "STILL_MAX_DQ_RAD",
+    "ResilientCell",
+    "is_real_cell_error",
+    "is_transient_error",
+    "is_unanswered_error",
+    "is_unsent_error",
+    "wrap_resilient_cell",
+]
