@@ -17,6 +17,8 @@ Other modes: rim (hand-over + rim flip), pick/block/empty/plan (the older tilt-r
 --auto: no Enter between moves (someone stays at the e-stop). Ctrl-C stops the arm at any time.
 Before letting go it picks a rim spot whose landing area is clear of other blocks (block-coloured pixels of the
 cycle-start photo over the bin, deprojected; middle of the wall first, then along it, then the opposite wall).
+Nothing pickable (blocks near walls / touching): --nudges (3) press-and-drag one block toward the free middle
+with the CLOSED gripper (fits ~3 cm from a wall), feeling the block's top through the wrench (stacked too).
 Wi-Fi drops / random timeouts: reads are polled again and moves resumed (same target, from where the arm
 stopped, only if it is still and ready) for up to --reconnect-s (180 s).
 Photos go to data/pickrim_bench/ (FLIP_OUT to change).
@@ -787,6 +789,53 @@ ALONG = {"near": (0.24, 0.20, 0.28), "east": (0.59, 0.55, 0.63, 0.51, 0.67), "we
 BIN_POINTS = np.zeros((0, 2))  # block pixels on the bin floor (base xy), from this cycle's empty-jaws photo
 
 
+def gripper_free_mask(h: int, w: int) -> np.ndarray:
+    """At check_pose the gripper fills the bottom of cam2's frame and both sides below the tips; keep the rest
+    (including the bin's near-wall strip between the tips)."""
+    keep = np.ones((h, w), np.uint8)
+    keep[int(0.73 * h):] = 0
+    keep[int(0.54 * h):, : int(0.37 * w)] = 0
+    keep[int(0.54 * h):, int(0.63 * w):] = 0
+    return keep
+
+
+def _deproject(runner, us, vs, w, h, tcp_pose) -> np.ndarray:
+    pts = []
+    for u, v in zip(us, vs):
+        p = runner.calib.pixel_to_plane_base(float(u), float(v), w, h, tcp_pose, floor=runner.floor, z_offset_m=runner.h_c_m)
+        if p is not None:
+            pts.append((float(p[0]), float(p[1])))
+    return np.array(pts) if pts else np.zeros((0, 2))
+
+
+def colour_blobs_on_floor(jpeg: bytes, runner, tcp_pose, colour: str) -> list[dict]:
+    """Every <colour> blob in the bin-wide photo (touching walls or other blocks too), on the bin floor: centroid and
+    its floor points (every 3rd px). The survey's detector drops clusters and misses blocks near walls."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    mm = _main_defect().colour_masks(img)
+    m = (mm[colour] & ~mm["blue"]) if colour == "black" else mm[colour]
+    m = m.astype(np.uint8) * gripper_free_mask(h, w)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    sb = runner.floor.source_bin
+    out = []
+    for i in range(1, n):
+        if not 400 <= st[i, cv2.CC_STAT_AREA] <= 15000:  # a block is ~1.5-3k px from here; ~4 touching ~12k
+            continue
+        vs, us = np.nonzero(lab == i)
+        pts = _deproject(runner, us[::3], vs[::3], w, h, tcp_pose)
+        if len(pts) == 0:
+            continue
+        pts = pts[(pts[:, 0] > sb.x_min - 0.01) & (pts[:, 0] < sb.x_max + 0.01) & (pts[:, 1] > sb.y_min - 0.01)
+                  & (pts[:, 1] < sb.y_max + 0.01)]
+        if len(pts) < 20:
+            continue
+        out.append({"c": pts.mean(axis=0), "pts": pts, "px": int(st[i, cv2.CC_STAT_AREA])})
+    return out
+
+
 def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     """Every block-coloured pixel (blue | black | beige; every 4th px; the gripper's bottom of the frame left out)
     deprojected onto the bin floor: an occupancy map that doesn't depend on detect_blocks (which missed 3 of 8 blocks
@@ -795,8 +844,7 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     h, w = img.shape[:2]
     m = _main_defect().colour_masks(img)
-    blk = (m["blue"] | m["black"] | m["beige"]).astype(np.uint8)
-    blk[int(0.6 * h):] = 0
+    blk = (m["blue"] | m["black"] | m["beige"]).astype(np.uint8) * gripper_free_mask(h, w)
     blk = cv2.morphologyEx(blk, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     vs, us = np.nonzero(blk[::4, ::4])
     pts = []
@@ -845,6 +893,122 @@ def choose_rim(wall: str, picked_xy) -> tuple[str, float]:
         return other, along2
     print(f"   !! no free landing area anywhere: dropping on the {wall} wall's emptiest spot ({along:.2f})")
     return wall, along
+
+
+NUDGE_DEST = [(x, y) for x in (0.215, 0.24, 0.265) for y in (0.565, 0.59, 0.615)]  # the flat-pick zone's middle
+CONTACT_N = 3.0       # force change that means the closed tips touched something
+PRESS_M = 0.0015      # pressed this much further after contact
+MAX_PRESS_N = 20.0
+
+
+def plan_nudge(runner, blobs: list[dict], picked_none=True):
+    """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
+    destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
+    Returns (blob, press_xy, theta, end_xy, dest) or None."""
+    best = None
+    for b in blobs:
+        own = b["pts"]
+        others = BIN_POINTS
+        if len(others):
+            dmin = np.min(np.hypot(others[:, None, 0] - own[None, ::5, 0], others[:, None, 1] - own[None, ::5, 1]), axis=1)
+            others = others[dmin > 0.006]
+        def occ(pt):
+            return int((np.hypot(*(others - np.asarray(pt)).T) < LANDING_R_M).sum()) if len(others) else 0
+        dest = min(NUDGE_DEST, key=lambda d: (occ(d) >= 15, occ(d), math.dist(d, b["c"])))
+        vec = np.asarray(dest) - b["c"]
+        dist = float(np.linalg.norm(vec))
+        if dist < 0.015:
+            continue
+        d = vec / dist
+        th = math.atan2(d[1], d[0]) + math.pi / 2  # closing axis across the drag: the claw's narrow side leads
+        q = vertical_quat_tool_x(th)
+        press = None
+        for sft in np.arange(0.0, 0.031, 0.003):
+            pt = b["c"] + d * sft
+            on_block = float(np.min(np.hypot(*(own - pt).T))) < 0.004
+            z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
+            ok, _ = runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)
+            if on_block and ok:
+                press = pt
+                break
+        if press is None:
+            continue
+        end = press + vec
+        z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
+        if not runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0, quat=q)[0]:
+            continue
+        if best is None or dist < best[0]:
+            best = (dist, b, press, th, end, dest)
+    return None if best is None else best[1:]
+
+
+def _force(cell) -> np.ndarray:
+    w = np.mean([np.asarray(cell.state()["wrench"][:3], float) for _ in range(3)], axis=0)
+    return w
+
+
+def nudge(cell, runner, stop, colour: str, ref_jpeg: bytes) -> bool:
+    """Press-and-drag one <colour> block toward the free middle of the bin with the CLOSED gripper (it fits within
+    ~3 cm of a wall; the open one needs ~10 cm). Contact is felt through the wrench, so a block lying on another one
+    (5 mm higher) is pressed the same 1.5 mm. False if there was nothing to nudge or nothing was felt."""
+    pose, qv = check_pose()
+    blobs = colour_blobs_on_floor(ref_jpeg, runner, [*pose, *qv], colour)
+    print(f"   nudge: {len(blobs)} {colour} blob(s) in the bin: " + ", ".join(f"({b['c'][0]:.3f}, {b['c'][1]:.3f})" for b in blobs))
+    plan = plan_nudge(runner, blobs)
+    if plan is None:
+        print("   nudge: no blob with a press point the closed claw can reach")
+        return False
+    b, press, th, end, dest = plan
+    q = vertical_quat_tool_x(rim_yaw_like(cell, th))
+    fz = float(runner.floor.z_at(float(press[0]), float(press[1])))
+    tcp_for_tips = lambda tips_above_floor: fz + tips_above_floor + 0.032 - runner.gripper_calib.delta_m(0.0)
+    print(f"   nudge: press the block at ({press[0]:.3f}, {press[1]:.3f}), drag {np.linalg.norm(end - press) * 100:.1f} cm to "
+          f"({end[0]:.3f}, {end[1]:.3f}) (block centre -> ({dest[0]:.3f}, {dest[1]:.3f}))")
+    cell.gripper_close()
+    transit = runner._effective_transit_z_m()
+    move_l(runner, [float(press[0]), float(press[1]), transit], q, stop, check_walls=True, opening_mm=0.0, label="nudge:above")
+    move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(0.016)], q, stop, check_walls=True, opening_mm=0.0,
+           monotonic_z_dir="down", label="nudge:down")
+    f0 = _force(cell)
+    tips = 0.016
+    touched = False
+    while tips > 0.0026:
+        tips = round(tips - 0.001, 4)
+        move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, speed=0.005, check_walls=True,
+               opening_mm=0.0, monotonic_z_dir="down", min_fingertip_floor_m=0.002, label="nudge:feel")
+        df = float(np.linalg.norm(_force(cell) - f0))
+        if df > CONTACT_N:
+            touched = True
+            print(f"   nudge: touched at tips {tips * 1000:.0f} mm over the floor (force +{df:.1f} N)")
+            break
+    if not touched:
+        print("   nudge: felt nothing down to a single block's top: not dragging")
+        move_l(runner, [float(press[0]), float(press[1]), transit], q, stop, check_walls=True, opening_mm=0.0,
+               monotonic_z_dir="up", label="nudge:up")
+        return False
+    tips = max(0.002, tips - PRESS_M)
+    move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, speed=0.005, check_walls=True,
+           opening_mm=0.0, monotonic_z_dir="down", min_fingertip_floor_m=0.002, label="nudge:press")
+    df = float(np.linalg.norm(_force(cell) - f0))
+    if df > MAX_PRESS_N:
+        tips += 0.001
+        move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, check_walls=True, opening_mm=0.0,
+               label="nudge:ease")
+    move_l(runner, [float(end[0]), float(end[1]), tcp_for_tips(tips)], q, stop, speed=0.02, check_walls=True,
+           opening_mm=0.0, min_fingertip_floor_m=0.002, label="nudge:drag")
+    move_l(runner, [float(end[0]), float(end[1]), transit], q, stop, check_walls=True, opening_mm=0.0,
+           monotonic_z_dir="up", label="nudge:up")
+    return True
+
+
+def rim_yaw_like(cell, theta: float) -> float:
+    """theta or theta + 180 deg, whichever leaves wrist_3 nearest home's."""
+    st = cell.state()
+    R = rot(st["tcp_pose"][3:7])
+    yaw_now = math.atan2(R[1, 0], R[0, 0])
+    w3 = float(st["position"][5])
+    home_w3 = math.radians(json.loads((WT / "config" / "poses.json").read_text())["home"]["joints_deg"][5])
+    return min((theta, theta + math.pi), key=lambda t: abs(w3 - math.atan2(math.sin(t - yaw_now), math.cos(t - yaw_now)) - home_w3))
 
 
 def empty_reference(cell, runner, stop) -> bytes:
@@ -1055,6 +1219,15 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     for attempt in (1, 2):
         r1 = survey(runner, stop, args.colour)
         print(f"   stage 1 (try {attempt}): ok={r1.ok} {r1.reason}")
+        nudges = 0
+        while not r1.ok and "empty_survey" in str(r1.reason) and nudges < args.nudges:
+            nudges += 1
+            print(f"   nothing pickable: nudging a {args.colour} block toward the middle ({nudges}/{args.nudges})")
+            if not nudge(cell, runner, stop, args.colour, empty_ref):
+                break
+            empty_ref = empty_reference(cell, runner, stop)  # blocks moved: new reference + occupancy
+            r1 = survey(runner, stop, args.colour)
+            print(f"   stage 1 after the nudge: ok={r1.ok} {r1.reason}")
         if not r1.ok:
             return False
         try:
@@ -1125,6 +1298,7 @@ def main() -> int:
     ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
                     help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
+    ap.add_argument("--nudges", type=int, default=3, help="press-and-drag nudges toward the middle when nothing is pickable")
     ap.add_argument("--air-margin", type=float, default=None,
                     help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
                          "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
