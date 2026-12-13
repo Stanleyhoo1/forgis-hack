@@ -1097,7 +1097,20 @@ class LiveCellPolicyRunner:
                     # In the hover band, tool near vertical: check at rest now, not only after a pause (a policy that
                     # keeps descending never pauses). Stop-and-go stands still between chunks; streaming stops here.
                     if servo_started and not self.stop_and_go:
-                        self._safe_servo_stop()
+                        try:
+                            self.cell.servo_stop()
+                        except Exception as first:
+                            try:
+                                self.estop_cell.servo_stop()
+                            except Exception as second:
+                                self.emergency_stop()
+                                return StageResult(
+                                    ok=False,
+                                    reason=f"servo_stop before the hover check failed: {first}; retry: {second}",
+                                    error_kind="error",
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
                         servo_started = False
                         streaming_from_rest = True
                         settle_end = time.monotonic() + self.stop_and_go_settle_s
@@ -1105,6 +1118,8 @@ class LiveCellPolicyRunner:
                             stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
                         ):
                             time.sleep(0.02)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
                         obs, width_m, mode = self._observe_for_policy()
                         if "protective" in mode.lower():
                             return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
