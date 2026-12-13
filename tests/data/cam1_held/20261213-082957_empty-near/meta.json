@@ -1,0 +1,42 @@
+{
+ "source": "data/cam1_present/20261213-082957_empty-near (cam1_present_test.py empty-near --live, 2026-12-13)",
+ "note": "the gripper closed with NO block (tips touching), 0.25 m from cam1",
+ "step": "empty-near",
+ "distance_m": 0.25,
+ "state_at_target": {
+  "mode": "ready",
+  "moving": false,
+  "stamp": 1797150610.989229,
+  "age_s": 0.006674289703369141,
+  "position": [
+   -2.1825383345233362,
+   -1.1564622980407258,
+   1.5320771376239222,
+   -0.3749069732478638,
+   -2.1661198774920862,
+   -1.574794117604391
+  ],
+  "tcp_pose": [
+   0.29929453717753524,
+   0.3806402837440847,
+   0.411787905815219,
+   0.5027339017679007,
+   0.49566257906880634,
+   -0.5043137902785043,
+   0.49723719959292156
+  ],
+  "speed_scaling": 1.0,
+  "position_deg": [
+   -125.05,
+   -66.26,
+   87.782,
+   -21.481,
+   -124.11,
+   -90.229
+  ]
+ },
+ "gripper_at_capture": {
+  "reading_m": 0.014823529411764708,
+  "opening_mm": 0.0
+ }
+}
