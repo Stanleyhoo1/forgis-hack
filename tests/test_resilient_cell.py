@@ -22,6 +22,7 @@ from forgis.resilient_cell import (
     DEFAULT_MOVE_TIMEOUT_S,
     DEFAULT_STOP_TIMEOUT_S,
     DEFAULT_TIMEOUT_S,
+    DEFAULT_USE_MONITOR_STOP_LATCH,
     ResilientCell,
     is_real_cell_error,
     is_transient_error,
@@ -62,6 +63,22 @@ def _still_state(
 
 
 class TestResilientCell(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate every test from host FORGIS_STOP_LATCH (e.g. test_cell_monitor import-time setdefault
+        # or operator shell exports) and from real ~/.forgis/stop_latch on disk.
+        self._isolated_home_td = tempfile.TemporaryDirectory(prefix="forgis_resilient_test_")
+        self.addCleanup(self._isolated_home_td.cleanup)
+        self._isolated_home = Path(self._isolated_home_td.name)
+
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("FORGIS_STOP_LATCH", None)
+
+        home_patch = mock.patch.object(Path, "home", return_value=self._isolated_home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+
     def test_error_classification_hierarchy(self) -> None:
         real_err = CellError("IK refused: pose out of reach")
         no_ans = NoAnswer("no answer in 15 s")
@@ -1537,10 +1554,24 @@ class TestResilientCell(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             latch = Path(td) / "monitor_stop.latch"
             raw = _LatchTestCell()
-            # Default stop_latch_path=None leaves behavior untouched
-            rc_none = ResilientCell(raw, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
-            self.assertIsNone(rc_none.stop_latch_path)
-            self.assertFalse(rc_none.telemetry()["stop_latch_active"])
+            # Default use_monitor_stop_latch=True resolves ~/.forgis/stop_latch (inactive when absent).
+            self.assertTrue(DEFAULT_USE_MONITOR_STOP_LATCH)
+            rc_default = ResilientCell(raw, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            self.assertTrue(rc_default.use_monitor_stop_latch)
+            self.assertEqual(rc_default.stop_latch_path, Path.home() / ".forgis" / "stop_latch")
+            self.assertFalse(rc_default.telemetry()["stop_latch_active"])
+
+            # Explicit use_monitor_stop_latch=False disables the monitor stop latch completely (even if env is set).
+            with mock.patch.dict(os.environ, {"FORGIS_STOP_LATCH": str(latch)}, clear=False):
+                rc_none = ResilientCell(
+                    raw,
+                    use_monitor_stop_latch=False,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                )
+                self.assertFalse(rc_none.use_monitor_stop_latch)
+                self.assertIsNone(rc_none.stop_latch_path)
+                self.assertFalse(rc_none.telemetry()["stop_latch_active"])
 
             # Empty string latch path rejected
             with self.assertRaises(ValueError):
@@ -1838,7 +1869,7 @@ class TestResilientCell(unittest.TestCase):
             self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
             self.assertEqual(raw.move_calls, 1)
 
-            # 2. Fresh float timestamp (> start_time) -> HALTED immediately with StopRequested (incl. fallback callables)!
+            # 2. Fresh float timestamp (>= start_time) -> HALTED immediately with StopRequested (incl. fallback callables)!
             latch.write_text(f"{start_wall + 0.05:.6f}\n", encoding="utf-8")
             self.assertTrue(rc.stop_latched)
             with self.assertRaisesRegex(StopRequested, "stop latch active"):
@@ -1850,18 +1881,31 @@ class TestResilientCell(unittest.TestCase):
             self.assertEqual(raw.move_calls, 1)
             self.assertEqual(raw.other_calls, 0)
 
-            # 3. Non-float / empty latch falls back to st_mtime: stale mtime ALLOWED, fresh mtime HALTED!
-            for content in ("", "STOP\n", "nan\n"):
-                with self.subTest(non_float_content=content):
-                    latch.write_text(content, encoding="utf-8")
-                    os.utime(latch, (start_wall - 5.0, start_wall - 5.0))
-                    self.assertFalse(rc.stop_latched)
-                    os.utime(latch, (start_wall + 5.0, start_wall + 5.0))
-                    self.assertTrue(rc.stop_latched)
-                    with self.assertRaisesRegex(StopRequested, "stop latch active"):
-                        rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            # Sticky trip: removing or making the latch stale AFTER it tripped MUST keep wrapper halted!
+            latch.unlink()
+            self.assertTrue(rc.stop_latched)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
 
-            # 4. FORGIS_STOP_LATCH env override (both standalone and with use_monitor_stop_latch=True)
+            # 3. Non-float / empty / non-UTF-8 latch falls back to st_mtime: stale mtime ALLOWED, fresh mtime HALTED!
+            for content_bytes in (b"", b"STOP\n", b"nan\n", b"\xff\xfe\x80\n"):
+                with self.subTest(non_float_content=content_bytes):
+                    latch.write_bytes(content_bytes)
+                    os.utime(latch, (start_wall - 5.0, start_wall - 5.0))
+                    rc_nf = ResilientCell(
+                        raw,
+                        stop_latch_path=latch,
+                        sleep_fn=clk.sleep,
+                        monotonic_fn=clk.monotonic,
+                        wall_time_fn=lambda: start_wall,
+                    )
+                    self.assertFalse(rc_nf.stop_latched)
+                    os.utime(latch, (start_wall + 5.0, start_wall + 5.0))
+                    self.assertTrue(rc_nf.stop_latched)
+                    with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                        rc_nf.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # 4. FORGIS_STOP_LATCH env override (both default wrap_resilient_cell and explicit use_monitor_stop_latch=True)
             env_latch = Path(td) / "env_stop_latch"
             env_latch.write_text(f"{start_wall + 10.0:.6f}\n", encoding="utf-8")
             with mock.patch.dict(os.environ, {"FORGIS_STOP_LATCH": str(env_latch)}, clear=False):
@@ -1885,27 +1929,212 @@ class TestResilientCell(unittest.TestCase):
                 )
                 self.assertEqual(rc_env2.stop_latch_path, env_latch)
 
-            # 5. use_monitor_stop_latch=True with FORGIS_STOP_LATCH unset resolves to ~/.forgis/stop_latch
+            # 5. use_monitor_stop_latch=True (default) with FORGIS_STOP_LATCH unset resolves to ~/.forgis/stop_latch
             with mock.patch.dict(os.environ, {"FORGIS_STOP_LATCH": ""}, clear=False):
                 rc_home = ResilientCell(
                     raw,
-                    use_monitor_stop_latch=True,
                     sleep_fn=clk.sleep,
                     monotonic_fn=clk.monotonic,
                     wall_time_fn=lambda: start_wall,
                 )
                 self.assertEqual(rc_home.stop_latch_path, Path.home() / ".forgis" / "stop_latch")
 
-            # 6. Non-FileNotFoundError OSError (e.g. PermissionError) fails closed!
+            # 6. Non-FileNotFoundError OSError (e.g. PermissionError) fails closed on a fresh wrapper!
+            rc_perm = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: start_wall,
+            )
             with mock.patch.object(Path, "stat", side_effect=PermissionError("denied")):
-                self.assertTrue(rc.stop_latched)
+                self.assertTrue(rc_perm.stop_latched)
                 with self.assertRaisesRegex(StopRequested, "stop latch active"):
-                    rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+                    rc_perm.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
 
             # 7. Even with fresh latch active, stop() still sends one stop cleanly!
             latch.write_text(f"{start_wall + 20.0:.6f}\n", encoding="utf-8")
             self.assertEqual(rc.stop(), "stopped")
             self.assertEqual(raw.stop_calls, 1)
+
+    def test_328_latch_boundary_sticky_non_utf8_no_lock_io_wrap_preserve_and_env_isolation(self) -> None:
+        clk = _FakeClock()
+        wall_box = [1_700_001_000.0]
+
+        class _CellStub:
+            def __init__(self) -> None:
+                self.timeout_s = 30.0
+                self.move_timeout_s = 600.0
+                self.moves = 0
+                self.stops = 0
+
+            def state(self) -> dict[str, Any]:
+                return _still_state(mode="ready")
+
+            def move_l(self, pose, **_kw) -> str:
+                self.moves += 1
+                return "ok"
+
+            def stop(self) -> str:
+                self.stops += 1
+                return "stopped"
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "stop_latch"
+            other_latch = Path(td) / "other_latch"
+            raw = _CellStub()
+
+            # 1. Exact >= boundary (matches PR #53): ts < start_time allowed, ts == start_time trips!
+            latch.write_text(f"{wall_box[0] - 0.001:.6f}\n", encoding="utf-8")
+            rc = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: wall_box[0],
+            )
+            self.assertFalse(rc.stop_latched)
+            self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+            self.assertEqual(raw.moves, 1)
+
+            latch.write_text(f"{wall_box[0]:.6f}\n", encoding="utf-8")
+            self.assertTrue(rc.stop_latched)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            self.assertEqual(raw.moves, 1)
+
+            # 2. Sticky file-latch trip persists even after latch file is deleted, until clear_stop_latch()!
+            latch.unlink()
+            self.assertTrue(rc.stop_latched)
+            tel = rc.telemetry()
+            self.assertTrue(tel["stop_latch_active"])
+            self.assertFalse(tel["wrapper_stop_latched"])
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            self.assertEqual(raw.moves, 1)
+
+            wall_box[0] += 10.0
+            rc.clear_stop_latch()
+            self.assertFalse(rc.stop_latched)
+            self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+            self.assertEqual(raw.moves, 2)
+
+            # 3. Non-UTF-8 bytes fall back to st_mtime cleanly (including exact == boundary) without UnicodeDecodeError
+            latch.write_bytes(b"\xff\xfe\x80\x81\x00invalid-utf8")
+            os.utime(latch, (wall_box[0] - 2.0, wall_box[0] - 2.0))
+            self.assertFalse(rc.stop_latched)
+            self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+            os.utime(latch, (wall_box[0], wall_box[0]))
+            self.assertTrue(rc.stop_latched)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # 4. No _lock held during stop_latch filesystem I/O (telemetry(), stop_latched, and state() checks)!
+            latch.write_text(f"{wall_box[0] - 5.0:.6f}\n", encoding="utf-8")
+            rc_io = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: wall_box[0],
+            )
+            lock_free_observations: list[tuple[str, bool]] = []
+            orig_stat = Path.stat
+            orig_read_bytes = Path.read_bytes
+
+            def _assert_lock_not_held(op: str) -> None:
+                res: list[bool] = []
+
+                def _probe() -> None:
+                    acquired = rc_io._lock.acquire(blocking=False)
+                    if acquired:
+                        rc_io._lock.release()
+                    res.append(acquired)
+
+                t = threading.Thread(target=_probe)
+                t.start()
+                t.join(timeout=2.0)
+                lock_free_observations.append((op, bool(res and res[0])))
+
+            def _tracked_stat(self_p: Path, *a, **kw):
+                if self_p == latch:
+                    _assert_lock_not_held("stat")
+                return orig_stat(self_p, *a, **kw)
+
+            def _tracked_read_bytes(self_p: Path):
+                if self_p == latch:
+                    _assert_lock_not_held("read_bytes")
+                return orig_read_bytes(self_p)
+
+            with (
+                mock.patch.object(Path, "stat", autospec=True, side_effect=_tracked_stat),
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_tracked_read_bytes),
+            ):
+                self.assertFalse(rc_io.telemetry()["stop_latch_active"])
+                self.assertFalse(rc_io.stop_latched)
+                self.assertEqual(rc_io.state()["mode"], "ready")
+
+            self.assertGreaterEqual(len(lock_free_observations), 6)
+            for op, was_free in lock_free_observations:
+                self.assertTrue(was_free, f"_lock was held during latch file {op}()!")
+
+            # 5. wrap_resilient_cell(rc) preserves stop_latch_path, use_monitor_stop_latch, stop_event, and active latch!
+            ev = threading.Event()
+            rc_custom = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                stop_event=ev,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: wall_box[0],
+            )
+            rc_rewrap = wrap_resilient_cell(rc_custom, timeout_s=11.0)
+            self.assertIs(rc_rewrap.cell, raw)
+            self.assertEqual(rc_rewrap.stop_latch_path, latch)
+            self.assertIs(rc_rewrap._stop_event, ev)
+            self.assertEqual(rc_rewrap.timeout_s, 11.0)
+
+            # Preserves explicit use_monitor_stop_latch=False across re-wrap
+            rc_disabled = ResilientCell(
+                raw,
+                use_monitor_stop_latch=False,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+            )
+            rc_disabled_rewrap = wrap_resilient_cell(rc_disabled, timeout_s=9.0)
+            self.assertFalse(rc_disabled_rewrap.use_monitor_stop_latch)
+            self.assertIsNone(rc_disabled_rewrap.stop_latch_path)
+
+            # Explicit override on re-wrap still works
+            rc_override = wrap_resilient_cell(rc_custom, stop_latch_path=other_latch)
+            self.assertEqual(rc_override.stop_latch_path, other_latch)
+
+            # Active wrapper stop() latch MUST NOT be cleared by re-wrapping!
+            rc_custom.stop()
+            rc_after_stop = wrap_resilient_cell(rc_custom)
+            self.assertTrue(rc_after_stop.stop_latched)
+            self.assertTrue(rc_after_stop.telemetry()["wrapper_stop_latched"])
+            with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                rc_after_stop.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # Active sticky file latch MUST NOT be cleared by re-wrapping (even after file removed)!
+            latch.write_text(f"{wall_box[0] + 5.0:.6f}\n", encoding="utf-8")
+            rc_file = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: wall_box[0],
+            )
+            self.assertTrue(rc_file.stop_latched)
+            latch.unlink()
+            rc_file_rewrap = wrap_resilient_cell(rc_file)
+            self.assertTrue(rc_file_rewrap.stop_latched)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc_file_rewrap.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # 6. Verify test harness isolation: FORGIS_STOP_LATCH is never leaked into TestResilientCell tests
+            self.assertNotIn("FORGIS_STOP_LATCH", os.environ)
 
 
 if __name__ == "__main__":
