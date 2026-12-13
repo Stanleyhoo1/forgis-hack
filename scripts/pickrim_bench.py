@@ -32,6 +32,8 @@ Before letting go it picks a rim spot whose landing area is clear of other block
 cycle-start photo over the bin, deprojected; middle of the wall first, then along it, then the opposite wall).
 Nothing pickable (blocks near walls / touching): --nudges (3) press-and-drag one block toward the free middle
 with the CLOSED gripper (fits ~3 cm from a wall), feeling the block's top through the wrench (stacked too).
+Blocks are found with FastSAM (segment-everything; FASTSAM_PY = a torch+ultralytics venv, see scripts/seg_masks.py)
+when available, else colour thresholds (--no-fastsam forces them).
 Wi-Fi drops / random timeouts: reads are polled again and moves resumed (same target, from where the arm
 stopped, only if it is still and ready) for up to --reconnect-s (180 s).
 Photos go to data/pickrim_bench/ (FLIP_OUT to change).
@@ -694,6 +696,99 @@ def _split(mask):
     return [mask]
 
 
+FASTSAM_PY = os.environ.get("FASTSAM_PY", "")  # a venv with torch + ultralytics (see scripts/seg_masks.py)
+FASTSAM_SCRIPT = os.environ.get("FASTSAM_SCRIPT", str(WT / "scripts" / "seg_masks.py"))
+USE_FASTSAM = True   # --no-fastsam: the colour thresholds only
+_SEG = None          # the FastSAM server process (None: not started; False: unavailable)
+_SEG_CACHE: dict = {}
+
+
+def fastsam_masks(jpeg: bytes):
+    """Instance masks (N x H x W uint8) from FastSAM-s, a segment-everything model (separate venv with torch;
+    ~0.3 s an image on the laptop GPU, loaded once). It outlines every object by its edges, not its colour: black
+    blocks under bright light, touching blocks and wall shading stop being colour problems. None if unavailable."""
+    global _SEG
+    if not USE_FASTSAM or _SEG is False:
+        return None
+    key = hash(jpeg)
+    if key in _SEG_CACHE:
+        return _SEG_CACHE[key]
+    import subprocess
+    import tempfile
+    try:
+        OUT.mkdir(parents=True, exist_ok=True)
+        if _SEG is None:
+            if not (Path(FASTSAM_PY).exists() and Path(FASTSAM_SCRIPT).exists()):
+                raise FileNotFoundError("FastSAM venv/script not found")
+            _SEG = subprocess.Popen([FASTSAM_PY, FASTSAM_SCRIPT, "--serve", str(OUT / "segout")], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=open(OUT / "fastsam.log", "a"), text=True, bufsize=1,
+                                    cwd=str(Path(FASTSAM_SCRIPT).resolve().parent))
+            line = _SEG.stdout.readline().strip()
+            if line != "ready":
+                raise RuntimeError(f"FastSAM server said {line!r}")
+            print("   FastSAM ready (segment-everything detector)")
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False, dir=str(OUT)) as f:
+            f.write(jpeg)
+        _SEG.stdin.write(f.name + "\n")
+        _SEG.stdin.flush()
+        out = _SEG.stdout.readline().split()
+        os.unlink(f.name)
+        masks = np.load(out[0])["masks"]
+        if len(_SEG_CACHE) > 8:
+            _SEG_CACHE.clear()
+        _SEG_CACHE[key] = masks
+        return masks
+    except Exception as e:
+        print(f"   !! FastSAM unavailable ({type(e).__name__}: {e}): colour thresholds instead")
+        _SEG = False
+        return None
+
+
+def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
+    """FastSAM masks -> blocks: block-coloured (majority of its pixels blue / black / beige), inside the gripper-free
+    view, min..max px. Each: (mask, colour, info) where info = _part_info (centre, long, short, long yaw); 'single' =
+    one block's size. Nested duplicates (a block and a part of it) keep the one nearest a block's size. None if
+    FastSAM is unavailable."""
+    import cv2
+    masks = fastsam_masks(jpeg)
+    if masks is None:
+        return None
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    if masks.shape[1:] != (h, w):
+        return None
+    cm = _main_defect().colour_masks(img)
+    blk = {"blue": cm["blue"], "black": cm["black"] & ~cm["blue"], "beige": cm["beige"]}
+    keep = gripper_free_mask(h, w).astype(bool)
+    cands = []
+    for m in masks:
+        m = (m > 0) & keep
+        a = int(m.sum())
+        if not min_px <= a <= max_px:
+            continue
+        fr = {k: float(v[m].mean()) for k, v in blk.items()}
+        col = max(fr, key=fr.get)
+        if fr[col] < 0.35:
+            continue
+        inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
+        if inf is None:
+            continue
+        single = 40.0 <= inf[1] <= 85.0 and 28.0 <= inf[2] <= 65.0
+        err = abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col))
+        cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": single, "err": err, "px": a})
+    cands.sort(key=lambda c: (not c["single"], c["err"]))
+    kept = []
+    for c in cands:  # duplicates: keep the best-sized of masks that mostly overlap
+        if any(float((c["mask"] & k["mask"]).sum()) / c["px"] > 0.5 for k in kept):
+            continue
+        kept.append(c)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    for c in kept:  # touching another block of its colour: a REJECT on it gets a second look on its own
+        grown = cv2.dilate(c["mask"], k5) > 0
+        c["touching"] = any((grown & (k["mask"] > 0)).any() for k in kept if k is not c and k["colour"] == c["colour"])
+    return kept
+
+
 def _split_rec(runner, mask, w, h, tcp_pose, depth: int = 0) -> list:
     """Split until every piece is one block's size (3+ blocks touching need more than one split)."""
     info = _part_info(runner, mask, w, h, tcp_pose)
@@ -717,6 +812,24 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
     import cv2
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     h, w = img.shape[:2]
+    sb_ = sam_blocks(jpeg, runner, tcp_pose, max(200, min_px // 2), max_px)
+    if sb_ is not None:
+        parts = []
+        for c in sb_:
+            if c["colour"] != colour:
+                continue
+            pieces = [(c["mask"], c["info"])]
+            if not c["single"]:  # FastSAM sometimes keeps two touching blocks as one outline: split by block size
+                pieces = _split_rec(runner, c["mask"], w, h, tcp_pose) or pieces
+            for pm, inf in pieces:
+                if any(math.dist(q["c"], inf[0]) < 0.015 for q in parts):  # the same block from another outline
+                    continue
+                vs, us = np.nonzero(pm)
+                parts.append({"colour": colour, "mask": pm, "c": inf[0], "long": inf[1], "short": inf[2],
+                              "long_yaw": inf[3], "single": 40.0 <= inf[1] <= 85.0 and 28.0 <= inf[2] <= 65.0,
+                              "split": c["touching"] or len(pieces) > 1, "sam": True,
+                              "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
+        return parts
     mm = _main_defect().colour_masks(img)
     m = ((mm[colour] & ~mm["blue"]) if colour == "black" else mm[colour]).astype(np.uint8) * gripper_free_mask(h, w)
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -1227,7 +1340,10 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     keep = gripper_free_mask(h, w)
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     blk = np.zeros((h, w), np.uint8)
-    for col in ("blue", "black", "beige"):
+    sb_ = sam_blocks(jpeg, runner, tcp_pose, 200, 15000)
+    for c in (sb_ or []):  # FastSAM: every block-coloured object of a block's size or a cluster's
+        blk[c["mask"] > 0] = 1
+    for col in (() if sb_ is not None else ("blue", "black", "beige")):
         mc = ((m[col] & ~m["blue"]) if col == "black" else m[col]).astype(np.uint8) * keep
         mc = cv2.morphologyEx(mc, cv2.MORPH_OPEN, k5)
         n, lab, st, _ = cv2.connectedComponentsWithStats(mc)
@@ -1633,7 +1749,8 @@ def inspect_part(part: dict) -> dict:
     img = cv2.imdecode(np.frombuffer(part["jpeg"], np.uint8), cv2.IMREAD_COLOR)
     img, _ = repair_torn_rows(img)
     m = part["mask"].astype(np.uint8)
-    inner = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+    k = 9 if part.get("sam") else 19  # a FastSAM outline is exact: a tight halo keeps a touching neighbour out
+    inner = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
     ring = (cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))) > 0) & ~inner
     fill = np.median(img[ring], axis=0) if ring.any() else np.array([128, 128, 128])
     out = img.copy()
@@ -1973,6 +2090,7 @@ def main() -> int:
                          "vs the bin's measured wall at its height + --outer-reach (operator option)")
     ap.add_argument("--outer-reach", type=float, default=0.045,
                     help="height model: the widest part past the tips' gap, m (measured: 23 cm across fully open -> 0.045)")
+    ap.add_argument("--no-fastsam", action="store_true", help="find blocks by colour thresholds only (no FastSAM)")
     ap.add_argument("--air-margin", type=float, default=None,
                     help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
                          "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
@@ -1994,6 +2112,8 @@ def main() -> int:
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     if args.grasp_lower is not None:
         GRASP_LOWER_M = float(args.grasp_lower)
+    global USE_FASTSAM
+    USE_FASTSAM = not args.no_fastsam
     if args.wall_model == "height":
         global OUTER_REACH_M
         OUTER_REACH_M = float(args.outer_reach)
