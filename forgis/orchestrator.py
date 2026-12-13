@@ -1290,7 +1290,9 @@ class LiveCellPolicyRunner:
                         streaming_from_rest = False
                     else:
                         self.cell.servo(times, positions)
-                if grip_act is not None and not (
+                # stage 1 only approaches and hovers: hold the jaws as they are, so a policy's gripper output can't
+                # open or close them over the bin (scripted stage 1 / the grasp set the width they need)
+                if grip_act is not None and not stop_on_pause and not (
                     stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
                 ):
                     gripper.ask(self._width_from_action(grip_act))

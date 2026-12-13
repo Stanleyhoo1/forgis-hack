@@ -458,3 +458,23 @@ def test_streaming_resume_after_a_hover_check_retries_a_not_servoing_refusal():
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout" and "at hover height 2x" in res.reason, res.reason
     assert cell.refused == 1 and cell.estops == 0 and not runner._estop_latched.is_set()
+
+
+def test_stage1_never_moves_the_gripper():
+    moves = []
+
+    class GripCell(_Cell):
+        def gripper_state(self):
+            return {"width": 0.049}
+
+        def gripper_move(self, width, *_a, **_kw):
+            moves.append(width)
+            return "ok"
+
+    runner = LiveCellPolicyRunner(
+        cell=GripCell(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), 0.0),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_handover="hover", hover_check=lambda f, p: (False, "no"))
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout", res.reason
+    assert moves == []
