@@ -2477,14 +2477,17 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         return False
     wall, along = choice
     LAST_WALL, LAST_ALONG = wall, along
-    (bx, by), wall_theta, _ = rim_spot(args.rim_inside, wall, along)
+    # the WTN 4 is smaller across the wall than the RS PRO (40.8 vs 46.5 mm): at the RS PRO's 8 mm it lay 12 mm on
+    # the rim instead of 15 and fell straight in, unflipped (Yubo 06:37). Its own setting puts it further out.
+    rim_in = float(getattr(args, "rim_inside_beige", 0.003)) if colour == "beige" else float(args.rim_inside)
+    (bx, by), wall_theta, _ = rim_spot(rim_in, wall, along)
     theta = rim_yaw(cell, wall_theta)
     q = vertical_quat_tool_x(theta)
     rim_z = float(runner.floor.source_bin.wall_top_z_m)
     tcp_release = rim_z + args.rim_above + tcp_over_underside
     print(f"   held with the TCP {tcp_over_underside * 1000:.1f} mm above the block's underside -> release TCP z "
           f"{tcp_release:.4f} (underside {args.rim_above * 1000:.0f} mm over the rim), block centre "
-          f"({bx:.4f}, {by:.4f}), {args.rim_inside * 1000:.0f} mm inside the {wall} wall's rim edge")
+          f"({bx:.4f}, {by:.4f}), {rim_in * 1000:.0f} mm inside the {wall} wall's rim edge")
     for label, xyz, mono, spd in (("R1) high above the rim spot, claw along the wall", [bx, by, 0.30], None, None),
                                   ("R2) down to 3 cm above the release height", [bx, by, tcp_release + 0.03], "down", None),
                                   ("R3) slowly down to the release height", [bx, by, tcp_release], "down", 0.01)):
@@ -2517,6 +2520,8 @@ def main() -> int:
                     help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
     ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
     ap.add_argument("--rim-above", type=float, default=0.005, help="rim mode: block underside this far above the rim, m")
+    ap.add_argument("--rim-inside-beige", type=float, default=0.003, help="rim flips of a beige (WTN 4, smaller): its "
+                    "centre this far inside the rim edge, m (8 mm, the RS PRO's, left it falling in unflipped)")
     ap.add_argument("--colour", default="blue", help="pick mode: the colour to pick from the bin")
     ap.add_argument("--tilt", type=float, default=90.0)
     ap.add_argument("--push-height", type=float, default=0.04, help="fingertips above the pad while pushing, m")
