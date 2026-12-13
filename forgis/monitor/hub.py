@@ -100,16 +100,23 @@ class CellHub:
         self._busy_lock = threading.Lock()
         self._action_lock = self._busy_lock
         self._busy = False
+        self._action_seq = 0          # bumped on every accepted action so old STOP grace never kills new actions
         self._last_action = None
         self._stop_seq = 0            # bumped by every STOP: ends a running action
         self._inflight_lock = threading.Lock()
-        self._inflight_motion = 0     # guarded motion RPCs currently inside control_cell
-        self._inflight_cmds: list[str] = []
-        self._inflight_idle = threading.Event()
-        self._inflight_idle.set()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_next_id = 0
+        self._inflight_calls: dict[int, tuple[int, str]] = {}  # call_id -> (stop_seq_at_start, cmd_tag)
+        self._inflight_motion = 0     # count of guarded motion RPCs currently inside control_cell
+        self._recent_inflight_ended: deque[tuple[float, int, str]] = deque(maxlen=32)  # (ended_t, seq, cmd_tag)
         self._inflight_stop_lock = threading.Lock()
         self._inflight_stop_thread: threading.Thread | None = None
+        self._inflight_stop_target_seq = -1
         self._inflight_stop_deadline = 0.0
+        self._inflight_stop_start_t = 0.0
+        self._inflight_stop_cmds: set[str] = set()
+        self._inflight_stop_action_seq = 0
+        self._inflight_stop_reason = "button"
         self._running_action = None   # name of the action in flight (plain attribute, no lock)
         self._action_start = None     # monotonic time it started
         self._last_stop = None        # {"t", "reason", "results"} of the last STOP
@@ -130,7 +137,8 @@ class CellHub:
 
     def close(self):
         self._stop.set()
-        self._inflight_idle.set()
+        with self._inflight_cond:
+            self._inflight_cond.notify_all()
         if self.frame_client is not None and hasattr(self.frame_client, "close"):
             try:
                 self.frame_client.close()
@@ -146,6 +154,41 @@ class CellHub:
                 self._caps = self.state_cell.capabilities()
             return self._caps
 
+    def _publish_error_fallback(self, reason: str):
+        """Guaranteed non-raising fallback snapshot so poller/build errors NEVER leave a stale reachable=True snapshot."""
+        snap = {
+            "t": time.time(),
+            "reachable": False,
+            "unreachable_reason": str(reason),
+            "allow_motion": self.allow_motion,
+            "poses": [],
+            "state": None,
+            "gripper": None,
+            "gripper_error": None,
+            "derived": {},
+            "staleness": {"age_s": None, "since_ok_s": None, "stale_s": None, "stale": True},
+            "cameras": {},
+            "cam_fps": self.cam_fps,
+            "clients": self._clients,
+            "motion": {"busy": bool(self._busy), "last": self._last_action},
+            "last_stop": self._last_stop,
+            "run_status": {
+                "present": False,
+                "stale": True,
+                "age_s": None,
+                "stale_s": None,
+                "advisory": True,
+                "data": None,
+                "error": str(reason),
+                "parse_error": None,
+            },
+            "pause_after_cycle": {"paused": False, "since": None, "simulated": False, "supported": False},
+        }
+        with self._cond:
+            self._snapshot = snap
+            self._version += 1
+            self._cond.notify_all()
+
     def _state_loop(self):
         backoff = 0.5
         period = 1.0 / max(0.1, self.state_hz)
@@ -160,10 +203,11 @@ class CellHub:
                     self._publish()
                     self._log(self._w_cell.ok() + self._w_state.feed(st))
                     backoff = 0.5
-                except Exception as e:  # noqa: BLE001 - any cell error -> unreachable
+                except Exception as e:  # noqa: BLE001 - any cell/build error -> unreachable
                     try:
                         self._publish(unreachable=str(e))
                     except Exception as pe:  # noqa: BLE001
+                        self._publish_error_fallback(f"state poller publish error: {pe}")
                         try:
                             self.logs.add("error", "cell", f"state poller publish error: {pe}")
                         except Exception:  # noqa: BLE001
@@ -173,6 +217,7 @@ class CellHub:
                     backoff = min(5.0, backoff * 2)
                     continue
             except Exception as outer_e:  # noqa: BLE001 - never let state poller thread die
+                self._publish_error_fallback(f"state poller unexpected error: {outer_e}")
                 try:
                     self.logs.add("error", "cell", f"state poller unexpected error: {outer_e}")
                 except Exception:  # noqa: BLE001
@@ -496,70 +541,211 @@ class CellHub:
         with self._cam_lock:
             self._cam_pause = bool(paused)
 
-    def _begin_inflight_motion(self, name: str):
-        with self._inflight_lock:
-            self._inflight_motion += 1
-            self._inflight_cmds.append(name)
-            self._inflight_idle.clear()
+    def _begin_inflight_motion(self, cmd_tag: str, stop_seq_at_start: int | None = None) -> int:
+        seq = self._stop_seq if stop_seq_at_start is None else int(stop_seq_at_start)
+        with self._inflight_cond:
+            self._inflight_next_id += 1
+            cid = self._inflight_next_id
+            self._inflight_calls[cid] = (seq, str(cmd_tag))
+            self._inflight_motion = len(self._inflight_calls)
+            return cid
 
-    def _end_inflight_motion(self, name: str):
+    def _end_inflight_motion(self, call_id: int | None):
+        with self._inflight_cond:
+            if call_id is not None:
+                entry = self._inflight_calls.pop(call_id, None)
+                if entry is not None:
+                    self._recent_inflight_ended.append((time.monotonic(), entry[0], entry[1]))
+            self._inflight_motion = len(self._inflight_calls)
+            self._inflight_cond.notify_all()
+
+    def _notify_new_action(self):
+        with self._inflight_cond:
+            self._inflight_cond.notify_all()
+
+    def _collect_inflight_for_seq(
+        self, target_stop_seq: int, *, since_t: float | None = None
+    ) -> tuple[list[tuple[int, int, str]], set[str]]:
+        """Return (active calls with call_stop_seq <= target_stop_seq, cmd tags active or ended since since_t)."""
         with self._inflight_lock:
-            self._inflight_motion = max(0, self._inflight_motion - 1)
+            active = [
+                (cid, c_seq, c_cmd)
+                for cid, (c_seq, c_cmd) in self._inflight_calls.items()
+                if c_seq <= target_stop_seq
+            ]
+            cmds = {c_cmd for _, _, c_cmd in active}
+            if since_t is not None:
+                for ended_t, e_seq, e_cmd in self._recent_inflight_ended:
+                    if e_seq <= target_stop_seq and ended_t >= since_t:
+                        cmds.add(e_cmd)
+            return active, cmds
+
+    def _send_followup_stop_round(self, cmds: set[str]) -> int:
+        """Send arm stop() plus targeted gripper_stop() / freedrive(False) / jog_stop() / servo_stop() for in-flight cmds."""
+        sent = 0
+        try:
+            self.control_cell.stop()
+            sent += 1
+        except Exception:  # noqa: BLE001
+            pass
+        if any(c.startswith("gripper_") for c in cmds):
             try:
-                self._inflight_cmds.remove(name)
-            except ValueError:
+                self.control_cell.gripper_stop()
+                sent += 1
+            except Exception:  # noqa: BLE001
                 pass
-            if self._inflight_motion == 0:
-                self._inflight_idle.set()
+        if any(c in ("freedrive", "freedrive_on") for c in cmds):
+            try:
+                self.control_cell.freedrive(False)
+                sent += 1
+            except Exception:  # noqa: BLE001
+                pass
+        if any(c.startswith("jog_") for c in cmds):
+            jog_stop = getattr(self.control_cell, "jog_stop", None)
+            if callable(jog_stop):
+                try:
+                    jog_stop()
+                    sent += 1
+                except Exception:  # noqa: BLE001
+                    pass
+        if any(c in ("servo", "servo_start") for c in cmds):
+            servo_stop = getattr(self.control_cell, "servo_stop", None)
+            if callable(servo_stop):
+                try:
+                    servo_stop()
+                    sent += 1
+                except Exception:  # noqa: BLE001
+                    pass
+        return sent
 
-    def _start_inflight_stop_followup(self, reason: str):
-        """When STOP fires while a guarded motion RPC is in flight, periodically re-send cell.stop()
-        in a bounded daemon thread until all in-flight RPCs return plus a short grace window."""
+    def _start_inflight_stop_followup(
+        self, reason: str, target_stop_seq: int, action_seq_at_stop: int, stop_start_t: float
+    ):
+        """When STOP fires while guarded motion RPCs from <= target_stop_seq are in flight, run a single
+        bounded daemon worker that re-sends stop() (plus gripper_stop / freedrive(False) / jog_stop as needed)
+        until those calls return plus a grace window (skipping grace stops if a new action has started)."""
+        _, initial_cmds = self._collect_inflight_for_seq(target_stop_seq, since_t=stop_start_t)
         now_m = time.monotonic()
         with self._inflight_stop_lock:
+            self._inflight_stop_target_seq = max(self._inflight_stop_target_seq, target_stop_seq)
             self._inflight_stop_deadline = max(self._inflight_stop_deadline, now_m + self.inflight_stop_max_s)
-            if self._inflight_stop_thread is not None and self._inflight_stop_thread.is_alive():
+            self._inflight_stop_start_t = min(self._inflight_stop_start_t, stop_start_t) if self._inflight_stop_thread is not None else stop_start_t
+            self._inflight_stop_cmds.update(initial_cmds)
+            self._inflight_stop_action_seq = action_seq_at_stop
+            self._inflight_stop_reason = reason
+            if self._inflight_stop_thread is not None:
+                with self._inflight_cond:
+                    self._inflight_cond.notify_all()
                 return
-            cmds = list(self._inflight_cmds)
 
             def _worker():
-                sent = 0
-                try:
+                while True:
+                    with self._inflight_stop_lock:
+                        target_seq = self._inflight_stop_target_seq
+                        deadline = self._inflight_stop_deadline
+                        cmds_set = set(self._inflight_stop_cmds)
+                        action_seq = self._inflight_stop_action_seq
+                        reason_s = self._inflight_stop_reason
+                        cycle_start_t = self._inflight_stop_start_t
+
+                    sent = 0
+                    skipped_grace = False
+                    preempted_by_new_stop = False
                     try:
-                        self.logs.add(
-                            "warn", "stop",
-                            f"STOP ({reason}) follow-up active: guarded motion already in flight ({', '.join(cmds) or 'motion'})",
-                        )
-                    except ValueError:
-                        pass
-                    while not self._stop.is_set() and time.monotonic() < self._inflight_stop_deadline:
-                        self._inflight_idle.wait(timeout=self.inflight_stop_interval_s)
-                        if self._stop.is_set():
-                            break
                         try:
-                            self.control_cell.stop()
-                            sent += 1
-                        except Exception:  # noqa: BLE001
+                            self.logs.add(
+                                "warn", "stop",
+                                f"STOP ({reason_s}) follow-up active: guarded motion already in flight "
+                                f"({', '.join(sorted(cmds_set)) or 'motion'})",
+                            )
+                        except ValueError:
                             pass
-                        if self._inflight_motion == 0:
-                            if self.inflight_stop_grace_s > 0.0:
-                                self._stop.wait(self.inflight_stop_grace_s)
-                            if not self._stop.is_set():
-                                try:
-                                    self.control_cell.stop()
-                                    sent += 1
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            if self._inflight_motion == 0:
+
+                        # 1. Drain loop: keep re-sending stops while any call from <= target_seq is still in flight
+                        while not self._stop.is_set():
+                            with self._inflight_stop_lock:
+                                if self._inflight_stop_target_seq > target_seq:
+                                    target_seq = self._inflight_stop_target_seq
+                                    deadline = self._inflight_stop_deadline
+                                    cmds_set.update(self._inflight_stop_cmds)
+                                    action_seq = self._inflight_stop_action_seq
+                                    reason_s = self._inflight_stop_reason
+                            if time.monotonic() >= deadline:
                                 break
-                finally:
-                    try:
-                        self.logs.add(
-                            "info", "stop",
-                            f"STOP ({reason}) follow-up complete: sent {sent} follow-up stop(s), inflight={self._inflight_motion}",
-                        )
-                    except ValueError:
+                            with self._inflight_cond:
+                                active = [
+                                    (cid, c_seq, c_cmd)
+                                    for cid, (c_seq, c_cmd) in self._inflight_calls.items()
+                                    if c_seq <= target_seq
+                                ]
+                                for _, _, c_cmd in active:
+                                    cmds_set.add(c_cmd)
+                                if not active:
+                                    break
+                                remaining = max(0.0, deadline - time.monotonic())
+                                self._inflight_cond.wait(timeout=min(self.inflight_stop_interval_s, remaining))
+                            if self._stop.is_set():
+                                break
+                            if self._action_seq == action_seq:
+                                sent += self._send_followup_stop_round(cmds_set)
+
+                        # 2. Check whether we drained cleanly or gave up on timeout
+                        still_active, more_cmds = self._collect_inflight_for_seq(target_seq, since_t=cycle_start_t)
+                        cmds_set.update(more_cmds)
+                        if still_active and not self._stop.is_set():
+                            still_names = ", ".join(sorted({c for _, _, c in still_active}))
+                            try:
+                                self.logs.add(
+                                    "warn", "stop",
+                                    f"STOP ({reason_s}) follow-up gave up after {self.inflight_stop_max_s:.1f} s "
+                                    f"with {len(still_active)} call(s) STILL in flight ({still_names}); sent {sent} stop(s)",
+                                )
+                            except ValueError:
+                                pass
+                        elif not self._stop.is_set():
+                            # Post-drain stop right after all <= target_seq calls returned (catches late-landing RPCs)
+                            if self._action_seq == action_seq:
+                                sent += self._send_followup_stop_round(cmds_set)
+                            else:
+                                skipped_grace = True
+                            # Short grace window (skip if a new action starts or a newer STOP preempts!)
+                            if not skipped_grace and self.inflight_stop_grace_s > 0.0:
+                                grace_end = time.monotonic() + self.inflight_stop_grace_s
+                                while not self._stop.is_set():
+                                    rem = grace_end - time.monotonic()
+                                    if rem <= 0.0:
+                                        break
+                                    if self._action_seq != action_seq:
+                                        skipped_grace = True
+                                        break
+                                    if self._inflight_stop_target_seq > target_seq:
+                                        preempted_by_new_stop = True
+                                        break
+                                    with self._inflight_cond:
+                                        self._inflight_cond.wait(timeout=rem)
+                                if not self._stop.is_set() and not preempted_by_new_stop:
+                                    if self._action_seq == action_seq:
+                                        sent += self._send_followup_stop_round(cmds_set)
+                                    else:
+                                        skipped_grace = True
+                            note = " (grace skipped: new action started)" if skipped_grace else ""
+                            try:
+                                self.logs.add(
+                                    "info", "stop",
+                                    f"STOP ({reason_s}) follow-up complete: sent {sent} follow-up stop(s), "
+                                    f"inflight={len(still_active)}{note}",
+                                )
+                            except ValueError:
+                                pass
+                    finally:
                         pass
+
+                    # Exit handshake under lock: never drop a newer STOP that arrived right as we finished!
+                    with self._inflight_stop_lock:
+                        if self._stop.is_set() or self._inflight_stop_target_seq <= target_seq:
+                            self._inflight_stop_thread = None
+                            self._inflight_stop_cmds.clear()
+                            return
 
             t = threading.Thread(target=_worker, name="stop-inflight-followup", daemon=True)
             self._inflight_stop_thread = t
@@ -570,14 +756,18 @@ class CellHub:
         """STOP: control_cell.stop() first, then servo/gripper stops, best effort.
         t_start: monotonic time the request was received, for the logged latency."""
         from forgis.monitor import controls
-        self._stop_seq += 1   # a plain write, no lock: a running action sends nothing more
+        stop_start_t = time.monotonic()
+        prev_stop_seq = self._stop_seq
+        self._stop_seq = prev_stop_seq + 1   # a plain write, no lock: a running action sends nothing more
         # read plain attributes, no lock: STOP must never wait on anything
         inflight_at_stop = self._inflight_motion > 0
+        action_seq_at_stop = self._action_seq
         freedrive_off = ((self._state or {}).get("mode") == "freedrive"
                          or self._running_action == "freedrive_on")
         results = controls.stop(self.control_cell, freedrive_off=freedrive_off)
-        if inflight_at_stop or self._inflight_motion > 0:
-            self._start_inflight_stop_followup(reason)
+        active_le, recent_cmds = self._collect_inflight_for_seq(prev_stop_seq, since_t=stop_start_t)
+        if inflight_at_stop or active_le or recent_cmds:
+            self._start_inflight_stop_followup(reason, prev_stop_seq, action_seq_at_stop, stop_start_t)
             results["inflight_followup"] = True
         self._last_stop = {"t": time.time(), "reason": reason,
                            "results": to_jsonable(results)}

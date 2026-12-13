@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from forgis.monitor.hub import to_jsonable
+from forgis.monitor.hub import STALE_S, to_jsonable
 
 ACTIONS = ("go_home", "goto_pose", "gripper_open", "gripper_close",
            "freedrive_on", "freedrive_off", "recover")
@@ -34,6 +34,8 @@ _DEFAULT_RUN_STATUS = Path.home() / ".forgis" / "run_status.json"
 RUN_STATUS_PATH = Path(os.environ.get("FORGIS_RUN_STATUS") or _DEFAULT_RUN_STATUS)
 _INITIAL_RUN_STATUS = RUN_STATUS_PATH
 RUN_STATUS_STALE_S = 10.0
+RUN_STATUS_MAX_FUTURE_S = 60.0
+SNAPSHOT_STALE_S = STALE_S
 
 POSE_MIN_TCP_Z_M = 0.24
 POSE_MAX_TILT_DEG = 30.0
@@ -207,7 +209,16 @@ def _run_status_path() -> Path:
 
 
 def read_run_status() -> dict:
-    """Read optional local bench/orchestrator status JSON; never raises (including on non-UTF-8/empty/corrupt files)."""
+    """Read optional local bench/orchestrator status JSON; never raises (including on non-UTF-8/empty/corrupt files).
+
+    Expected `~/.forgis/run_status.json` schema (runners MUST write atomically via temp file + `os.replace`):
+      - `runner` (str): runner name, e.g. `"pickrim_bench"`.
+      - `stage` / `state` (str): current stage; inactive values are `idle`, `done`, `stopped`, `error`.
+      - `active` (bool, optional): explicit active flag (truthy strings/ints treated conservatively as active).
+      - `pause_supported` (bool, optional): must be `true` to enable cooperative pause-after-cycle.
+      - `updated_at` (float, Unix epoch seconds): heartbeat timestamp; fresh when `<= 10 s` old and rejected
+        (fail-closed `parse_error`) if more than `60 s` in the future.
+    """
     p = _run_status_path()
     try:
         raw_bytes = p.read_bytes()
@@ -309,7 +320,20 @@ def read_run_status() -> dict:
             }
     else:
         ref_t = float(mtime)
-    age_s = max(0.0, time.time() - ref_t)
+    now_t = time.time()
+    if ref_t > now_t + RUN_STATUS_MAX_FUTURE_S:
+        msg = f"future updated_at (+{ref_t - now_t:.1f}s > {RUN_STATUS_MAX_FUTURE_S:.0f}s)"
+        return {
+            "present": True,
+            "stale": True,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": False,
+            "data": None,
+            "error": msg,
+            "parse_error": msg,
+        }
+    age_s = max(0.0, now_t - ref_t)
     is_stale = age_s > RUN_STATUS_STALE_S
     return {
         "present": True,
@@ -394,10 +418,13 @@ def read_pause_state(control_cell=None, fake_paused: bool = False, run_status: d
     try:
         if not p.is_file():
             return {"paused": False, "since": None, "simulated": False, "supported": supported}
-        text = p.read_text(encoding="utf-8").strip()
+        raw_bytes = p.read_bytes()
         try:
+            text = raw_bytes.decode("utf-8").strip()
             since = float(text)
-        except ValueError:
+            if not math.isfinite(since):
+                raise ValueError("non-finite")
+        except ValueError:  # covers UnicodeDecodeError & malformed timestamp text
             since = float(p.stat().st_mtime)
         return {"paused": True, "since": since, "simulated": False, "supported": supported}
     except OSError as e:
@@ -461,10 +488,13 @@ class _StopGuard:
 
         def guarded(*a, **k):
             self._check_before(name)
+            tag = name
+            if name == "freedrive":
+                is_on = bool(a[0]) if a else bool(k.get("on", True))
+                tag = "freedrive_on" if is_on else "freedrive_off"
             begin = getattr(self._hub, "_begin_inflight_motion", None)
             end = getattr(self._hub, "_end_inflight_motion", None)
-            if callable(begin):
-                begin(name)
+            call_id = begin(tag, self._seq) if callable(begin) else None
             try:
                 # Re-check after publishing in-flight state so STOP either sees inflight > 0
                 # or we see _stop_seq != _seq before invoking the underlying cell RPC.
@@ -472,7 +502,7 @@ class _StopGuard:
                 out = attr(*a, **k)
             finally:
                 if callable(end):
-                    end(name)
+                    end(call_id)
             self._check_after(name)
             return out
         return guarded
@@ -545,9 +575,18 @@ def precondition(hub, name: str):
             return "the cell is unreachable: " + str(snap.get("unreachable_reason"))
         if (snap.get("staleness") or {}).get("stale"):
             return "the cell's state is stale"
-        ext = active_runner_reason()
-        if ext is not None:
-            return ext
+        snap_t = snap.get("t")
+        try:
+            snap_t_f = float(snap_t) if snap_t is not None else float("nan")
+        except (TypeError, ValueError):
+            snap_t_f = float("nan")
+        max_snap_age = max(SNAPSHOT_STALE_S, 2.0 / max(0.1, float(getattr(hub, "state_hz", 10.0))))
+        if not math.isfinite(snap_t_f) or (time.time() - snap_t_f) > max_snap_age:
+            return "the monitor snapshot is stale"
+        if name != "recover":  # recover (and freedrive_off) stay exempt from run_status interlock
+            ext = active_runner_reason()
+            if ext is not None:
+                return ext
     st = snap.get("state") or {}
     mode, moving = st.get("mode"), st.get("moving")
     if name in ("go_home", "goto_pose", "gripper_open", "gripper_close", "freedrive_on"):
@@ -617,6 +656,11 @@ def start_action(hub, name: str, tab=None, pose: str | None = None) -> dict:
             refuse_why = "another action is running"
         else:
             hub._busy = True
+            if hasattr(hub, "_action_seq"):
+                hub._action_seq += 1
+            notify_act = getattr(hub, "_notify_new_action", None)
+            if callable(notify_act):
+                notify_act()
     if refuse_why is not None:
         return refused(refuse_why, status=refuse_status)
     threading.Thread(target=_run, args=(hub, name, seq, eff_pose), daemon=True).start()

@@ -45,11 +45,19 @@ def req(port, method, path, body=None, headers=None):
     return r.status, data
 
 
+def wait_until(pred, timeout=3.0, interval=0.02):
+    """Poll pred() until truthy or timeout; avoids brittle fixed time.sleep() in tests."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return bool(pred())
+
+
 def wait_reachable(hub, timeout=3.0):
     """Motion is refused until the first fresh snapshot: wait for it."""
-    t0 = time.monotonic()
-    while not hub.snapshot[0].get("reachable") and time.monotonic() - t0 < timeout:
-        time.sleep(0.02)
+    wait_until(lambda: hub.snapshot[0].get("reachable"), timeout=timeout)
 
 
 def post(port, path, body=None, monitor=True):
@@ -1987,7 +1995,7 @@ class TestMonitorFollowups(unittest.TestCase):
                     wait_reachable(f.hub)
                     self.assertIsNone(controls.precondition(f.hub, "go_home"))
 
-                    # Empty, whitespace-only, invalid JSON, non-object JSON, non-UTF-8, bad updated_at -> FAIL CLOSED!
+                    # Empty, whitespace-only, invalid JSON, non-object JSON, non-UTF-8, bad/future updated_at -> FAIL CLOSED!
                     bad_payloads = [
                         b"",
                         b"   \n\t ",
@@ -1996,6 +2004,7 @@ class TestMonitorFollowups(unittest.TestCase):
                         b"\xff\xfe\x00\x80bad-utf8",
                         json.dumps({"runner": "bench", "stage": "idle", "updated_at": "not-a-float"}).encode(),
                         json.dumps({"runner": "bench", "stage": "idle", "updated_at": True}).encode(),
+                        json.dumps({"runner": "bench", "stage": "idle", "updated_at": time.time() + 180.0}).encode(),
                     ]
                     for raw in bad_payloads:
                         sp.write_bytes(raw)
@@ -2006,14 +2015,18 @@ class TestMonitorFollowups(unittest.TestCase):
                         why = controls.precondition(f.hub, "go_home")
                         self.assertIsNotNone(why, f"corrupt payload {raw!r} must fail closed")
                         self.assertIn("unreadable/corrupt", why)
-                        # freedrive_off stays allowed even when run_status.json is corrupt
+                        # freedrive_off and recover stay exempt even when run_status.json is corrupt
                         with f.fake._lock:
                             f.fake._mode = "freedrive"
-                        time.sleep(0.15)
+                        self.assertTrue(wait_until(lambda: (f.hub.snapshot[0].get("state") or {}).get("mode") == "freedrive"))
                         self.assertIsNone(controls.precondition(f.hub, "freedrive_off"))
                         with f.fake._lock:
+                            f.fake._mode = "protective_stop"
+                        self.assertTrue(wait_until(lambda: (f.hub.snapshot[0].get("state") or {}).get("mode") == "protective_stop"))
+                        self.assertIsNone(controls.precondition(f.hub, "recover"))
+                        with f.fake._lock:
                             f.fake._mode = "ready"
-                        time.sleep(0.15)
+                        self.assertTrue(wait_until(lambda: (f.hub.snapshot[0].get("state") or {}).get("mode") == "ready"))
 
                     # Truthy active values ('true', '1', 1, 'running', True, etc.) & empty {} -> BLOCK motion!
                     for active_val in (True, "true", "TRUE", "1", 1, 2, "running", "yes"):
@@ -2025,6 +2038,15 @@ class TestMonitorFollowups(unittest.TestCase):
                         }), encoding="utf-8")
                         why = controls.precondition(f.hub, "go_home")
                         self.assertIsNotNone(why, f"active={active_val!r} must block motion")
+
+                    # recover stays exempt even while an external runner is actively reporting
+                    with f.fake._lock:
+                        f.fake._mode = "protective_stop"
+                    self.assertTrue(wait_until(lambda: (f.hub.snapshot[0].get("state") or {}).get("mode") == "protective_stop"))
+                    self.assertIsNone(controls.precondition(f.hub, "recover"))
+                    with f.fake._lock:
+                        f.fake._mode = "ready"
+                    self.assertTrue(wait_until(lambda: (f.hub.snapshot[0].get("state") or {}).get("mode") == "ready"))
 
                     sp.write_text(json.dumps({"runner": "pickrim_bench", "updated_at": time.time()}), encoding="utf-8")
                     self.assertIsNotNone(controls.precondition(f.hub, "go_home"))
@@ -2077,23 +2099,16 @@ class TestMonitorFollowups(unittest.TestCase):
                     self.assertIsNotNone(snap0["run_status"]["parse_error"])
                     self.assertIn("UTF-8", snap0["run_status"]["parse_error"])
 
-                    # Wait briefly and verify poller keeps ticking and stays alive
-                    time.sleep(0.25)
+                    # Wait until poller advances snapshots and stays alive
+                    self.assertTrue(wait_until(lambda: f.hub.snapshot[1] > seq0 + 1))
                     self.assertTrue(state_thread.is_alive(), "state-poller died on non-UTF-8 run_status.json")
-                    _, seq1 = f.hub.snapshot
-                    self.assertGreater(seq1, seq0)
 
                     # Recover when file becomes valid JSON
                     sp.write_text(json.dumps({"runner": "bench", "stage": "idle", "updated_at": time.time()}),
                                   encoding="utf-8")
-                    t0 = time.monotonic()
-                    while time.monotonic() - t0 < 2.0:
-                        if f.hub.snapshot[0]["run_status"]["parse_error"] is None:
-                            break
-                        time.sleep(0.03)
-                    self.assertIsNone(f.hub.snapshot[0]["run_status"]["parse_error"])
+                    self.assertTrue(wait_until(lambda: f.hub.snapshot[0]["run_status"]["parse_error"] is None))
 
-                    # Inject transient unexpected exception inside _build -> poller logs & survives!
+                    # Inject transient unexpected exception inside _build -> poller logs, publishes unreachable fallback & survives!
                     boom_left = [2]
                     orig_build = f.hub._build
 
@@ -2104,15 +2119,10 @@ class TestMonitorFollowups(unittest.TestCase):
                         return orig_build(*a, **kw)
 
                     with unittest.mock.patch.object(f.hub, "_build", side_effect=flaky_build):
-                        time.sleep(0.8)
+                        self.assertTrue(wait_until(lambda: not f.hub.snapshot[0].get("reachable"), timeout=3.0))
+                        self.assertTrue((f.hub.snapshot[0].get("staleness") or {}).get("stale"))
                     self.assertTrue(state_thread.is_alive(), "state-poller died on transient _build error")
-                    seq_before = f.hub.snapshot[1]
-                    t1 = time.monotonic()
-                    while time.monotonic() - t1 < 2.0:
-                        if f.hub.snapshot[1] > seq_before:
-                            break
-                        time.sleep(0.03)
-                    self.assertGreater(f.hub.snapshot[1], seq_before)
+                    self.assertTrue(wait_until(lambda: f.hub.snapshot[0].get("reachable"), timeout=3.0))
                     self.assertTrue(any("state poller" in e["msg"] for e in f.hub.logs.all()))
                 finally:
                     f.close()
@@ -2163,26 +2173,33 @@ class TestMonitorFollowups(unittest.TestCase):
                 stop_dt = time.monotonic() - t_stop0
                 self.assertLess(stop_dt, 0.2, f"STOP blocked on in-flight move_j ({stop_dt:.3f} s)")
                 self.assertTrue(res.get("inflight_followup"))
+                followup_thr = f.hub._inflight_stop_thread
 
-                # Keep move_j in flight for ~0.22 s so periodic follow-up stops fire during the RPC
-                time.sleep(0.22)
-                with stop_lock:
-                    stops_during = len(stop_times)
-                self.assertGreaterEqual(stops_during, 3, f"expected periodic follow-up stops while in flight, got {stops_during}")
+                # Wait until periodic follow-up stops fire while move_j is still in flight
+                self.assertTrue(
+                    wait_until(lambda: len(stop_times) >= 3, timeout=2.0),
+                    f"expected periodic follow-up stops while in flight, got {len(stop_times)}",
+                )
 
                 # Release slow RPC and wait for action + grace follow-up thread to finish cleanly
                 release_move.set()
-                t_wait = time.monotonic()
-                while time.monotonic() - t_wait < 3.0:
-                    last = (f.hub.snapshot[0].get("motion") or {}).get("last")
-                    thr = f.hub._inflight_stop_thread
-                    if last and not f.hub._busy and (thr is None or not thr.is_alive()):
-                        break
-                    time.sleep(0.03)
+                self.assertTrue(
+                    wait_until(
+                        lambda: (
+                            not f.hub._busy
+                            and f.hub._inflight_motion == 0
+                            and f.hub._inflight_stop_thread is None
+                            and (followup_thr is None or not followup_thr.is_alive())
+                        ),
+                        timeout=3.0,
+                    )
+                )
 
             self.assertFalse(f.hub._busy)
             self.assertEqual(f.hub._inflight_motion, 0)
-            self.assertFalse(f.hub._inflight_stop_thread.is_alive(), "follow-up stop thread leaked")
+            self.assertIsNone(f.hub._inflight_stop_thread)
+            if followup_thr is not None:
+                self.assertFalse(followup_thr.is_alive(), "follow-up stop thread leaked")
             self.assertIsNotNone(move_returned_t[0])
             with stop_lock:
                 stops_after_return = [t for t in stop_times if t >= move_returned_t[0]]
@@ -2262,6 +2279,284 @@ class TestMonitorFollowups(unittest.TestCase):
                         self.assertEqual(code, 200)
                         j = json.loads(body)
                         self.assertFalse(j["ok"], f"{bad} must be rejected")
+                finally:
+                    f.close()
+
+    def test_fake_cell_stop_is_arm_only(self):
+        """M1: FakeCell.stop() stops arm only; does not stop gripper motion or clear freedrive."""
+        cell = FakeCell()
+        # 1. stop() does NOT clear freedrive
+        cell.freedrive(True)
+        self.assertEqual(cell._mode, "freedrive")
+        cell.stop()
+        self.assertEqual(cell._mode, "freedrive")
+        cell.freedrive(False)
+        self.assertEqual(cell._mode, "ready")
+
+        # 2. stop() does NOT stop gripper_close(); gripper_stop() does
+        done = threading.Event()
+        res_holder = []
+
+        def run_close():
+            res_holder.append(cell.gripper_close())
+            done.set()
+
+        t = threading.Thread(target=run_close, daemon=True)
+        t.start()
+        self.assertTrue(wait_until(lambda: cell._gripper_busy, timeout=2.0))
+        cell.stop()
+        time.sleep(0.08)
+        self.assertTrue(cell._gripper_busy, "arm-only stop() must NOT stop gripper")
+        cell.gripper_stop()
+        self.assertTrue(done.wait(2.0))
+        self.assertEqual(res_holder, ["stopped"])
+        self.assertFalse(cell._gripper_busy)
+
+    def test_inflight_gripper_close_landing_after_stop_stopped_by_gripper_stop(self):
+        """M1(a): gripper_close landing 205 ms after STOP gets stopped by follow-up gripper_stop()."""
+        from forgis.monitor.fake_cell import GRIPPER_CLOSED_M
+
+        entered_rpc = threading.Event()
+        stop_sent = threading.Event()
+        gripper_stop_times = []
+        landed_t = [None]
+
+        class DelayedGripperCell(FakeCell):
+            def gripper_close(self):
+                entered_rpc.set()
+                # Wait until STOP has fired, then simulate 205 ms Wi-Fi arrival delay before reaching cell
+                stop_sent.wait(timeout=2.0)
+                time.sleep(0.205)
+                landed_t[0] = time.monotonic()
+                return super().gripper_close()
+
+            def gripper_stop(self):
+                gripper_stop_times.append(time.monotonic())
+                return super().gripper_stop()
+
+        f = ServerFixture(
+            fake=DelayedGripperCell(),
+            allow_motion=True,
+            inflight_stop_interval_s=0.06,
+            inflight_stop_grace_s=0.08,
+            inflight_stop_max_s=3.0,
+        )
+        try:
+            wait_reachable(f.hub)
+            code, body = post(f.port, "/api/action", {"action": "gripper_close", "confirm": True})
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertTrue(entered_rpc.wait(2.0))
+
+            res = f.hub.stop(reason="button", trigger="test")
+            stop_sent.set()
+            self.assertTrue(res.get("inflight_followup"))
+
+            self.assertTrue(
+                wait_until(lambda: not f.hub._busy and f.hub._inflight_stop_thread is None, timeout=3.0)
+            )
+            self.assertIsNotNone(landed_t[0])
+            self.assertTrue(
+                any(t >= landed_t[0] for t in gripper_stop_times),
+                "expected follow-up gripper_stop() AFTER delayed gripper_close landed",
+            )
+            self.assertFalse(f.fake._gripper_busy)
+            self.assertGreater(
+                f.fake._gripper_width, GRIPPER_CLOSED_M + 0.01,
+                "gripper should have been halted before fully closing",
+            )
+        finally:
+            stop_sent.set()
+            f.close()
+
+    def test_inflight_freedrive_on_landing_after_stop_cleared_by_freedrive_off(self):
+        """M1(b): freedrive(True) landing 25 ms after STOP gets cleared by follow-up freedrive(False)."""
+        entered_rpc = threading.Event()
+        stop_sent = threading.Event()
+
+        class DelayedFreedriveCell(FakeCell):
+            def freedrive(self, on: bool) -> str:
+                if on:
+                    entered_rpc.set()
+                    stop_sent.wait(timeout=2.0)
+                    time.sleep(0.025)
+                return super().freedrive(on)
+
+        f = ServerFixture(
+            fake=DelayedFreedriveCell(),
+            allow_motion=True,
+            inflight_stop_interval_s=0.05,
+            inflight_stop_grace_s=0.08,
+            inflight_stop_max_s=3.0,
+        )
+        try:
+            wait_reachable(f.hub)
+            code, body = post(f.port, "/api/action", {"action": "freedrive_on", "confirm": True})
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertTrue(entered_rpc.wait(2.0))
+
+            res = f.hub.stop(reason="button", trigger="test")
+            stop_sent.set()
+            self.assertTrue(res.get("inflight_followup"))
+
+            self.assertTrue(
+                wait_until(
+                    lambda: not f.hub._busy and f.hub._inflight_stop_thread is None and f.fake._mode == "ready",
+                    timeout=3.0,
+                ),
+                f"arm remained in {f.fake._mode!r} instead of returning to 'ready'",
+            )
+        finally:
+            stop_sent.set()
+            f.close()
+
+    def test_new_action_after_drain_not_killed_by_old_stop_grace_window(self):
+        """M1(c) + Low 3: new action started during old STOP's grace window is NOT killed."""
+        import forgis.cell as cell_mod
+
+        entered_1 = threading.Event()
+        release_1 = threading.Event()
+        stop_calls_during_2 = []
+        in_action_2 = [False]
+
+        class TrackCell(FakeCell):
+            def move_j(self, joints, speed=0.1, accel=0.3):
+                if not entered_1.is_set():
+                    entered_1.set()
+                    release_1.wait(timeout=2.0)
+                    return "done"
+                in_action_2[0] = True
+                try:
+                    time.sleep(0.18)
+                    return "done"
+                finally:
+                    in_action_2[0] = False
+
+            def stop(self):
+                if in_action_2[0]:
+                    stop_calls_during_2.append(time.monotonic())
+                return super().stop()
+
+        f = ServerFixture(
+            fake=TrackCell(),
+            allow_motion=True,
+            inflight_stop_interval_s=0.05,
+            inflight_stop_grace_s=0.30,  # wide grace window so action #2 overlaps it cleanly
+            inflight_stop_max_s=3.0,
+        )
+        try:
+            wait_reachable(f.hub)
+
+            def quick_home(cell, **kw):
+                return cell.move_j([0.0] * 6, speed=0.1)
+
+            with unittest.mock.patch.object(cell_mod, "go_home", side_effect=quick_home):
+                code1, _ = post(f.port, "/api/action", {"action": "go_home", "confirm": True})
+                self.assertEqual(code1, 200)
+                self.assertTrue(entered_1.wait(2.0))
+                f.hub.stop(reason="button", trigger="test")
+                release_1.set()
+                # Wait for action #1 to finish (worker is now inside its 300 ms grace window!)
+                self.assertTrue(wait_until(lambda: not f.hub._busy, timeout=2.0))
+                # Immediately start action #2 within the grace window
+                code2, body2 = post(f.port, "/api/action", {"action": "go_home", "confirm": True})
+                self.assertEqual(code2, 200)
+                self.assertTrue(json.loads(body2)["ok"], body2)
+                self.assertTrue(
+                    wait_until(
+                        lambda: (
+                            not f.hub._busy
+                            and (f.hub.snapshot[0].get("motion") or {}).get("last", {}).get("ok") is True
+                        ),
+                        timeout=3.0,
+                    )
+                )
+
+            self.assertEqual(stop_calls_during_2, [], "old STOP grace window must NOT stop action #2")
+            self.assertTrue(wait_until(lambda: f.hub._inflight_stop_thread is None, timeout=2.0))
+        finally:
+            release_1.set()
+            f.close()
+
+    def test_inflight_stop_followup_giveup_logs_warning(self):
+        """Low 1: giving up after inflight_stop_max_s with a call STILL in flight logs at WARN level."""
+        import forgis.cell as cell_mod
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class HungCell(FakeCell):
+            def move_j(self, joints, speed=0.1, accel=0.3):
+                entered.set()
+                release.wait(timeout=3.0)
+                return "done"
+
+        f = ServerFixture(
+            fake=HungCell(),
+            allow_motion=True,
+            inflight_stop_interval_s=0.05,
+            inflight_stop_grace_s=0.05,
+            inflight_stop_max_s=0.22,
+        )
+        try:
+            wait_reachable(f.hub)
+            with unittest.mock.patch.object(cell_mod, "go_home", side_effect=lambda cell, **kw: cell.move_j([0.0] * 6)):
+                post(f.port, "/api/action", {"action": "go_home", "confirm": True})
+                self.assertTrue(entered.wait(2.0))
+                f.hub.stop(reason="button", trigger="test")
+                self.assertTrue(wait_until(lambda: f.hub._inflight_stop_thread is None, timeout=2.0))
+
+            warn_giveups = [
+                e for e in f.hub.logs.all()
+                if e.get("source") == "stop" and e.get("level") in ("warn", "error") and "gave up" in e.get("msg", "")
+            ]
+            self.assertTrue(warn_giveups, f"expected WARN/ERROR give-up log, got {f.hub.logs.all()}")
+        finally:
+            release.set()
+            f.close()
+
+    def test_non_utf8_pause_latch_and_stale_snapshot_precondition(self):
+        """M2: non-UTF-8 pause latch never freezes snapshots; precondition refuses stale snapshot['t']."""
+        from forgis.monitor import controls
+        from forgis.monitor.hub import STALE_S
+
+        with tempfile.TemporaryDirectory() as td:
+            pl = Path(td) / "pause_after_cycle"
+            pl.write_bytes(b"\xff\xfe\x80\x81not-utf8")
+            with unittest.mock.patch.object(controls, "PAUSE_LATCH", pl):
+                ps = controls.read_pause_state()
+                self.assertTrue(ps["paused"])
+                self.assertIsNotNone(ps["since"])
+
+                f = ServerFixture(allow_motion=True, state_hz=20)
+                try:
+                    wait_reachable(f.hub)
+                    seq0 = f.hub.snapshot[1]
+                    self.assertTrue(wait_until(lambda: f.hub.snapshot[1] > seq0 + 1, timeout=2.0))
+                    self.assertTrue(f.hub.snapshot[0]["reachable"])
+                    self.assertTrue(f.hub.snapshot[0]["pause_after_cycle"]["paused"])
+
+                    # Freeze a snapshot with stale `t` (> STALE_S) even though reachable=True & mode='ready'
+                    with f.hub._cond:
+                        frozen = dict(f.hub._snapshot)
+                        frozen["t"] = time.time() - (STALE_S + 2.0)
+                        frozen["reachable"] = True
+                        frozen["staleness"] = {"age_s": 0.0, "since_ok_s": 0.0, "stale_s": 0.0, "stale": False}
+                    with unittest.mock.patch.object(type(f.hub), "snapshot", new_callable=unittest.mock.PropertyMock,
+                                                    return_value=(frozen, 999)):
+                        why_grip = controls.precondition(f.hub, "gripper_open")
+                        why_home = controls.precondition(f.hub, "go_home")
+                        self.assertIsNotNone(why_grip)
+                        self.assertIn("stale", why_grip.lower())
+                        self.assertIsNotNone(why_home)
+                        self.assertIn("stale", why_home.lower())
+                        # freedrive_off stays allowed even on stale snapshot
+                        frozen_fd = dict(frozen)
+                        frozen_fd["state"] = {**(frozen.get("state") or {}), "mode": "freedrive"}
+                    with unittest.mock.patch.object(type(f.hub), "snapshot", new_callable=unittest.mock.PropertyMock,
+                                                    return_value=(frozen_fd, 999)):
+                        self.assertIsNone(controls.precondition(f.hub, "freedrive_off"))
                 finally:
                     f.close()
 

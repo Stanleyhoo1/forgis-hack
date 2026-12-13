@@ -194,7 +194,7 @@ function whyNot(act) {
   const mode = st.mode, moving = st.moving;
   if (!snap || !snap.allow_motion) return 'motion is disabled';
   if (snap.motion && snap.motion.busy) return 'another action is running';
-  if (act !== 'freedrive_off') {
+  if (!['freedrive_off', 'recover'].includes(act)) {
     const ext = externalRunnerActive(snap.run_status);
     if (ext) return `external runner '${ext}' is active — stop the bench / any active script first`;
   }
@@ -434,7 +434,7 @@ function render(s) {
     let ok = s.allow_motion && !s.motion.busy && !st.moving && !extActive;
     if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(a)) ok &&= mode === 'ready';
     if (a === 'freedrive_off') ok = s.allow_motion && mode === 'freedrive';
-    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy && !extActive;
+    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy;
     b.disabled = !ok;
   });
 
