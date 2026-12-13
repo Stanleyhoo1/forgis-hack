@@ -2054,15 +2054,17 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
 
 
 NUDGE_FAILS: list = []  # where a nudge felt nothing (missed the block): not planned again this run
+LAST_RESORT: list = []  # whole run: where a last-resort nudge started and was aimed (once per spot, find_pickable)
 
 
-def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0):
+def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0, ignore_fails: bool = False):
     """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
     destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
-    Returns (blob, press_xy, theta, end_xy, dest) or None."""
+    Returns (blob, press_xy, theta, end_xy, dest) or None. ignore_fails: plan for blobs in NUDGE_FAILS too (the
+    last-resort nudge, find_pickable)."""
     best = None
     for b in blobs:
-        if any(math.dist(b["c"], f) < 0.015 for f in NUDGE_FAILS):
+        if not ignore_fails and any(math.dist(b["c"], f) < 0.015 for f in NUDGE_FAILS):
             continue
         own = b["pts"]
         others = BIN_POINTS
@@ -2931,6 +2933,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                         print("   closed side up: pick it and show cam1 its open face (no set-down, no flip)")
                         route = "FLIP"
                     elif separate_by_nudge(cell, runner, stop, part):
+                        _mark("nudge")  # (it was counted as 'place': staged runs 3-4)
                         return True  # the next cycle looks at it on its own
                     else:
                         print("   no nudge clears it: set it down on its own and look again")
@@ -3039,6 +3042,21 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
         st = cell.state()
         R = rot(st["tcp_pose"][3:7])
         plan = plan_nudge(runner, todo, prefer, float(st["position"][5]), math.atan2(R[1, 0], R[0, 0]))
+        if plan is None:
+            # staged run 4 (12-13): a blue nudged once while it touched a black (NUDGE_FAILS: no more nudges this run)
+            # ended up blocked by the WALLS only (a long grip's open fingers span ~+-9 cm), and the run stopped with
+            # it in the bin; a fresh run nudged it 2 cm toward the middle and it was pickable. So, when nothing else
+            # can be nudged: one more nudge of a block only the walls block, once per spot per run (start and aim
+            # are remembered, so it can't drag back and forth)
+            last = [p for p in todo if p.get("by") == "walls"
+                    and not any(math.dist(p["c"], f) < 0.02 for f in LAST_RESORT)]
+            if last:
+                plan = plan_nudge(runner, last, None, float(st["position"][5]), math.atan2(R[1, 0], R[0, 0]),
+                                  ignore_fails=True)
+                if plan is not None:
+                    LAST_RESORT.extend([tuple(float(v) for v in plan[0]["c"]), tuple(float(v) for v in plan[4])])
+                    print(f"   last resort: the walls alone block ({plan[0]['c'][0]:.3f}, {plan[0]['c'][1]:.3f}), "
+                          "nudged before this run: one more nudge toward the middle")
         if plan is None:
             print(f"   no {colour} block the closed claw can nudge")
             break
