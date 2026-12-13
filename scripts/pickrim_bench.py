@@ -1,4 +1,9 @@
-"""Flip bench. Main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
+"""Flip + kitting bench. --mode kit = THE TASK, unattended: survey (touching blocks split) -> nudge only if nothing is
+pickable (to the nearest clear spot it can be picked from) -> hover -> forgis.defect.inspect on the close-up (only
+the target left in) -> open+intact: kit box / defect: reject box (#34 release heights) / closed side up: rim flip.
+    FORGIS_REPO=~/forgis-hack python scripts/pickrim_bench.py --mode kit --colour any --rim-wall east --auto \
+        --air-margin 0.010 --repeat 10
+Other main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
 2026-12-13 00:36: held open side up, landed closed side up).
 
     # from a checkout of this branch; FORGIS_REPO = a checkout holding .env (the cell address/token, never copied)
@@ -580,6 +585,7 @@ def block_at_hover(cell, runner, colour: str, hit) -> dict:
         raise RuntimeError(f"the nearest {colour} block in the close-up is {off * 1000:.0f} mm from the target")
     if not p["single"]:
         raise RuntimeError("the block under the camera isn't one block's size (lying on another?)")
+    p["jpeg"] = jpeg
     return p
 
 
@@ -659,7 +665,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
             if inf is None:
                 continue
             vs, us = np.nonzero(pc)
-            parts.append({"c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
+            parts.append({"colour": colour, "mask": pc, "c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
                           "single": 40.0 <= inf[1] <= 80.0 and 30.0 <= inf[2] <= 62.0, "split": len(pieces) > 1,
                           "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
     return parts
@@ -723,7 +729,9 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
     """Our own survey from the bin-wide photo (check_pose): every <colour> block, touching ones split apart; pickable =
     one block's size and a grip whose fingers clear the walls and the neighbours. (the best part or None, all parts)."""
     pose, qv = check_pose()
-    parts = colour_parts(ref_jpeg, runner, [*pose, *qv], colour, min_px=300, pts_step=3)
+    parts = []
+    for col in (("blue", "black", "beige") if colour == "any" else (colour,)):
+        parts += colour_parts(ref_jpeg, runner, [*pose, *qv], col, min_px=300, pts_step=3)
     st = cell.state()
     R = rot(st["tcp_pose"][3:7])
     yaw, w3 = math.atan2(R[1, 0], R[0, 0]), float(st["position"][5])
@@ -734,19 +742,19 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         if not (sb.x_min < x < sb.x_max and sb.y_min < y < sb.y_max):
             p["why"] = "outside"
             continue
-        tag = f"({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
+        tag = f"{p['colour']} ({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
         if not p["single"]:
             p["why"] = "merged"
-            print(f"   {colour} {tag}: not one block's size (lying on/in another?)")
+            print(f"   {tag}: not one block's size (lying on/in another?)")
             continue
-        ev = evaluate_part(runner, p, colour, w3, yaw, others_than(p["pts"]))
+        ev = evaluate_part(runner, p, p["colour"], w3, yaw, others_than(p["pts"]))
         if ev is None:
             p["why"] = "blocked"
-            print(f"   {colour} {tag}: no grip clears the walls and neighbours")
+            print(f"   {tag}: no grip clears the walls and neighbours")
             continue
         p["why"] = ""
         cands.append((ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
-        print(f"   {colour} {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)")
+        print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)")
     if not cands:
         return None, parts
     cands.sort(key=lambda c: (c[0], c[1]))
@@ -1089,7 +1097,25 @@ PRESS_M = 0.0015      # pressed this much further after contact
 MAX_PRESS_N = 20.0
 
 
-def plan_nudge(runner, blobs: list[dict], prefer=None):
+def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
+    """The nearest spot (1.5 cm grid over the bin floor, nearest first) where this block, dragged there as it lies,
+    would be PICKABLE: no other block within 3.5 cm of it and a grip whose fingers clear the walls and the neighbours
+    (Stanley: not toward the middle, just somewhere clear it can be picked)."""
+    sb = runner.floor.source_bin
+    grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
+            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
+    grid.sort(key=lambda d: math.dist(d, b["c"]))
+    for d in grid:
+        if math.dist(d, b["c"]) < 0.012:
+            continue
+        if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
+            continue
+        if evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others) is not None:
+            return d
+    return None
+
+
+def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0):
     """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
     destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
     Returns (blob, press_xy, theta, end_xy, dest) or None."""
@@ -1102,7 +1128,9 @@ def plan_nudge(runner, blobs: list[dict], prefer=None):
             others = others[dmin > 0.006]
         def occ(pt):
             return int((np.hypot(*(others - np.asarray(pt)).T) < LANDING_R_M).sum()) if len(others) else 0
-        dest = min(NUDGE_DEST, key=lambda d: (occ(d) >= 15, occ(d), math.dist(d, b["c"])))
+        dest = nudge_destination(runner, b, others, w3, yaw)
+        if dest is None:
+            continue
         vec = np.asarray(dest) - b["c"]
         dist = float(np.linalg.norm(vec))
         if dist < 0.015:
@@ -1266,14 +1294,14 @@ GRIP_FORCE_N = 40.0  # --grip-force
 RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
 
 
-def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float, tuple]:
+def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None) -> tuple[list[float], float, tuple]:
     """After run_stage1's hover: yaw from the block itself, pre-open, approach, guarded descent, partial close-stop,
     CHECK held, lift, CHECK still held. Returns (grasp quat, TCP height above the block's underside while held).
     Raises on any failed check, with the arm left above the bin."""
     hit = runner._target_xyz
     if hit is None:
         raise RuntimeError("no target from stage 1")
-    part = block_at_hover(cell, runner, colour, hit)
+    part = part or block_at_hover(cell, runner, colour, hit)
     x, y = float(part["c"][0]), float(part["c"][1])
     st = cell.state()
     q_now = np.asarray(st["position"], float)
@@ -1371,6 +1399,129 @@ def photo_landing(cell, runner, stop, tag: str) -> str:
     return res
 
 
+INSPECT_CROP = 0.65  # the inspector's model was fitted on the hover photo's central 65 % (forgis.inspector)
+
+
+def inspect_part(part: dict) -> dict:
+    """forgis.defect.inspect on the hover close-up with everything but THIS block painted out in the floor's colour
+    (inspect() takes the block nearest the image centre, of any colour: a touching neighbour would be judged
+    instead), cropped like the model's training shots."""
+    import cv2
+    from forgis.inspector import repair_torn_rows
+    img = cv2.imdecode(np.frombuffer(part["jpeg"], np.uint8), cv2.IMREAD_COLOR)
+    img, _ = repair_torn_rows(img)
+    m = part["mask"].astype(np.uint8)
+    inner = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+    ring = (cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))) > 0) & ~inner
+    fill = np.median(img[ring], axis=0) if ring.any() else np.array([128, 128, 128])
+    out = img.copy()
+    out[~inner] = fill.astype(np.uint8)
+    h, w = out.shape[:2]
+    cw, ch = int(w * INSPECT_CROP), int(h * INSPECT_CROP)
+    x0, y0 = (w - cw) // 2, (h - ch) // 2
+    crop = out[y0:y0 + ch, x0:x0 + cw]
+    OUT.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(OUT / f"inspect_{time.strftime('%H%M%S')}.jpg"), crop)
+    d = _main_defect()
+    return d.inspect(crop, d.load_model(REPO / "data" / "inspector" / "model.json"))
+
+
+def decide(res: dict, colour: str) -> str:
+    """PLAN.md 5.3: classify only with the open side seen. open+intact KIT, open+defect REJECT, closed FLIP (closed
+    with a visible defect REJECT), anything unreadable UNKNOWN."""
+    face, intact = res.get("face"), bool(res.get("intact"))
+    if res.get("color") is None or face not in ("open", "closed"):
+        return "UNKNOWN"
+    if res.get("color") != colour:
+        print(f"   !! the inspector sees {res.get('color')}, the survey {colour}")
+    if face == "closed":
+        return "FLIP" if intact else "REJECT"
+    return "KIT" if intact else "REJECT"
+
+
+def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: bytes) -> bool:
+    """Carry the held block to kit_above / reject_above and drop it from #34's heights (kit: tips 85 mm over the table
+    + 6 mm a drop, spread <= 15 mm; reject: 145 mm + 4 mm a drop), checking it's still held first and the jaws empty
+    after."""
+    from forgis.kit_state import RouteDecision
+    dec = RouteDecision.KIT if route == "KIT" else RouteDecision.REJECT
+    pose_name = "kit_above" if route == "KIT" else "reject_above"
+    print(f"   -> {route}: to {pose_name}")
+    print("  ", runner._move_pose(pose_name, stop_event=stop))
+    tcp = list(cell.state()["tcp_pose"])
+    q = tcp[3:7]
+    rx, ry = float(tcp[0]), float(tcp[1])
+    if route == "KIT":
+        dx, dy = runner._kit_release_xy_offset_m()
+        if abs(dx) + abs(dy) > 1e-6:
+            rx, ry = rx + dx, ry + dy
+            move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, label="kit spread offset")
+    rz = runner.safe_release_z_m(rx, ry, dec)
+    if rz < float(tcp[2]):
+        move_l(runner, [rx, ry, rz], q, stop, check_walls=False, monotonic_z_dir="down", label="release descent")
+    if not held_by_camera(cell, colour, ref, "before_release"):
+        print("   the block is no longer in the gripper: not releasing; stopping")
+        return False
+    cell.gripper_open()
+    time.sleep(0.8)
+    if route == "KIT":
+        runner._kit_drop_count += 1
+    else:
+        runner._reject_drop_count += 1
+    move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, monotonic_z_dir="up", label="release lift")
+    if not release_check(cell, runner, stop, empty_ref):
+        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
+        return False
+    print(f"   {route} done ({colour}); kit drops {runner._kit_drop_count}, reject drops {runner._reject_drop_count}")
+    return True
+
+
+def kit_cycle(cell, runner, stop, args, n: int) -> bool:
+    """The task: survey (touching blocks split) -> nudge if nothing is pickable -> hover -> INSPECT -> grip -> kit box
+    (open, intact) / reject box (defect) / rim flip (closed side up; a later cycle inspects it open side up)."""
+    global GRIP
+    print(f"\n===== kit cycle {n} ({args.colour}) =====")
+    GRIP = args.grip
+    empty_ref = empty_reference(cell, runner, stop)
+    route, tcp_over_underside, ref, colour = None, None, None, args.colour
+    for attempt in (1, 2):
+        cand, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
+        if cand is None:
+            print(f"   no pickable {args.colour} block")
+            return False
+        colour = cand["colour"]
+        print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover and inspect")
+        hover_over(cell, runner, stop, cand["c"], colour)
+        try:
+            part = block_at_hover(cell, runner, colour, runner._target_xyz)
+            res = inspect_part(part)
+            route = decide(res, colour)
+            if route == "UNKNOWN":  # one more look
+                time.sleep(0.5)
+                part = block_at_hover(cell, runner, colour, runner._target_xyz)
+                res = inspect_part(part)
+                route = decide(res, colour)
+            print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
+                  f"(conf {res.get('confidence')}) {res.get('defect_reason') or ''} -> {route}")
+            if route == "UNKNOWN":
+                print("   can't read this block: leaving it")
+                return False
+            _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
+            break
+        except RuntimeError as e:
+            print(f"   pick try {attempt} failed: {e}")
+            if attempt == 2 or "clears the walls" in str(e) or "descent stopped" in str(e):
+                return False
+            if args.grip == "auto" and LAST_SIDE:
+                GRIP = "long" if LAST_SIDE == "short" else "short"
+                print(f"   looking again for a second try, gripping the other way ({GRIP} grip)")
+            empty_ref = empty_reference(cell, runner, stop)
+    if route == "FLIP":
+        print("   closed side up: rim flip, a later cycle inspects it open side up")
+        return rim_flip_held(cell, runner, stop, args, colour, tcp_over_underside, ref, empty_ref)
+    return place_in_box(cell, runner, stop, route, colour, ref, empty_ref)
+
+
 def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
     """Our survey; when nothing is pickable, nudge (press-and-drag) and look again from the bin-wide view only -
     no full survey/hover in between - staying at the same block until something is pickable. (part, ref)."""
@@ -1382,7 +1533,9 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
         if k == max_nudges:
             break
         todo = [p for p in parts if p.get("why") in ("blocked", "merged")]
-        plan = plan_nudge(runner, todo, prefer)
+        st = cell.state()
+        R = rot(st["tcp_pose"][3:7])
+        plan = plan_nudge(runner, todo, prefer, float(st["position"][5]), math.atan2(R[1, 0], R[0, 0]))
         if plan is None:
             print(f"   no {colour} block the closed claw can nudge")
             break
@@ -1423,6 +1576,11 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
             else:
                 print("   looking again for a second try")
             empty_ref = empty_reference(cell, runner, stop)
+    return rim_flip_held(cell, runner, stop, args, args.colour, tcp_over_underside, ref, empty_ref)
+
+
+def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: float, ref, empty_ref: bytes) -> bool:
+    """The held block over a wall's rim (a free landing spot), let go, jaws checked, landing photographed."""
     global LAST_ALONG, LAST_WALL
     wall, along = choose_rim(RIM_WALL, runner._target_xyz)
     LAST_WALL, LAST_ALONG = wall, along
@@ -1440,7 +1598,7 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
         ask(f"{label}: tcp {[round(v, 4) for v in xyz]}")
         move_l(runner, [float(v) for v in xyz], q, stop, speed=spd, check_walls=False, check_platform=False,
                             monotonic_z_dir=mono, label=f"rim:{label[:2]}")
-    if not held_by_camera(cell, args.colour, ref, "before_release"):
+    if not held_by_camera(cell, colour, ref, "before_release"):
         print("   the block is no longer in the gripper: not releasing over the rim; stopping")
         return False
     ask("R4) OPEN over the rim")
@@ -1460,7 +1618,7 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
 def main() -> int:
     global AUTO
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim"), default="plan")
+    ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim", "kit"), default="plan")
     ap.add_argument("--rim-wall", choices=("near", "east", "west"), default="near",
                     help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
     ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
@@ -1508,7 +1666,7 @@ def main() -> int:
     stop = threading.Event()
     st = cell.state()
     print(f"arm mode {st['mode']}, jogging {cell.jog_status().get('on')}")
-    if args.mode not in ("rim", "pickrim"):  # the tilt flip (#37's planner)
+    if args.mode not in ("rim", "pickrim", "kit"):  # the tilt flip (#37's planner)
         poses = json.loads((WT / "config" / "poses.json").read_text())
         q_stage = [math.radians(v) for v in poses["staging_above"]["joints_deg"]]
         from forgis import fk
@@ -1523,13 +1681,14 @@ def main() -> int:
         print("not moving: the arm must be 'ready' with jogging off")
         return 1
     try:
-        if args.mode in ("pick", "pickrim"):
+        if args.mode in ("pick", "pickrim", "kit"):
             err = runner._require_live_calibration()
             if err:
                 print(f"not moving: {err}")
                 return 1
         for n in range(1, args.repeat + 1):
-            ok = (pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
+            ok = (kit_cycle(cell, runner, stop, args, n) if args.mode == "kit"
+                  else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
             if not ok:
