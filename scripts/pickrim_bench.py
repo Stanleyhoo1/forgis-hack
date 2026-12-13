@@ -2218,9 +2218,21 @@ def capture_block(cell, runner, stop, args) -> bool:
     p = min(parts, key=lambda q: math.dist(q["c"], (0.242, 0.589)))
     print(f"   {args.label}: the {colour} block at ({p['c'][0]:.3f}, {p['c'][1]:.3f})"
           + (f" (nearest the middle of {len(parts)})" if len(parts) > 1 else ""))
-    CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = CAPTURE_DIR
+    shots = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.012, 0.0, 0.0), (0.0, -0.012, 0.0))
+    low = float(getattr(args, "capture_dz", 0.0) or 0.0)
+    if low:
+        # close-ups to see if a missing clamp screw (black defect 1: scores like a good block at the usual height,
+        # each clamp ~12 px there) shows from nearer: kept apart from the inspector's training shots
+        if not -0.08 <= low < 0.0:
+            print("   --capture-dz must be between -0.08 and 0 (m): the open tips stay >= ~2 cm over the blocks")
+            return False
+        out_dir = CAPTURE_DIR.parent / "live_low"
+        shots = ((0.0, 0.0, low), (0.006, 0.0, low), (0.0, -0.006, low), (0.0, 0.0, low / 2))
+        print(f"   close-ups: camera {-low * 100:.0f} cm lower than the usual hover -> {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
     saved = 0
-    for dx, dy, dz in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.012, 0.0, 0.0), (0.0, -0.012, 0.0)):
+    for dx, dy, dz in shots:
         try:
             hover_over(cell, runner, stop, (p["c"][0] + dx, p["c"][1] + dy), colour, dz=dz)
         except RuntimeError as e:
@@ -2229,14 +2241,16 @@ def capture_block(cell, runner, stop, args) -> bool:
         time.sleep(0.6)
         jpeg = cell.image("cam2")
         stamp = time.strftime("%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
-        (CAPTURE_DIR / f"{stamp}_{args.label}.jpg").write_bytes(center_crop_jpeg(jpeg, INSPECT_CROP, repair_tears=True))
+        (out_dir / f"{stamp}_{args.label}.jpg").write_bytes(center_crop_jpeg(jpeg, INSPECT_CROP, repair_tears=True))
+        if low:
+            (out_dir / f"{stamp}_{args.label}_full.jpg").write_bytes(jpeg)
         st = cell.state()
-        with open(CAPTURE_DIR / "labels.jsonl", "a") as f:
+        with open(out_dir / "labels.jsonl", "a") as f:
             f.write(json.dumps({"file": f"{stamp}_{args.label}.jpg", "label": args.label, "camera": "cam2",
                                 "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "tcp_pose": list(st["tcp_pose"]),
                                 "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, dz]}) + "\n")
         saved += 1
-    print(f"   saved {saved} shots to {CAPTURE_DIR}")
+    print(f"   saved {saved} shots to {out_dir}")
     return saved > 0
 
 
@@ -2412,6 +2426,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim", "kit", "capture"), default="plan")
     ap.add_argument("--label", default=None, help="capture mode: e.g. blue_good_2_open, black_defect_3_open")
+    ap.add_argument("--capture-dz", type=float, default=0.0, help="capture mode: close-ups with the camera this much "
+                    "LOWER than the usual hover (m, -0.08..0, e.g. -0.07), saved apart in data/inspector/live_low/")
     ap.add_argument("--rim-wall", choices=("near", "east", "west"), default="near",
                     help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
     ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
