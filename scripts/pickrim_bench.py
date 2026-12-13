@@ -940,13 +940,59 @@ def fastsam_masks(jpeg: bytes):
         return None
 
 
+DETECTOR = {"path": None, "proc": None}  # --detector: our trained block detector (YOLO-seg), overhead photos only
+DET_CLASSES = ["blue_open", "blue_closed", "black_open", "black_closed", "beige_open", "beige_closed"]
+_DET_CACHE: dict = {}
+
+
+def detector_blocks(jpeg: bytes):
+    """(masks N x H x W, class ids N, confidences N) from the trained detector (seg_masks.py --model, segvenv), or None.
+    Trained 2026-12-13 on copy-paste piles of real cut-outs from the bench's overhead photos (det/): exam photos of
+    14-block piles found 12-14 (FastSAM + colour rules: 3-13)."""
+    if not DETECTOR["path"] or DETECTOR["proc"] is False:
+        return None
+    key = hash(jpeg)
+    if key in _DET_CACHE:
+        return _DET_CACHE[key]
+    import subprocess
+    import tempfile
+    try:
+        OUT.mkdir(parents=True, exist_ok=True)
+        if DETECTOR["proc"] is None:
+            DETECTOR["proc"] = subprocess.Popen(
+                [FASTSAM_PY, FASTSAM_SCRIPT, "--serve", str(OUT / "detout"), "--model", DETECTOR["path"]],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(OUT / "detector.log", "a"), text=True,
+                bufsize=1, cwd=str(Path(FASTSAM_SCRIPT).resolve().parent))
+            line = DETECTOR["proc"].stdout.readline().strip()
+            if line != "ready":
+                raise RuntimeError(f"detector server said {line!r}")
+            print(f"   block detector ready ({Path(DETECTOR['path']).name})")
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False, dir=str(OUT)) as f:
+            f.write(jpeg)
+        DETECTOR["proc"].stdin.write(f.name + "\n")
+        DETECTOR["proc"].stdin.flush()
+        out = DETECTOR["proc"].stdout.readline().split()
+        os.unlink(f.name)
+        d = np.load(out[0])
+        res = (d["masks"], d["cls"], d["conf"])
+        if len(_DET_CACHE) > 8:
+            _DET_CACHE.clear()
+        _DET_CACHE[key] = res
+        return res
+    except Exception as e:  # noqa: BLE001 - the bench goes on with FastSAM + colour rules
+        print(f"   !! block detector unavailable ({type(e).__name__}: {e}): FastSAM + colour rules instead")
+        DETECTOR["proc"] = False
+        return None
+
+
 def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
     """FastSAM masks -> blocks: block-coloured (majority of its pixels blue / black / beige), inside the gripper-free
     view, min..max px. Each: (mask, colour, info) where info = _part_info (centre, long, short, long yaw); 'single' =
     one block's size. Nested duplicates (a block and a part of it) keep the one nearest a block's size. None if
     FastSAM is unavailable."""
     import cv2
-    masks = fastsam_masks(jpeg)
+    det = detector_blocks(jpeg) if DETECTOR["path"] and float(tcp_pose[2]) > 0.25 else None  # overhead view only
+    masks = det[0] if det is not None else fastsam_masks(jpeg)
     if masks is None:
         return None
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
@@ -958,10 +1004,19 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
     keep = gripper_free_mask(h, w).astype(bool)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     cands = []
-    for m in masks:
+    for j, m in enumerate(masks):
         m = (m > 0) & keep
         a = int(m.sum())
         if not min_px <= a <= max_px:
+            continue
+        if det is not None:  # the detector's own class: colour and side up, no colour thresholds
+            col, face = DET_CLASSES[int(det[1][j])].split("_")
+            inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
+            if inf is None:
+                continue
+            cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": is_single(col, inf[1], inf[2]),
+                          "err": abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col)),
+                          "px": a, "face_det": face, "det_conf": float(det[2][j])})
             continue
         fr = {k: float(v[m].mean()) for k, v in blk.items()}
         col = max(fr, key=fr.get)
@@ -1087,7 +1142,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
                 vs, us = np.nonzero(pm)
                 parts.append({"colour": colour, "mask": pm, "c": inf[0], "long": inf[1], "short": inf[2],
                               "long_yaw": inf[3], "single": is_single(colour, inf[1], inf[2]),
-                              "split": c["touching"] or len(pieces) > 1, "sam": True,
+                              "split": c["touching"] or len(pieces) > 1, "sam": True, "face_det": c.get("face_det"),
                               "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
         _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
         return parts
@@ -1315,6 +1370,8 @@ OPEN_METAL_FRAC = 0.008  # silver (V > 150, S < 70) inside a blue/black block's 
 def side_hint(hsv, part: dict) -> str:
     """'open' / 'closed' / '?' from the bin-wide photo: the open side shows the busbar and screws."""
     import cv2
+    if part.get("face_det"):  # the trained detector's call (overhead photos with --detector)
+        return part["face_det"]
     if part["colour"] == "beige":
         return "?"
     cnts = cv2.findContours(part["mask"], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
@@ -3021,6 +3078,9 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
+    ap.add_argument("--detector", default=None, help="kit / snap: our trained block detector (YOLO-seg .pt, det/) for the "
+                    "overhead survey photo: outlines + colour + side up in one pass (exam piles: 12-14 of 14 found vs "
+                    "3-13). Close-ups keep FastSAM. Off by default.")
     ap.add_argument("--cam1", action="store_true", help="kit mode: a block lying closed side up is picked and shown to "
                     "cam1 (forgis/cam1_inspect.py, Yubo) instead of rim-flipped, then boxed; touching blocks it can't "
                     "judge are nudged apart, not set down. Falls back to rim flips while cam1 has no model.")
@@ -3077,6 +3137,9 @@ def main() -> int:
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
     CAM1["on"], CAM1["speed"] = bool(args.cam1), min(0.15, float(args.cam1_speed))
+    if args.detector:
+        DETECTOR["path"] = str(Path(args.detector).resolve())
+        print(f"block detector: {DETECTOR['path']} (overhead survey photos)")
     im = args.inspector_model
     if im is None:
         live = REPO / "data" / "inspector" / "model_live.json"

@@ -16,25 +16,43 @@ from pathlib import Path
 import numpy as np
 
 MODEL = None
+DETECTOR = None  # --model PATH: our trained block detector (YOLO-seg, classes colour_face) instead of FastSAM
+CLASSES = ["blue_open", "blue_closed", "black_open", "black_closed", "beige_open", "beige_closed"]
 
 
 def model():
     global MODEL
     if MODEL is None:
-        from ultralytics import FastSAM
-        w = Path(__file__).resolve().parent / "FastSAM-s.pt"  # not in git: ultralytics fetches it by name if absent
-        MODEL = FastSAM(str(w) if w.exists() else "FastSAM-s.pt")
+        if DETECTOR:
+            from ultralytics import YOLO
+            MODEL = YOLO(DETECTOR)
+        else:
+            from ultralytics import FastSAM
+            w = Path(__file__).resolve().parent / "FastSAM-s.pt"  # not in git: ultralytics fetches it by name if absent
+            MODEL = FastSAM(str(w) if w.exists() else "FastSAM-s.pt")
     return MODEL
 
 
-def masks_for(img_path: str, conf: float = 0.25, iou: float = 0.7, imgsz: int = 1024) -> np.ndarray:
+def masks_for(img_path: str, conf: float = 0.25, iou: float = 0.7, imgsz: int = 1024):
+    """(masks N x H x W uint8, classes N int or None, confidences N or None)."""
+    if DETECTOR:
+        res = model()(img_path, device=0, retina_masks=True, imgsz=imgsz, conf=0.4, iou=0.6, verbose=False)[0]
+        if res.masks is None:
+            return np.zeros((0, 1, 1), np.uint8), np.zeros(0, np.int32), np.zeros(0, np.float32)
+        return ((res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), res.boxes.cls.cpu().numpy().astype(np.int32),
+                res.boxes.conf.cpu().numpy().astype(np.float32))
     res = model()(img_path, device=0, retina_masks=True, imgsz=imgsz, conf=conf, iou=iou, verbose=False)[0]
     if res.masks is None:
-        return np.zeros((0, 1, 1), np.uint8)
-    return (res.masks.data.cpu().numpy() > 0.5).astype(np.uint8)
+        return np.zeros((0, 1, 1), np.uint8), None, None
+    return (res.masks.data.cpu().numpy() > 0.5).astype(np.uint8), None, None
 
 
 def main(argv: list[str]) -> int:
+    global DETECTOR
+    if "--model" in argv:
+        i = argv.index("--model")
+        DETECTOR = argv[i + 1]
+        argv = argv[:i] + argv[i + 2:]
     if argv and argv[0] == "--serve":
         out_dir = Path(argv[1]) if len(argv) > 1 else Path("data/pickrim_bench/segout")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -45,17 +63,20 @@ def main(argv: list[str]) -> int:
             if not p:
                 continue
             t0 = time.time()
-            m = masks_for(p)
+            m, cls, conf = masks_for(p)
             out = out_dir / (Path(p).stem + ".npz")
-            np.savez_compressed(out, masks=m)
+            if cls is None:
+                np.savez_compressed(out, masks=m)
+            else:
+                np.savez_compressed(out, masks=m, cls=cls, conf=conf)
             print(f"{out} {len(m)} {time.time() - t0:.2f}", flush=True)
         return 0
     out_dir = Path(argv[0])
     out_dir.mkdir(parents=True, exist_ok=True)
     for p in argv[1:]:
         t0 = time.time()
-        m = masks_for(p)
-        np.savez_compressed(out_dir / (Path(p).stem + ".npz"), masks=m)
+        m, cls, conf = masks_for(p)
+        np.savez_compressed(out_dir / (Path(p).stem + ".npz"), masks=m, **({} if cls is None else {"cls": cls, "conf": conf}))
         print(f"{Path(p).name}: {len(m)} masks in {time.time() - t0:.2f} s", flush=True)
     return 0
 
