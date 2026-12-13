@@ -10573,23 +10573,28 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         ok_3a, note_3a, _ = _check_pink_tip_contact(im_3a, None, require_two_tips=True)
         self.assertTrue(ok_3a, f"#3a stray pink speckle MUST NOT trigger tip contact: {note_3a}")
 
-        # 3b (H2/#386): Shaded dark-grey bin wall (V=46 > 44 under normal ambient outer_v50=110, mirroring
-        # empty_ref_053107/053325/054356) stays CLEAR, while hooked black V=42 (<= 44) IS CAUGHT!
+        # 3b (H2/#386 + Re-Check 9/#433): Shaded dark-grey bin wall (V=47 > 46 under normal ambient outer_v50=110,
+        # mirroring empty_ref_053107/053325/054356) stays CLEAR in start-guard (5500 px), while hooked black V=42 (both
+        # start-guard & post-release) and V=47 (post-release V<=48) ARE CAUGHT!
+        from forgis.fallback_pick import HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768 as _START_PX
+
         im_3b_grey = np.full((768, 1024, 3), 110, dtype=np.uint8)
         cv2.rectangle(im_3b_grey, (240, 420), (330, 580), (170, 90, 235), -1)
         cv2.rectangle(im_3b_grey, (694, 420), (784, 580), (170, 90, 235), -1)
-        cv2.rectangle(im_3b_grey, (331, 340), (425, 480), (46, 46, 46), -1)
+        cv2.rectangle(im_3b_grey, (331, 340), (425, 480), (47, 47, 47), -1)
         for ry in range(346, 476, 10):
             cv2.line(im_3b_grey, (334, ry), (422, ry), (70, 70, 70), 1)
-        ok_3b_grey, note_3b_grey, _ = _check_pink_tip_contact(im_3b_grey, None, require_two_tips=True)
-        self.assertTrue(ok_3b_grey, f"H2/#386 shaded dark-grey wall V=46 under normal ambient MUST stay clear: {note_3b_grey}")
+        ok_3b_grey, note_3b_grey, _ = _check_pink_tip_contact(
+            im_3b_grey, None, require_two_tips=True, min_color_px_1024=_START_PX
+        )
+        self.assertTrue(ok_3b_grey, f"Re-Check 9 shaded dark-grey wall V=47 in start-guard MUST stay clear: {note_3b_grey}")
 
         im_3b_blk42 = _base_wide_tips_img()
         cv2.rectangle(im_3b_blk42, (331, 340), (425, 480), (42, 42, 42), -1)
         for ry in range(346, 476, 10):
             cv2.line(im_3b_blk42, (334, ry), (422, ry), (75, 75, 75), 1)
         ok_3b_blk42, note_3b_blk42, _ = _check_pink_tip_contact(im_3b_blk42, None, require_two_tips=True)
-        self.assertFalse(ok_3b_blk42, f"H2/#386 hooked black V=42 MUST be caught (V<=44): {note_3b_blk42}")
+        self.assertFalse(ok_3b_blk42, f"H2/#386 hooked black V=42 MUST be caught: {note_3b_blk42}")
 
         # 3c: Dark black wall blob (V=22) touching tip at a tiny corner (area>=6000 px, but 35px inner strip < 1500 px) -> CLEAR!
         im_3c = _base_wide_tips_img()
@@ -10779,13 +10784,16 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             def state(self) -> dict:
                 return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
 
-        # H1a: Mismatched-width ref (138 mm vs 90.6 mm: |diff|=47.4 mm > 15 mm) is ignored -> wedged block REFUSED!
+        # H1a (Re-Check 9/#433): Exact-only lookup rejects 138 mm for 90.6 mm AND closed width (60 mm < 85 mm) NEVER
+        # borrows a 138 mm ref, while open 90.6 mm falls back to the 138 mm ref and STILL refuses a wedged block!
         c_h1_mis = _W90Cell(0.0906, wedged_90_jpg)
         fb_h1_mis = FallbackPolicyRunner(cell=c_h1_mis, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
         fb_h1_mis.record_empty_jaw_reference(empty_90_jpg, pose_name="source_above", width_m=0.138)
-        self.assertIsNone(fb_h1_mis.get_empty_jaw_reference("source_above", 0.0906))
+        self.assertIsNone(fb_h1_mis.get_empty_jaw_reference("source_above", 0.060))
+        self.assertIsNone(fb_h1_mis.get_empty_jaw_reference("source_above", 0.0906, allow_open_fallback=False))
+        self.assertIsNotNone(fb_h1_mis.get_empty_jaw_reference("source_above", 0.0906, allow_open_fallback=True))
         ok_h1m, _ = fb_h1_mis.reopen_wide_at_safe_pose(threading.Event(), context="source_above")
-        self.assertFalse(ok_h1m, "H1a wedged block at 90.6 mm with mismatched 138 mm ref MUST refuse!")
+        self.assertFalse(ok_h1m, "H1a wedged block at 90.6 mm against 138 mm ref MUST still refuse!")
         self.assertEqual(c_h1_mis.wide_opens, 0)
 
         # H1b: Same-width empty_ref (90.6 mm) cached -> clean 90.6 mm PASSES & reopens 138 mm; wedged block REFUSED!
@@ -11057,6 +11065,265 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 self.assertEqual(r_s4.s1_calls, 5, f"M4 ({m4_mode}) scripted Stage 1 must run all 5 remaining picks!")
                 self.assertEqual(snap_m4["kit"]["rejected"], 0)
                 self.assertTrue(any(rec["kind"] == "stage1_scripted_fallback" for rec in snap_m4["recovery_log"]))
+
+    def test_433_yubo_recheck9_prod_refs_and_tip_contact(self) -> None:
+        """Yubo Re-Check 9 (#433): production 138 mm ref capture + 90.6 mm open fallback + tip_contact recall & FP fixes."""
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import (
+            HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
+            OPEN_JAW_EMPTY_REF_MIN_RAW_M,
+            _check_pink_tip_contact,
+            assess_held_slot_cam2,
+            rotmat_to_quat_xyzw,
+        )
+
+        self.assertAlmostEqual(OPEN_JAW_EMPTY_REF_MIN_RAW_M, 0.085, places=6)
+        fc, gc, poses = self._real_configs()
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+
+        # Build realistic 1024x768 empty-jaw scenes with a dark shadowed bin wall in SLOT_CORE (black frac ~0.30,
+        # which triggers uncached 90.6 mm `slot_any.occupied` when tips are at 90.6 mm narrow gap < 0.19!).
+        def _make_scene_with_shadow_wall(*, wide_tips: bool, wedged_blue: bool = False) -> bytes:
+            im = np.full((768, 1024, 3), 120, dtype=np.uint8)
+            # Shadowed dark-grey bin wall patch inside SLOT_CORE (frac ~0.30, clear of tips x<=439 / x>=585 -> triggers
+            # uncached 90.6 mm `slot_any.occupied` without touching pink tips!).
+            cv2.rectangle(im, (454, 420), (570, 515), (30, 30, 30), -1)
+            for _rx in range(462, 565, 20):
+                cv2.line(im, (_rx, 425), (_rx, 510), (48, 48, 48), 2)
+            if wide_tips:
+                # 138 mm wide-open pink tips (gap ~0.35 >= 0.19)
+                cv2.rectangle(im, (240, 420), (330, 580), (170, 90, 235), -1)
+                cv2.rectangle(im, (694, 420), (784, 580), (170, 90, 235), -1)
+            else:
+                # 90.6 mm post-box-shake narrowed pink tips (gap = (585 - 439)/1024 = 0.143 < 0.19!)
+                cv2.rectangle(im, (349, 420), (439, 580), (170, 90, 235), -1)
+                cv2.rectangle(im, (585, 420), (675, 580), (170, 90, 235), -1)
+            if wedged_blue:
+                cv2.rectangle(im, (456, 388), (568, 492), (210, 82, 22), -1)
+                for _ry in range(396, 486, 12):
+                    cv2.line(im, (462, _ry), (562, _ry), (145, 50, 15), 2)
+            return cv2.imencode(".jpg", im, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        sa_138_jpg = _make_scene_with_shadow_wall(wide_tips=True)
+        sa_90_empty_jpg = _make_scene_with_shadow_wall(wide_tips=False)
+        sa_90_wedged_jpg = _make_scene_with_shadow_wall(wide_tips=False, wedged_blue=True)
+
+        # Sanity check: the shadowed wall in sa_90_empty_jpg REALLY triggers uncached 90.6 mm slot_any.occupied!
+        sl_check = assess_held_slot_cam2(
+            cv2.imdecode(np.frombuffer(sa_90_empty_jpg, dtype=np.uint8), cv2.IMREAD_COLOR), None, stage="before_release"
+        )
+        self.assertTrue(sl_check.occupied, f"Test fixture must reproduce uncached 90.6 mm wall occupancy: {sl_check}")
+
+        # ---- 1A. Production Cycle 1 (138 mm survey) -> box shake (90.6 mm) -> Cycle 2 start_guard PASSES (0 manual cache!) ----
+        class _TwoCycleProdCell:
+            def __init__(self) -> None:
+                self.width = 0.138
+                self.jpg = sa_138_jpg
+                self.wide_opens = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.wide_opens += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        c_prod = _TwoCycleProdCell()
+        fb_prod = FallbackPolicyRunner(cell=c_prod, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        # Before Cycle 1, NO reference exists (uncached 90.6 mm would refuse!).
+        self.assertIsNone(fb_prod.get_empty_jaw_reference("source_above", 0.0906))
+
+        with mock.patch.object(cellmod, "load_pose", side_effect=lambda name: list(poses[name]["joints_deg"])), \
+                mock.patch.object(cellmod, "go_home", return_value={"final_deg": poses["source_above"]["joints_deg"]}):
+            # Cycle 1 run_stage1 surveys at 138 mm (no candidates -> empty_survey, BUT must still populate 138 mm ref!)
+            r_c1 = fb_prod.run_stage1("pick blue", threading.Event(), needed_colors=("blue",))
+            self.assertEqual(r_c1.error_kind, "empty_survey", f"Cycle 1 should complete survey cleanly: {r_c1}")
+            self.assertIsNotNone(
+                fb_prod.get_empty_jaw_reference("source_above", 0.138, allow_open_fallback=False),
+                "Production run_stage1 survey MUST record 138 mm empty_jaw_reference!",
+            )
+            self.assertIsNotNone(
+                fb_prod.get_empty_jaw_reference("source_above", 0.0906, allow_open_fallback=True),
+                "90.6 mm open jaw MUST fall back to production-recorded 138 mm survey ref!",
+            )
+            self.assertIsNone(
+                fb_prod.get_empty_jaw_reference("source_above", 0.060, allow_open_fallback=True),
+                "Closed/holding 60 mm jaw (< 85 mm) MUST NEVER borrow 138 mm ref!",
+            )
+
+            # Simulate KIT/REJECT box shake leaving jaws at 90.6 mm -> Cycle 2 start_guard at source_above MUST PASS!
+            c_prod.width = 0.0906
+            c_prod.jpg = sa_90_empty_jpg
+            w_opens_before = c_prod.wide_opens
+            r_c2 = fb_prod.run_stage1("pick blue", threading.Event(), needed_colors=("blue",))
+            self.assertNotEqual(
+                r_c2.error_kind, "jaws_occupied_at_start", f"Cycle 2 90.6 mm empty start_guard MUST NOT false-flag: {r_c2}"
+            )
+            self.assertGreater(c_prod.wide_opens, w_opens_before, "Cycle 2 MUST reopen wide after passing 90.6 mm start_guard!")
+
+            # Wedged block at 90.6 mm against that SAME production-recorded 138 mm survey ref MUST STILL BE REFUSED!
+            c_prod.width = 0.0906
+            c_prod.jpg = sa_90_wedged_jpg
+            w_opens_before_w = c_prod.wide_opens
+            r_c2w = fb_prod.run_stage1("pick blue", threading.Event(), needed_colors=("blue",))
+            self.assertFalse(r_c2w.ok)
+            self.assertEqual(r_c2w.error_kind, "jaws_occupied_at_start", f"Wedged 90.6 mm block MUST be refused: {r_c2w}")
+            self.assertEqual(c_prod.wide_opens, w_opens_before_w, "Wedged 90.6 mm block MUST NOT wide-open jaws!")
+
+        # ---- 1B. Production learned-mode `home` reopen: Cycle 1 138 mm populates ref -> Cycle 2 90.6 mm PASSES, wedged REFUSED ----
+        c_home = _TwoCycleProdCell()
+        fb_home = FallbackPolicyRunner(cell=c_home, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_h1, note_h1 = fb_home.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertTrue(ok_h1, f"Cycle 1 home 138 mm must pass & record ref: {note_h1}")
+        self.assertIsNotNone(
+            fb_home.get_empty_jaw_reference("home", 0.138, allow_open_fallback=False),
+            "Cycle 1 already-wide-open home check MUST record 138 mm home ref in production!",
+        )
+        # Cycle 2 returns to home at 90.6 mm after box shake -> PASSES & reopens 138 mm!
+        c_home.width = 0.0906
+        c_home.jpg = sa_90_empty_jpg
+        ok_h2, note_h2 = fb_home.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertTrue(ok_h2, f"Cycle 2 home 90.6 mm empty MUST pass via 138 mm home ref: {note_h2}")
+        self.assertEqual(c_home.wide_opens, 1)
+        # Wedged block at home 90.6 mm against that same 138 mm home ref MUST STILL BE REFUSED!
+        c_home.width = 0.0906
+        c_home.jpg = sa_90_wedged_jpg
+        ok_hw, note_hw = fb_home.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertFalse(ok_hw, f"Home 90.6 mm wedged block MUST still refuse: {note_hw}")
+        self.assertEqual(c_home.wide_opens, 1)
+
+        # ---- 2. MEDIUM #1 & #2: Shaded pink tip rim reconstruction + zero normal-bright black_lit & low-grad beige FPs ----
+        def _shaded_rim_tips_img(bg_v: int = 135) -> np.ndarray:
+            im = np.full((768, 1024, 3), bg_v, dtype=np.uint8)
+            # Core pink tip (S>100, V>90) ends at x=316, with a 14 px shaded inner rim (S~85, V~82) at x=316..330!
+            # BGR (75, 55, 82) -> HSV H~170, S~84, V=82 (inside pink_raw S>=75 & V>=75, OUTSIDE pink_m S>100 & V>90!)
+            cv2.rectangle(im, (240, 420), (316, 580), (170, 90, 235), -1)
+            cv2.rectangle(im, (316, 420), (330, 580), (75, 55, 82), -1)
+            cv2.rectangle(im, (694, 420), (784, 580), (170, 90, 235), -1)
+            return im
+
+        # Hooked black (V=47 post-release), compact beige (2475 px), and blue touching ONLY the shaded inner rim (x=334..425,
+        # 18 px away from bright core x=316 so eroded lbl_p==tid misses it, while touching shaded rim x=330!) -> ALL CAUGHT!
+        im_sr_blk = _shaded_rim_tips_img(135)
+        cv2.rectangle(im_sr_blk, (334, 360), (425, 480), (47, 47, 47), -1)
+        for _ry in range(368, 476, 10):
+            cv2.line(im_sr_blk, (338, _ry), (420, _ry), (78, 78, 78), 2)
+        ok_sb, note_sb, _ = _check_pink_tip_contact(im_sr_blk, "black", require_two_tips=True, min_color_px_1024=1500)
+        self.assertFalse(ok_sb, f"Shaded-rim hooked black (V=47 post-release) MUST be caught: {note_sb}")
+
+        im_sr_bg = _shaded_rim_tips_img(135)
+        cv2.rectangle(im_sr_bg, (334, 415), (379, 470), (135, 175, 198), -1)  # 45x55 = 2475 px beige
+        for _ry in range(420, 468, 8):
+            cv2.line(im_sr_bg, (337, _ry), (376, _ry), (95, 130, 155), 2)
+        for _gate in (1500, HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768):
+            ok_sbg, note_sbg, _ = _check_pink_tip_contact(im_sr_bg, None, require_two_tips=True, min_color_px_1024=_gate)
+            self.assertFalse(ok_sbg, f"Shaded-rim compact hooked beige MUST be caught at gate={_gate}: {note_sbg}")
+
+        im_sr_bl = _shaded_rim_tips_img(135)
+        cv2.rectangle(im_sr_bl, (334, 380), (420, 475), (210, 82, 22), -1)
+        for _ry in range(388, 470, 10):
+            cv2.line(im_sr_bl, (338, _ry), (416, _ry), (145, 50, 15), 2)
+        ok_sbl, note_sbl, _ = _check_pink_tip_contact(im_sr_bl, "blue", require_two_tips=True, min_color_px_1024=1500)
+        self.assertFalse(ok_sbl, f"Shaded-rim hooked blue MUST be caught: {note_sbl}")
+
+        # Normal-bright ambient (outer_v50=145 < 165) dark-grey shadow (V=56, g90~25) -> MUST STAY CLEAR (no black_lit FP!)
+        im_nb_shadow = _shaded_rim_tips_img(145)
+        cv2.rectangle(im_nb_shadow, (331, 340), (425, 480), (56, 56, 56), -1)
+        for _ry in range(348, 476, 14):
+            cv2.line(im_nb_shadow, (335, _ry), (420, _ry), (64, 64, 64), 2)
+        for _gate in (1500, HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768):
+            ok_nb, note_nb, _ = _check_pink_tip_contact(im_nb_shadow, "black", require_two_tips=True, min_color_px_1024=_gate)
+            self.assertTrue(ok_nb, f"Normal-bright (outer_v50=145) shadow V=56 MUST NOT black_lit FP: {note_nb}")
+
+        # Low-gradient beige bin floor (g90 ~22 < 28) touching tip -> MUST STAY CLEAR (zero bright-survey beige FP!)
+        im_lowg_bg = _shaded_rim_tips_img(145)
+        cv2.rectangle(im_lowg_bg, (331, 340), (425, 480), (140, 162, 178), -1)
+        for _ry in range(348, 476, 16):
+            cv2.line(im_lowg_bg, (335, _ry), (420, _ry), (134, 156, 172), 1)
+        ok_lg, note_lg, _ = _check_pink_tip_contact(
+            im_lowg_bg, None, require_two_tips=True, min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768
+        )
+        self.assertTrue(ok_lg, f"Low-gradient beige floor (g90<28) MUST NOT false-fire tip_contact: {note_lg}")
+
+        # ---- 3. #444 safety regressions: stale-138mm held block, w_surv=None closed-gap survey, 138mm hooked block ----
+        # Build a realistic physically-held blue block frame (tip_gap ~ 0.13 < 0.19, blue SLOT_CORE frac > 0.70,
+        # passing _check_pink_tip_contact(..., 5500) just like real check_before_release_012711.jpg!).
+        im_held_stale = np.full((768, 1024, 3), 125, dtype=np.uint8)
+        cv2.rectangle(im_held_stale, (356, 420), (446, 580), (170, 90, 235), -1)  # left tip right edge = 446
+        cv2.rectangle(im_held_stale, (578, 420), (668, 580), (170, 90, 235), -1)  # right tip left edge = 578 -> gap=132/1024=0.129 < 0.19!
+        cv2.rectangle(im_held_stale, (462, 370), (562, 505), (210, 82, 22), -1)   # held blue inside SLOT_CORE, clear of tips
+        for _ry in range(380, 498, 12):
+            cv2.line(im_held_stale, (468, _ry), (556, _ry), (145, 50, 15), 2)
+        held_stale_jpg = cv2.imencode(".jpg", im_held_stale, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        # 3a: Stale 138 mm encoder + physically held block (tip_gap < 0.19) -> BOTH reopen_wide_at_safe_pose &
+        # _check_jaws_empty_before_wide_open MUST fail closed AND NEVER poison the 138 mm empty-jaw ref!
+        c_stale_h = _TwoCycleProdCell()
+        c_stale_h.width = 0.138
+        c_stale_h.jpg = held_stale_jpg
+        fb_stale_h = FallbackPolicyRunner(cell=c_stale_h, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_sh, note_sh = fb_stale_h.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertFalse(ok_sh, f"#444 stale 138 mm encoder holding block at home MUST fail closed: {note_sh}")
+        self.assertIsNone(
+            fb_stale_h.get_empty_jaw_reference("home", 0.138),
+            "#444 stale 138 mm held block MUST NEVER poison home 138 mm empty_jaw_reference!",
+        )
+        self.assertEqual(c_stale_h.wide_opens, 0)
+
+        ok_ss, note_ss = fb_stale_h._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertFalse(ok_ss, f"#444 stale 138 mm encoder holding block at source_above MUST fail closed: {note_ss}")
+        self.assertIsNone(
+            fb_stale_h.get_empty_jaw_reference("source_above", 0.138),
+            "#444 stale 138 mm held block MUST NEVER poison source_above 138 mm empty_jaw_reference!",
+        )
+
+        # 3b: run_stage1 survey with missing gripper width (w_surv is None) + closed-gap image (tip_gap < 0.19) ->
+        # MUST NOT fabricate w_surv = 0.138 or cache any ref!
+        class _MissingWidthClosedSurveyCell(_TwoCycleProdCell):
+            def gripper_state(self) -> dict:
+                raise RuntimeError("transient gripper_state timeout")
+
+        c_mw = _MissingWidthClosedSurveyCell()
+        c_mw.jpg = held_stale_jpg
+        fb_mw = FallbackPolicyRunner(cell=c_mw, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        with mock.patch.object(cellmod, "load_pose", side_effect=lambda name: list(poses[name]["joints_deg"])), \
+                mock.patch.object(cellmod, "go_home", return_value={"final_deg": poses["source_above"]["joints_deg"]}), \
+                mock.patch.object(fb_mw, "_check_jaws_empty_before_wide_open", return_value=(True, "ok")):
+            fb_mw.run_stage1("pick blue", threading.Event(), needed_colors=("blue",))
+        self.assertIsNone(
+            fb_mw.get_empty_jaw_reference("source_above", 0.138),
+            "#444 missing gripper width + closed-gap survey MUST NOT fabricate 0.138 ref!",
+        )
+
+        # 3c: Hooked block at w_m = 0.138 in reopen_wide_at_safe_pose(context='home') -> MUST fail closed BOTH on
+        # Cycle 1 (uncached) AND on Cycle 2+ (after a clean 138 mm ref was already cached)!
+        im_hook_138 = _shaded_rim_tips_img(135)
+        cv2.rectangle(im_hook_138, (334, 340), (425, 480), (22, 22, 22), -1)
+        for _ry in range(348, 476, 10):
+            cv2.line(im_hook_138, (338, _ry), (420, _ry), (60, 60, 60), 2)
+        hook_138_jpg = cv2.imencode(".jpg", im_hook_138, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        c_hk1 = _TwoCycleProdCell()
+        c_hk1.width = 0.138
+        c_hk1.jpg = hook_138_jpg
+        fb_hk1 = FallbackPolicyRunner(cell=c_hk1, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_hk1, note_hk1 = fb_hk1.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertFalse(ok_hk1, f"#444 Cycle 1 hooked block at 138 mm MUST fail closed: {note_hk1}")
+        self.assertIsNone(fb_hk1.get_empty_jaw_reference("home", 0.138))
+
+        # Cycle 2+: clean 138 mm ref already cached -> hooked block at 138 mm STILL checked & refused!
+        fb_hk1.record_empty_jaw_reference(sa_138_jpg, pose_name="home", width_m=0.138)
+        ok_hk2, note_hk2 = fb_hk1.reopen_wide_at_safe_pose(threading.Event(), context="home")
+        self.assertFalse(ok_hk2, f"#444 Cycle 2+ hooked block at 138 mm MUST still fail closed even when ref cached: {note_hk2}")
 
 
 if __name__ == "__main__":
