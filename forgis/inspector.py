@@ -15,6 +15,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import inspect as py_inspect
 import json
 import math
 import os
@@ -96,6 +97,23 @@ def _normalize_color(raw: str | None) -> str | None:
     if not raw:
         return None
     return _COLOR_ALIASES.get(str(raw).strip().lower())
+
+
+def _fn_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool | None:
+    """Return True if `fn` accepts `kwarg` or `**kwargs`, False if it does not, None if signature is unavailable."""
+    try:
+        sig = py_inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    for param in sig.parameters.values():
+        if param.kind == py_inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            py_inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -890,10 +908,11 @@ class CompositeInspector:
             return None
         return None
 
-    def inspect(self, image_jpeg: bytes) -> InspectionVerdict:
+    def inspect(self, image_jpeg: bytes, *, expected_color: str | None = None) -> InspectionVerdict:
         import cv2
 
         t0 = time.monotonic()
+        norm_expected = _normalize_color(expected_color)
         # Keep exact bit-for-bit 0.65 centre-crop parity with forgis/defect.py:read_crop()
         # and origin/main CompositeInspector (tears repaired before cropping).
         crop_bytes = center_crop_jpeg(image_jpeg, self.crop_frac, repair_tears=True) if image_jpeg else b""
@@ -942,7 +961,19 @@ class CompositeInspector:
         else:
             try:
                 target_bgr = full_bgr if getattr(fn, "expects_full_frame", False) and full_bgr is not None else crop_bgr
-                raw = fn(target_bgr)
+                if norm_expected is not None:
+                    accepts = _fn_accepts_kwarg(fn, "expected_color")
+                    if accepts is True:
+                        raw = fn(target_bgr, expected_color=norm_expected)
+                    elif accepts is False:
+                        raw = fn(target_bgr)
+                    else:
+                        try:
+                            raw = fn(target_bgr, expected_color=norm_expected)
+                        except TypeError:
+                            raw = fn(target_bgr)
+                else:
+                    raw = fn(target_bgr)
                 if isinstance(raw, InspectionVerdict):
                     base = raw
                 elif isinstance(raw, dict):
@@ -971,8 +1002,13 @@ class CompositeInspector:
                                         full_center_px = (cu, cv)
                         except (TypeError, ValueError):
                             full_center_px = None
+                    raw_color = raw.get("color")
+                    if raw_color is None and norm_expected is not None and "color" in raw:
+                        resolved_color = None
+                    else:
+                        resolved_color = raw_color or hsv_color
                     base = InspectionVerdict(
-                        color=raw.get("color") or hsv_color,
+                        color=resolved_color,
                         intact=bool(raw.get("intact", False)),
                         confidence=float(raw.get("confidence", 0.0)),
                         defect_reason=str(raw.get("defect_reason") or raw.get("reason") or ""),
@@ -1003,7 +1039,10 @@ class CompositeInspector:
             expl_secret = str(getattr(self.explainer, "api_key", "") or "")
             try:
                 if isinstance(self.explainer, CosmosReason2Inspector):
-                    exp = self.explainer.inspect(repaired_full_bytes, color_hint=base.color or hsv_color)
+                    exp = self.explainer.inspect(
+                        repaired_full_bytes,
+                        color_hint=base.normalized_color() or norm_expected or hsv_color,
+                    )
                 else:
                     exp = self.explainer.inspect(crop_bytes)
                 expl_text = redact_secrets(
