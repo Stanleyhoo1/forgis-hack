@@ -37,11 +37,13 @@ from forgis.fallback_pick import (
     _min_tool_z_offset_from_tcp,
     assess_held_slot_cam2,
     assess_post_release_empty_cam2,
+    classify_held_block_cam2,
     detect_blocks,
     quat_xyzw_to_rotmat,
     rank_candidates,
     rotmat_to_quat_xyzw,
     verify_held_block_cam2,
+    verify_jaws_empty_cam2,
 )
 
 _SYNTH_CAM2_CACHE: dict[tuple, bytes] = {}
@@ -8123,6 +8125,554 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         orch_1arg.wait(timeout=3.0)
         self.assertEqual(one_insp.calls, 1)
         self.assertNotEqual(orch_1arg.snapshot()["stage"], Stage.ERROR.value)
+
+    def test_189_m1_m2_m3_cam2_three_state_uncertain_never_opens_and_start_jaw_guard(self) -> None:
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+        target_pt = [cx, cy, fc.z_at(cx, cy) + 0.0012]
+
+        # Helper: draw a black block rotated 25 deg in SLOT_CORE (textured dark block still held -> grad_ncc < 0.38!)
+        def _rot25_black_jpeg() -> bytes:
+            w, h = 640, 480
+            img = np.full((h, w, 3), 145, dtype=np.uint8)
+            cv2.rectangle(img, (int(0.35 * w), int(0.49 * h)), (int(0.44 * w), int(0.64 * h)), (170, 90, 235), -1)
+            cv2.rectangle(img, (int(0.56 * w), int(0.49 * h)), (int(0.65 * w), int(0.64 * h)), (170, 90, 235), -1)
+            patch = np.zeros((h, w, 3), dtype=np.uint8)
+            mask = np.zeros((h, w), dtype=np.uint8)
+            bx0, by0, bx1, by1 = int(0.452 * w), int(0.505 * h), int(0.544 * w), int(0.620 * h)
+            cv2.rectangle(patch, (bx0, by0), (bx1, by1), (20, 20, 22), -1)
+            cv2.rectangle(mask, (bx0, by0), (bx1, by1), 255, -1)
+            # Distinctive diagonal ribs/screws so rotating 25 deg drops Sobel template NCC well below 0.38 while g90 stays high!
+            for ry in range(by0 + 5, by1 - 4, 9):
+                cv2.line(patch, (bx0 + 4, ry), (bx1 - 4, ry), (55, 55, 58), 2)
+            M = cv2.getRotationMatrix2D((0.5 * (bx0 + bx1), 0.5 * (by0 + by1)), 25.0, 1.0)
+            patch_r = cv2.warpAffine(patch, M, (w, h), flags=cv2.INTER_LINEAR)
+            mask_r = cv2.warpAffine(mask, M, (w, h), flags=cv2.INTER_NEAREST)
+            img[mask_r > 0] = patch_r[mask_r > 0]
+            return cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+
+        # Helper: smaller blue bottom ref (frac ~ 0.30) vs larger blue lifted frame (frac ~ 0.85 -> ratio ~ 2.8 > 2.2!)
+        def _small_blue_ref_jpeg() -> bytes:
+            w, h = 640, 480
+            img = np.full((h, w, 3), 145, dtype=np.uint8)
+            cv2.rectangle(img, (int(0.35 * w), int(0.49 * h)), (int(0.44 * w), int(0.64 * h)), (170, 90, 235), -1)
+            cv2.rectangle(img, (int(0.56 * w), int(0.49 * h)), (int(0.65 * w), int(0.64 * h)), (170, 90, 235), -1)
+            cv2.rectangle(img, (int(0.470 * w), int(0.525 * h)), (int(0.528 * w), int(0.590 * h)), (205, 85, 25), -1)
+            return cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+
+        ref_blk = _synth_cam2_held_jpeg("black", held=True, open_jaws=False)
+        rot25_blk = _rot25_black_jpeg()
+        small_blue = _small_blue_ref_jpeg()
+        full_blue = _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+        hooked_blue = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color="blue")
+        empty_blk = _synth_cam2_held_jpeg("black", held=False, open_jaws=False)
+
+        # M1a. Rotated-25 deg black block -> status == "uncertain" (NEVER "empty"!)
+        st_rot, rsn_rot = classify_held_block_cam2(ref_blk, rot25_blk, "black", stage="after_lift")
+        self.assertEqual(st_rot, "uncertain", rsn_rot)
+        self.assertIn("grad_ncc", rsn_rot)
+        ok_rot, _ = verify_held_block_cam2(ref_blk, rot25_blk, "black", stage="after_lift")
+        self.assertFalse(ok_rot)
+
+        # M1b. ratio > 2.2 colored block -> status == "uncertain" (NEVER "empty"!)
+        st_hi, rsn_hi = classify_held_block_cam2(small_blue, full_blue, "blue", stage="after_lift")
+        self.assertEqual(st_hi, "uncertain", rsn_hi)
+        self.assertIn("ratio", rsn_hi)
+
+        # M1c. Both unmatched mass in slot AND pure pink_contact (outside SLOT_CORE) -> status == "uncertain" (NEVER "empty"!)
+        st_mass, rsn_mass = classify_held_block_cam2(full_blue, hooked_blue, "blue", stage="after_lift")
+        self.assertEqual(st_mass, "uncertain", rsn_mass)
+        img_pk_only = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_pk_only, (int(0.25 * 640), int(0.55 * 480)), (int(0.375 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(img_pk_only, (int(0.625 * 640), int(0.55 * 480)), (int(0.75 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        # Hooked blue block touching inner face of left pink tip (x=240..284, strictly outside SLOT_CORE x=287..350!)
+        cv2.rectangle(img_pk_only, (240, 235), (284, 305), (205, 85, 25), -1)
+        for rx in (250, 262, 274):
+            cv2.line(img_pk_only, (rx, 238), (rx, 302), (125, 45, 10), 2)
+        pk_only_jpg = cv2.imencode(".jpg", img_pk_only, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        st_pk, rsn_pk = classify_held_block_cam2(full_blue, pk_only_jpg, "blue", stage="after_lift")
+        self.assertEqual(st_pk, "uncertain", rsn_pk)
+        self.assertIn("pink_contact", rsn_pk)
+
+        # M1d. Clearly empty slot -> status == "empty"
+        st_emp, rsn_emp = classify_held_block_cam2(ref_blk, empty_blk, "black", stage="after_lift")
+        self.assertEqual(st_emp, "empty", rsn_emp)
+
+        # M1e. Live grasp_and_lift_from_bin: on "uncertain" (rotated-25 deg black, ratio > 2.2, pink_contact),
+        #      jaws MUST STAY CLOSED (0 opens_after_close) & fatal cam2_verify_failed; ONLY opens on "empty"!
+        for lbl, col, frames, exp_err, exp_opens in (
+            ("rot25_black_uncertain", "black", [ref_blk, rot25_blk], "cam2_verify_failed", 0),
+            ("ratio_gt_2.2_uncertain", "blue", [small_blue, full_blue], "cam2_verify_failed", 0),
+            ("pink_contact_uncertain", "blue", [full_blue, hooked_blue], "cam2_verify_failed", 0),
+            ("clean_empty_reopens", "black", [ref_blk, empty_blk], "dropped_on_lift", 1),
+        ):
+            with self.subTest(m1_case=lbl):
+                class _M1Cell:
+                    def __init__(self) -> None:
+                        self.q = q_sa.copy()
+                        self.tcp = list(tcp_sa)
+                        self.width = gc.open_width_m
+                        self.frames = list(frames)
+                        self.closed_once = False
+                        self.opens_after_close = 0
+
+                    def state(self) -> dict:
+                        return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+                    def move_l(self, pose, **_kw) -> str:
+                        self.tcp = list(pose)
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        if width < gc.command_m_for_actual_mm(50.0):
+                            self.closed_once = True
+                            self.width = 0.0492
+                        else:
+                            if self.closed_once:
+                                self.opens_after_close += 1
+                            self.width = gc.reading_m_for_actual_mm(60.5)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        if self.closed_once:
+                            self.opens_after_close += 1
+                        self.width = gc.open_width_m
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def image(self, _cam: str) -> bytes:
+                        return self.frames.pop(0) if self.frames else b""
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                c1 = _M1Cell()
+                fb1 = FallbackPolicyRunner(cell=c1, estop_cell=c1, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                res1 = fb1.grasp_and_lift_from_bin(threading.Event(), expected_color=col, target_xyz=target_pt)
+                self.assertFalse(res1.ok)
+                self.assertEqual(res1.error_kind, exp_err, res1)
+                self.assertEqual(c1.opens_after_close, exp_opens, f"{lbl}: opens_after_close mismatch")
+
+        # M2a. rim_above "uncertain" (rotated-25 deg black block) -> fatal cam2_verify_failed (NOT dropped_before_flip!),
+        #      jaws stay CLOSED, and KittingOrchestrator halts Stage.ERROR instead of looping to Stage 1!
+        class _RimUncertainCell:
+            def __init__(self) -> None:
+                self.q = q_sa.copy()
+                self.tcp = list(tcp_sa)
+                self.width = 0.0492
+                self.open_calls = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+            def move_l(self, pose, **_kw) -> str:
+                self.tcp = list(pose)
+                return "ok"
+
+            def gripper_open(self) -> dict:
+                self.open_calls += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return rot25_blk
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        c_ru = _RimUncertainCell()
+        fb_ru = FallbackPolicyRunner(cell=c_ru, estop_cell=c_ru, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        res_ru = fb_ru.rim_ledge_flip_held_block(
+            threading.Event(), color="black", ref_cam2=assess_held_slot_cam2(ref_blk, "black", stage="bottom"), settle_s=0.0
+        )
+        self.assertFalse(res_ru.ok)
+        self.assertEqual(res_ru.error_kind, "cam2_verify_failed", res_ru)
+        self.assertEqual(c_ru.open_calls, 0, "rim_above uncertain MUST keep jaws closed!")
+
+        # M2b + M3. Restart after fatal halt: jaws closed on a block (width 49.2 mm < 105 mm) at source_above
+        #           MUST refuse to call gripper_open(), halt fatal jaws_occupied_at_start (Stage.ERROR), and keep jaws closed!
+        for case_lbl, init_w, cam_bytes, exp_ok, exp_err, exp_opens in (
+            ("closed_on_held_block_refused", 0.0492, full_blue, False, "jaws_occupied_at_start", 0),
+            ("closed_corrupt_cam2_refused", 0.0492, b"corrupt-jpeg", False, "jaws_occupied_at_start", 0),
+            ("already_wide_open_138mm_allowed", 0.138, full_blue, False, "empty_survey", 1),
+        ):
+            with self.subTest(start_guard=case_lbl):
+                class _RestartCell:
+                    def __init__(self) -> None:
+                        self.q = q_sa.copy()
+                        self.tcp = list(tcp_sa)
+                        self.width = init_w
+                        self.open_calls = 0
+
+                    def state(self) -> dict:
+                        return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        self.open_calls += 1
+                        self.width = 0.138
+                        return {"width": self.width}
+
+                    def image(self, _cam: str) -> bytes:
+                        return cam_bytes
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                c_rst = _RestartCell()
+                fb_rst = FallbackPolicyRunner(cell=c_rst, estop_cell=c_rst, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                with mock.patch.object(cellmod, "load_pose", return_value=list(poses["source_above"]["joints_deg"])), \
+                        mock.patch.object(cellmod, "go_home", return_value={"final_deg": poses["source_above"]["joints_deg"]}):
+                    r_rst = fb_rst.run_stage1("pick blue", threading.Event(), needed_colors=["blue"])
+                self.assertEqual(r_rst.ok, exp_ok)
+                self.assertEqual(r_rst.error_kind, exp_err, r_rst)
+                self.assertEqual(c_rst.open_calls, exp_opens, f"{case_lbl}: unexpected gripper_open count")
+
+        # Verify KittingOrchestrator halts in Stage.ERROR on jaws_occupied_at_start (never retries / drops block!)
+        c_orch_rst = _RimUncertainCell()
+        c_orch_rst.image = lambda _cam: full_blue  # type: ignore[method-assign]
+        fb_orch_rst = FallbackPolicyRunner(
+            cell=c_orch_rst, estop_cell=c_orch_rst, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+        )
+        with mock.patch.object(cellmod, "load_pose", return_value=list(poses["source_above"]["joints_deg"])), \
+                mock.patch.object(cellmod, "go_home", return_value={"final_deg": poses["source_above"]["joints_deg"]}):
+            orch_rst = KittingOrchestrator(
+                runner=fb_orch_rst,
+                fallback_runner=fb_orch_rst,
+                inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")], delay_s=0.0),
+                instruction="5 blue",
+                max_cycles=2,
+                inspect_log_dir=None,
+            )
+            orch_rst.start()
+            orch_rst.wait(timeout=5.0)
+        snap_rst = orch_rst.snapshot()
+        self.assertEqual(snap_rst["stage"], Stage.ERROR.value)
+        self.assertEqual(c_orch_rst.open_calls, 0, "orchestrator restart MUST NOT open occupied jaws!")
+
+        # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE: n_valid < min_valid_px) allowed cleanly!
+        img_0mm = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_0mm, (250, 220), (390, 320), (170, 90, 235), -1)
+        zero_jpg = cv2.imencode(".jpg", img_0mm)[1].tobytes()
+
+        class _ClosedEmptyCell:
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def gripper_state(self) -> dict:
+                return {"width": gc.empty_close_m}
+
+            def image(self, _cam: str) -> bytes:
+                return zero_jpg
+
+        fb_ce = FallbackPolicyRunner(cell=_ClosedEmptyCell(), floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_ce, note_ce = fb_ce._check_jaws_empty_before_wide_open(threading.Event(), context="source_above")
+        self.assertTrue(ok_ce, note_ce)
+
+    def test_189_m4_m5_m7_m8_cam2_retry_hover_exclude_box_shake_and_pose_refs(self) -> None:
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import (
+            POST_RELEASE_BOX_SHAKE_OPEN_MM,
+            rotmat_to_quat_xyzw,
+        )
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+
+        # M4. capture_settled_cam2 retries transient Unreachable/RPC exceptions cleanly (never aborts on 1st drop)
+        #     and still lets KeyboardInterrupt pass immediately!
+        valid_jpg = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)
+
+        class _FlakyCamCell:
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self.calls = 0
+                self.exc = exc_to_raise
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def image(self, _cam: str) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    raise self.exc
+                return valid_jpg
+
+        c_flaky = _FlakyCamCell(RuntimeError("Unreachable: transient Wi-Fi drop"))
+        fb_m4 = FallbackPolicyRunner(cell=c_flaky, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        bgr_m4, raw_m4, _ = fb_m4.capture_settled_cam2(threading.Event(), retries=2)
+        self.assertIsNotNone(bgr_m4)
+        self.assertTrue(bool(raw_m4))
+        self.assertEqual(c_flaky.calls, 2)
+
+        c_kb = _FlakyCamCell(KeyboardInterrupt("ctrl-c"))
+        fb_kb = FallbackPolicyRunner(cell=c_kb, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        with self.assertRaises(KeyboardInterrupt):
+            fb_kb.capture_settled_cam2(threading.Event(), retries=2)
+
+        # M5. _acquire_hover_target filters _excluded_targets_xy (skips previously refused block A, picks block B!)
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        floor_m5 = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        tcp_m5 = [-0.200, 0.600, 0.271, 1.0, 0.0, 0.0, 0.0]
+        img_m5 = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+        cv2.rectangle(img_m5, (300, 220), (340, 260), (210, 60, 20), -1)  # Block A at u=320 -> x=-0.200 (0 mm)
+        cv2.rectangle(img_m5, (360, 220), (400, 260), (210, 60, 20), -1)  # Block B at u=380 -> x=-0.170 (+30 mm)
+        jpg_m5 = cv2.imencode(".jpg", img_m5, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        class _HoverM5Cell:
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": list(tcp_m5)}
+
+            def image(self, _cam: str) -> bytes:
+                return jpg_m5
+
+        fb_m5 = FallbackPolicyRunner(
+            cell=_HoverM5Cell(), calib=pinhole_calib, floor=floor_m5,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        hit_a = fb_m5._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNotNone(hit_a)
+        self.assertAlmostEqual(float(hit_a[0]), -0.200, delta=0.004)
+        fb_m5.record_excluded_target(hit_a)
+        hit_b = fb_m5._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNotNone(hit_b)
+        self.assertAlmostEqual(float(hit_b[0]), -0.170, delta=0.004)
+        fb_m5.record_excluded_target(hit_b)
+        self.assertIsNone(fb_m5._acquire_hover_target(threading.Event(), expected_color="blue"))
+
+        # M7. REJECT (Small Box 7, 108 mm = +-54 mm) & KIT shake-off keeps jaws <= 85 mm (ZERO 140 mm gripper_open
+        #     during shake!), descends to low safe release_z over box centre, FK-verifies +-15 deg wrist_3 twists,
+        #     lifts back up once cleared; AND on persistent block_stuck_on_tip increments ZERO kit/reject counts!
+        for pose_name, dec in (("reject_above", RouteDecision.REJECT), ("kit_above", RouteDecision.KIT)):
+            with self.subTest(m7_box_shake=pose_name):
+                q_dest = np.radians(poses[pose_name]["joints_deg"])
+                T_dest = fk.fk(q_dest)
+                tcp_dest = list(T_dest[:3, 3]) + rotmat_to_quat_xyzw(T_dest[:3, :3])
+
+                class _BoxShakeCell:
+                    def __init__(self, clear_after: int) -> None:
+                        self.q = q_sa.copy()
+                        self.tcp = list(tcp_sa)
+                        self.width = gc.open_width_m
+                        self.released = False
+                        self.clear_after = clear_after
+                        self.post_checks = 0
+                        self.opens_after_release = 0
+                        self.shake_grip_cmds_m: list[float] = []
+                        self.shake_move_zs: list[float] = []
+                        self.move_j_twists: list[float] = []
+
+                    def state(self) -> dict:
+                        return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+                    def move_l(self, pose, **_kw) -> str:
+                        self.tcp = list(pose)
+                        if self.released and self.post_checks >= 1:
+                            self.shake_move_zs.append(float(pose[2]))
+                        return "ok"
+
+                    def move_j(self, joints, **_kw) -> str:
+                        self.q = np.asarray(joints, dtype=float).copy()
+                        self.move_j_twists.append(math.degrees(float(self.q[5])))
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        if self.released:
+                            self.shake_grip_cmds_m.append(float(width))
+                        self.width = 0.0492 if width < gc.command_m_for_actual_mm(50.0) else gc.reading_m_for_actual_mm(67.0)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        if self.released:
+                            self.opens_after_release += 1
+                        self.released = True
+                        self.width = 0.138
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def image(self, _cam: str) -> bytes:
+                        if not self.released:
+                            return _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+                        self.post_checks += 1
+                        hooked = self.post_checks <= self.clear_after
+                        return _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color=("blue" if hooked else None))
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                c_bs = _BoxShakeCell(clear_after=3)
+                fb_bs = FallbackPolicyRunner(cell=c_bs, estop_cell=c_bs, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                fb_bs._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_bs.h_c_m])
+                exp_rz = fb_bs.safe_release_z_m(tcp_dest[0], tcp_dest[1], dec)
+
+                def _go_box(_cell, *, pose="home", **_kw):
+                    c_bs.q = q_dest.copy()
+                    c_bs.tcp = list(tcp_dest)
+                    return {"final_deg": poses[pose_name]["joints_deg"]}
+
+                with mock.patch.object(cellmod, "load_pose", return_value=list(poses[pose_name]["joints_deg"])), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_go_box):
+                    res_bs = fb_bs.run_stage2(f"drop {pose_name}", dec, threading.Event(), expected_color="blue")
+                self.assertTrue(res_bs.ok, res_bs.reason)
+                # ZERO 140 mm gripper_open() during inside-box shake!
+                self.assertEqual(c_bs.opens_after_release, 0, f"{pose_name} MUST NOT open 140 mm during box shake!")
+                self.assertTrue(c_bs.shake_grip_cmds_m)
+                max_shake_cmd_m = gc.actual_mm_to_command_m(POST_RELEASE_BOX_SHAKE_OPEN_MM)
+                for cmd_m in c_bs.shake_grip_cmds_m:
+                    self.assertLessEqual(cmd_m, max_shake_cmd_m + 1e-6, f"shake command {cmd_m*1000:.1f} mm exceeds <=85 mm box cap!")
+                # Descended to low release_z over box before shaking, then lifted cleanly back up >= transit_z!
+                self.assertTrue(any(abs(z - exp_rz) <= 0.002 for z in c_bs.shake_move_zs), c_bs.shake_move_zs)
+                self.assertGreaterEqual(c_bs.tcp[2], fb_bs._effective_transit_z_m() - 0.002)
+                self.assertGreaterEqual(len(c_bs.move_j_twists), 3)
+                # Pose-keyed empty ref captured under dest_pose after verified empty!
+                self.assertIn(pose_name, fb_bs._empty_jaw_refs_by_pose)
+
+                # Persistent hooked block in KittingOrchestrator -> Stage.ERROR, ZERO kit/reject count increment!
+                c_stuck = _BoxShakeCell(clear_after=99)
+                fb_stuck = FallbackPolicyRunner(
+                    cell=c_stuck, estop_cell=c_stuck, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0
+                )
+                fb_stuck.run_stage1 = lambda _p, _se, **_kw: (  # type: ignore[method-assign]
+                    setattr(fb_stuck, "_target_xyz", np.array([cx, cy, fc.z_at(cx, cy) + fb_stuck.h_c_m]))
+                    or StageResult(ok=True, reason="hovered")
+                )
+                fb_stuck.hold_and_inspect = lambda _se, fn: (fn(valid_jpg), valid_jpg)  # type: ignore[method-assign]
+                verdict_m7 = (
+                    InspectionVerdict("blue", True, 0.99, face="open", outline_ok=True)
+                    if dec == RouteDecision.KIT
+                    else InspectionVerdict("blue", False, 0.99, defect_reason="broken", face="open", outline_ok=False)
+                )
+
+                def _go_stuck(_cell, *, pose="home", **_kw):
+                    c_stuck.q = q_dest.copy()
+                    c_stuck.tcp = list(tcp_dest)
+                    return {"final_deg": poses[pose_name]["joints_deg"]}
+
+                with mock.patch.object(cellmod, "load_pose", return_value=list(poses[pose_name]["joints_deg"])), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_go_stuck):
+                    orch_m7 = KittingOrchestrator(
+                        runner=fb_stuck,
+                        fallback_runner=fb_stuck,
+                        inspector=MockInspector(script=[verdict_m7], delay_s=0.0),
+                        instruction="5 blue",
+                        max_cycles=1,
+                        inspect_log_dir=None,
+                    )
+                    orch_m7.start()
+                    orch_m7.wait(timeout=5.0)
+                snap_m7 = orch_m7.snapshot()
+                self.assertEqual(snap_m7["stage"], Stage.ERROR.value)
+                self.assertEqual(snap_m7["kit"]["placed"]["blue"], 0)
+                self.assertEqual(snap_m7["kit"]["rejected"], 0)
+                self.assertEqual(fb_stuck._kit_drop_count, 0)
+                self.assertEqual(fb_stuck._reject_drop_count, 0)
+
+        # M8. Rim-flip post-release NEVER diffs against a stale Stage-1 source_above survey frame (bin changed ->
+        #     pixel diff would be >> 1500 px!), AND capture_empty_jaw_reference keys refs by pose_name!
+        stale_survey = np.full((480, 640, 3), 145, dtype=np.uint8)
+        cv2.rectangle(stale_survey, (int(0.25 * 640), int(0.55 * 480)), (int(0.375 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        cv2.rectangle(stale_survey, (int(0.625 * 640), int(0.55 * 480)), (int(0.75 * 640), int(0.69 * 480)), (170, 90, 235), -1)
+        # Simulate a bin-floor block present in Stage-1 survey inside left tip window that moved after the rim flip!
+        cv2.rectangle(stale_survey, (245, 210), (305, 295), (25, 25, 28), -1)
+        post_flip_clean = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, bg_v=145)
+        # Confirm that diffing post_flip_clean against stale_survey WOULD falsely flag stuck_on_tip if stale ref were used!
+        self.assertFalse(verify_jaws_empty_cam2(post_flip_clean, empty_ref_bgr=stale_survey, color="blue")[0])
+
+        class _RimM8Cell:
+            def __init__(self) -> None:
+                self.q = q_sa.copy()
+                self.tcp = list(tcp_sa)
+                self.width = 0.0492
+                self.released = False
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+            def move_l(self, pose, **_kw) -> str:
+                self.tcp = list(pose)
+                return "ok"
+
+            def gripper_open(self) -> dict:
+                self.released = True
+                self.width = 0.138
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return post_flip_clean if self.released else _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        c_m8 = _RimM8Cell()
+        fb_m8 = FallbackPolicyRunner(cell=c_m8, estop_cell=c_m8, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        # Seed stale Stage-1 source_above ref explicitly to prove rim_ledge_flip_held_block invalidates & ignores it!
+        fb_m8._empty_jaw_ref_bgr = stale_survey.copy()
+        fb_m8._empty_jaw_ref_pose = fb_m8.source_pose
+        fb_m8._empty_jaw_refs_by_pose[fb_m8.source_pose] = stale_survey.copy()
+        res_m8 = fb_m8.rim_ledge_flip_held_block(threading.Event(), color="blue", settle_s=0.0)
+        self.assertTrue(res_m8.ok, f"stale source_above ref must NEVER cause false hooked alert on rim flip: {res_m8}")
+        self.assertNotIn(fb_m8.source_pose, fb_m8._empty_jaw_refs_by_pose)
+
+        # capture_empty_jaw_reference stores pose-keyed reference when verified empty!
+        with mock.patch.object(cellmod, "go_home", return_value={"final_deg": poses["kit_above"]["joints_deg"]}):
+            ref_kit = fb_m8.capture_empty_jaw_reference(threading.Event(), pose_name="kit_above")
+        self.assertIsNotNone(ref_kit)
+        self.assertIn("kit_above", fb_m8._empty_jaw_refs_by_pose)
+        self.assertNotIn("reject_above", fb_m8._empty_jaw_refs_by_pose)
 
 
 if __name__ == "__main__":

@@ -57,9 +57,9 @@ DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
 DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
 CORRUPT_FLOOR_FALLBACK_Z_M = 0.35
 # Recoverable per-block Stage-2 outcomes where the arm is healthy and safe to lift & re-survey on the next cycle.
-# Fatal kinds (gripper_preopen_failed, cam2_verify_failed, block_stuck_on_tip, dropped_in_transit, gripper_fault,
-# estopped, uncalibrated, not_ready, wrist3_cable_wrap, fk_violation, fk_missing, unconfigured, timeout, no_target,
-# unhandled "") still halt in Stage.ERROR.
+# Fatal kinds (gripper_preopen_failed, cam2_verify_failed, block_stuck_on_tip, jaws_occupied_at_start,
+# dropped_in_transit, gripper_fault, estopped, uncalibrated, not_ready, wrist3_cable_wrap, fk_violation,
+# fk_missing, unconfigured, timeout, no_target, unhandled "") still halt in Stage.ERROR.
 RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
     {
         "missed_grasp",
@@ -2621,7 +2621,7 @@ class KittingOrchestrator:
                     expected_color=verdict.normalized_color(),
                     from_staging=on_staging,
                 )
-                if not s2.ok:
+                if not s2.ok or s2.error_kind == "block_stuck_on_tip":
                     if self._stop_event.is_set() or self._estop_latched.is_set():
                         if self.recorder is not None:
                             self.recorder.end_cycle(success=False)
