@@ -2238,6 +2238,7 @@ def inspect_part(part: dict) -> dict:
         ff = d.face_features(crop, b)
         res["face_conf"] = float(model.face(b.color, ff)[1])
         res["metal"] = float(ff[0])
+    part["face_seen"] = res.get("face")
     return res
 
 
@@ -2435,6 +2436,84 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
     return route, part, colour
 
 
+CAM1 = {"on": False, "mod": None, "state": "unknown", "speed": 0.10}  # --cam1, --cam1-speed; state: unknown/ok/no_model/off
+
+
+def cam1_module():
+    """forgis.cam1_inspect (Yubo, 2026-12-13, in progress): None until the file exists / imports."""
+    if not CAM1["on"] or CAM1["state"] in ("off", "no_model"):
+        return None
+    if CAM1["mod"] is None:
+        import importlib.util
+        f = REPO / "forgis" / "cam1_inspect.py"
+        if not f.exists():
+            print(f"   cam1: {f} isn't there yet: rim flips as before")
+            CAM1["state"] = "off"
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location("forgis_cam1_inspect", f)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            CAM1["mod"] = mod
+        except Exception as e:  # noqa: BLE001 - any import problem: no cam1, the bench goes on
+            print(f"   cam1: can't load forgis/cam1_inspect.py ({e}): rim flips as before")
+            CAM1["state"] = "off"
+            return None
+    return CAM1["mod"]
+
+
+def cam1_usable() -> bool:
+    return cam1_module() is not None
+
+
+def cam1_route(cell, runner, stop, colour: str):
+    """The block HELD: move_j to source_above, cam1_inspect.present_and_inspect shows cam1 the face that was down
+    (closed side up -> its open face) and brings it back, still held. 'KIT' / 'REJECT', or None: no verdict (no model
+    yet, no view, refused) -> the caller rim-flips as before. Stanley: no flips / set-downs where cam1 can judge."""
+    m = cam1_module()
+    if m is None:
+        return None
+    runner._move_pose("source_above", stop)
+    try:
+        r = m.present_and_inspect(cell, colour, speed=CAM1["speed"], should_stop=stop.is_set,
+                                  say=lambda t: print(f"   cam1: {t}"))
+    except Exception as e:  # noqa: BLE001 - it raises BEFORE any motion when a precondition fails
+        print(f"   cam1 check refused ({e}): rim flip instead")
+        return None
+    v = (r or {}).get("verdict")
+    print(f"   CAM1: {v} (score {r.get('score')}, tau {r.get('tau')}) {r.get('reason') or ''}")
+    if v == "no_model":
+        CAM1["state"] = "no_model"  # not fitted yet: no more trips this run
+        return None
+    CAM1["state"] = "ok"
+    return {"pass": "KIT", "defect": "REJECT"}.get(v)
+
+
+SEPARATED: list = []  # whole run: touching blocks nudged clear of their neighbour (once each, then a set-down)
+
+
+def separate_by_nudge(cell, runner, stop, part: dict) -> bool:
+    """Stanley: no pick-up-and-set-down in the grey bin. A block whose outline is cut by a touching neighbour gets
+    nudged into the clear instead (the closed claw, no grip); the next cycle looks at it on its own. False: no nudge
+    fits or it was tried already."""
+    c = (float(part["c"][0]), float(part["c"][1]))
+    if any(math.dist(c, s_) < 0.02 for s_ in SEPARATED):
+        return False
+    st = cell.state()
+    R = rot(st["tcp_pose"][3:7])
+    plan = plan_nudge(runner, [part], None, float(st["position"][5]), math.atan2(R[1, 0], R[0, 0]))
+    if plan is None:
+        return False
+    SEPARATED.extend([c, (float(plan[4][0]), float(plan[4][1]))])
+    print("   nudging it clear of its neighbour instead of picking it up and setting it down")
+    STATS["nudge"] += 1
+    try:
+        return bool(nudge(cell, runner, stop, plan))
+    except ValueError as e:  # a guarded move refused it before moving
+        print(f"   nudge refused before moving ({str(e)[:90]})")
+        return False
+
+
 def choose_and_inspect(cell, runner, stop, ranked: list):
     """Clear what can go into a box first (Stanley): candidates in rank order (looks open side up first); one found
     CLOSED side up is remembered and skipped while untried candidates remain; it is flipped only when nothing else
@@ -2452,7 +2531,7 @@ def choose_and_inspect(cell, runner, stop, ranked: list):
                 raise RuntimeError(f"no candidate could be looked at ({e})") from e
             print(f"   can't look at this one ({e}): next candidate")
             continue
-        if route == "FLIP" and k < len(untried) - 1:
+        if route == "FLIP" and k < len(untried) - 1 and not cam1_usable():
             DEFERRED.append((float(part["c"][0]), float(part["c"][1])))
             print("   closed side up: later - first the blocks that can go into a box")
             continue
@@ -2546,9 +2625,15 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             route, part, colour = choose_and_inspect(cell, runner, stop, ranked[:4])
             if part.get("refined") or part.get("split") or part.get("touching_any"):
                 if route in ("REJECT", "UNKNOWN"):
-                    print(f"   it touches another block: a cut-out outline looks damaged, so no {route} on it - "
-                          "set it down on its own and look again")
-                    route = "ISOLATE"
+                    print(f"   it touches another block: a cut-out outline looks damaged, so no {route} on it")
+                    if part.get("face_seen") == "closed" and cam1_usable():
+                        print("   closed side up: pick it and show cam1 its open face (no set-down, no flip)")
+                        route = "FLIP"
+                    elif separate_by_nudge(cell, runner, stop, part):
+                        return True  # the next cycle looks at it on its own
+                    else:
+                        print("   no nudge clears it: set it down on its own and look again")
+                        route = "ISOLATE"
                 elif route == "KIT":
                     print("   it touches another block, but a cut-out outline only ever looks worse: KIT stands")
             elif route in ("UNKNOWN", "UNSURE") and unsure_at(part["c"]) >= 2:
@@ -2611,6 +2696,11 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             print(f"   re-pick after setting it down failed: {e} (it's on its own now; the next cycle tries again)")
             return True
     if route == "FLIP":
+        r1 = cam1_route(cell, runner, stop, colour)
+        if r1 is not None:
+            STATS["cam1"] = STATS.get("cam1", 0) + 1
+            DEFERRED[:] = [d for d in DEFERRED if math.dist(d, runner._target_xyz[:2]) >= 0.02]
+            return place_in_box(cell, runner, stop, r1, colour, ref, empty_ref)
         print("   closed side up and nothing else can go into a box: rim flip (a later cycle inspects it open side up)")
         DEFERRED[:] = [d for d in DEFERRED if math.dist(d, runner._target_xyz[:2]) >= 0.02]
         STATS["flip"] += 1
@@ -2808,6 +2898,10 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
+    ap.add_argument("--cam1", action="store_true", help="kit mode: a block lying closed side up is picked and shown to "
+                    "cam1 (forgis/cam1_inspect.py, Yubo) instead of rim-flipped, then boxed; touching blocks it can't "
+                    "judge are nudged apart, not set down. Falls back to rim flips while cam1 has no model.")
+    ap.add_argument("--cam1-speed", type=float, default=0.10, help="cam1 trip joint speed, rad/s (reviewed cap 0.15)")
     ap.add_argument("--inspector-model", default=None, help="kit / capture: forgis.defect model file. Default "
                     "data/inspector/model_live.json if it exists (refit 2026-12-13 with Yubo's capture-mode shots, framed as "
                     "the bench's hover frames blocks: today's falsely rejected good blocks pass, the caught defects still "
@@ -2850,6 +2944,7 @@ def main() -> int:
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     globals()["KIT_MARGIN"] = float(args.kit_margin)
+    CAM1["on"], CAM1["speed"] = bool(args.cam1), min(0.15, float(args.cam1_speed))
     im = args.inspector_model
     if im is None:
         live = REPO / "data" / "inspector" / "model_live.json"
