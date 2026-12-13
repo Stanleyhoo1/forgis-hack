@@ -1,13 +1,15 @@
-"""HTTP + SSE + MJPEG server for the cell monitor (stdlib only).
+"""HTTP + SSE + camera-poll server for the cell monitor (stdlib only).
 
 Routes:
   GET  /                       index.html
   GET  /static/<file>          static assets
   GET  /events                 Server-Sent Events: 'init' (history) + 'snapshot'
-  GET  /cam/<cam1|cam2>.mjpg   multipart stream (an open stream = a subscriber)
-  POST /api/stop               STOP (always available)
-  POST /api/action {action, confirm:true}   (needs --allow-motion)
+  GET  /api/cam/<cam>.jpg?v=<viewer>[&overlay=detect]  latest frame (ETag/304/204), short request
+  POST /api/stop {trigger}     STOP (always available)
+  POST /api/action {action, [pose], confirm:true}   (needs --allow-motion)
+  POST /api/run/pause {paused} toggle pause-after-cycle latch (cooperative, no --allow-motion)
   POST /api/cameras {paused}   global camera pause
+  POST /api/log {level, msg}   client-side event into the log buffer
 
 POSTs require header 'X-Monitor: 1' and a same-origin Origin/Referer (blocks
 drive-by posts). With --lan an access key (?key=) is required on every route.
@@ -16,7 +18,9 @@ drive-by posts). With --lan an access key (?key=) is required on every route.
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,13 +42,17 @@ class MonitorServer:
         self.key = secrets.token_urlsafe(12) if lan else None
         self.httpd = ThreadingHTTPServer((host, port), self._handler_cls())
         self.httpd.daemon_threads = True
+        self._clog = {"n": 0, "t": 0.0, "noted": 0.0}   # /api/log rate limiter
 
     @property
     def port(self):
         return self.httpd.server_address[1]
 
     def url(self):
-        u = f"http://{self.httpd.server_address[0]}:{self.port}/"
+        host = self.httpd.server_address[0]
+        if host in ("0.0.0.0", ""):
+            host = lan_address()   # 0.0.0.0 isn't an address to open
+        u = f"http://{host}:{self.port}/"
         return u + (f"?key={self.key}" if self.key else "")
 
     def _handler_cls(self):
@@ -133,12 +141,9 @@ class MonitorServer:
                         self._send(404, "not found")
                 elif path == "/events":
                     self._sse()
-                elif path.startswith("/cam/") and path.endswith(".mjpg"):
-                    cam = path[len("/cam/"):-len(".mjpg")]
-                    if cam not in outer.hub.cams:
-                        self._send(404, "unknown camera")
-                    else:
-                        self._mjpg(cam)
+                elif path.startswith("/api/cam/") and path.endswith(".jpg"):
+                    cam = path[len("/api/cam/"):-len(".jpg")]
+                    self._cam_jpg(cam)
                 else:
                     self._send(404, "not found")
 
@@ -150,8 +155,14 @@ class MonitorServer:
                     return
                 path = urlparse(self.path).path
                 body = self._json_body()
+                tab = (self.headers.get("X-Monitor-Tab") or "")[:6]
                 if path == "/api/stop":
-                    res = outer.hub.stop()
+                    trigger = str(body.get("trigger"))
+                    if trigger not in ("button", "Space", "Escape"):
+                        trigger = "unknown"
+                    t_recv = time.monotonic()
+                    res = outer.hub.stop(trigger=trigger, tab=tab,
+                                         ip=self.client_address[0], t_start=t_recv)
                     # ok only when the cell answered the arm's stop (else the page says so)
                     ok = not str(res.get("stop", "")).startswith("error:")
                     self._send(200 if ok else 502, json.dumps({"ok": ok, "results": res}),
@@ -167,10 +178,72 @@ class MonitorServer:
                     if not body.get("confirm"):
                         self._deny(400, "confirm:true required")
                         return
-                    self._send(200, json.dumps(outer.hub.action(str(body.get("action")))),
-                               JSON_CT)
+                    res = outer.hub.action(str(body.get("action")), tab=tab, pose=body.get("pose"))
+                    code = int(res.get("status", 200)) if not res.get("ok") else 200
+                    self._send(code, json.dumps(res), JSON_CT)
+                elif path == "/api/run/pause":
+                    res = outer.hub.set_pause_after_cycle(bool(body.get("paused")), tab=tab)
+                    if res.get("ok"):
+                        code = 200
+                    else:
+                        code = int(res.get("status", 500))
+                    self._send(code, json.dumps(res), JSON_CT)
+                elif path == "/api/log":
+                    self._client_log(body)
                 else:
                     self._send(404, "not found")
+
+            def _client_log(self, body):
+                """A page-posted event: source forced 'client', level clamped, ≤ 20/s."""
+                now = time.monotonic()
+                if now - outer._clog["t"] > 1.0:
+                    outer._clog["t"], outer._clog["n"] = now, 0
+                outer._clog["n"] += 1
+                if outer._clog["n"] > 20:
+                    if now - outer._clog["noted"] > 10.0:
+                        outer._clog["noted"] = now
+                        outer.hub.logs.add("warn", "client", "client log rate-limited")
+                    self._send(204, b"")
+                    return
+                level = str(body.get("level"))
+                if level not in ("info", "warn", "error"):
+                    level = "info"
+                msg = str(body.get("msg", ""))[:500]
+                tab = (self.headers.get("X-Monitor-Tab") or "")[:6]
+                if tab:
+                    msg = f"tab {tab}: {msg}"[:500]
+                outer.hub.logs.add(level, "client", msg)
+                self._send(200, json.dumps({"ok": True}), JSON_CT)
+
+            def _cam_jpg(self, cam):
+                """A short poll: never blocks, the ?v= viewer id leases the feed."""
+                if cam not in outer.hub.cams:
+                    self._send(404, "unknown camera")
+                    return
+                q = parse_qs(urlparse(self.path).query)
+                viewer = q.get("v", [""])[0]
+                overlay = (q.get("overlay", [""])[0] or "").strip().lower()
+                if cam == "cam2" and overlay == "detect":
+                    data, etag, age, not_mod = outer.hub.cam_poll_overlay(
+                        cam, viewer, "detect", if_none_match=self.headers.get("If-None-Match")
+                    )
+                    if not_mod:
+                        self._send(304, b"")
+                        return
+                    if data is None:
+                        self._send(204, b"")
+                        return
+                else:
+                    data, etag, age = outer.hub.cam_poll(cam, viewer)
+                    if data is None:
+                        self._send(204, b"")
+                        return
+                    if self.headers.get("If-None-Match") == etag:
+                        self._send(304, b"")
+                        return
+                self._send(200, data, "image/jpeg",
+                           {"ETag": etag,
+                            "X-Frame-Age": f"{age:.3f}" if age is not None else ""})
 
             # ----- streaming
             def _sse(self):
@@ -180,44 +253,39 @@ class MonitorServer:
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 hub = outer.hub
+                q = parse_qs(urlparse(self.path).query)
+                tab = (q.get("v", [""])[0] or "")[:6]
+                hub.client_connected(tab)
                 snap, ver = hub.snapshot
+                last_id = 0
                 try:
-                    init = {"history": hub.history, "snapshot": snap}
+                    logs = hub.logs.all()
+                    if logs:
+                        last_id = logs[-1]["id"]
+                    init = {"history": hub.history, "snapshot": snap, "logs": logs}
                     self.wfile.write(b"event: init\ndata: " +
                                      json.dumps(init).encode() + b"\n\n")
                     self.wfile.flush()
                     while True:
-                        snap, ver = hub.wait_version(ver)
+                        prev = ver
+                        snap, ver = hub.wait_version(ver, timeout=0.5)
                         if self.wfile.closed:
                             break
-                        self.wfile.write(b"event: snapshot\ndata: " +
-                                         json.dumps(snap).encode() + b"\n\n")
-                        self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
-
-            def _mjpg(self, cam):
-                self.send_response(200)
-                self.send_header("Content-Type",
-                                 "multipart/x-mixed-replace; boundary=frame")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                hub = outer.hub
-                hub.cam_subscribe(cam)
-                seq = 0
-                try:
-                    while True:
-                        data, seq = hub.cam_wait_frame(cam, seq)
-                        if data is None:
-                            continue
-                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
-                                         b"Content-Length: " + str(len(data)).encode() +
-                                         b"\r\n\r\n" + data + b"\r\n")
+                        # a ping even with no new snapshot: a closed tab is detected
+                        # within ~1 s of its last write, also when the cell is down
+                        line = (b"event: snapshot\ndata: " + json.dumps(snap).encode()
+                                if ver != prev else b": ping")
+                        self.wfile.write(line + b"\n\n")
+                        new = hub.logs.since(last_id)
+                        if new:
+                            last_id = new[-1]["id"]
+                            self.wfile.write(b"event: logs\ndata: " +
+                                             json.dumps(new).encode() + b"\n\n")
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
-                    hub.cam_unsubscribe(cam)
+                    hub.client_disconnected(tab)
 
         return Handler
 
@@ -226,3 +294,21 @@ class MonitorServer:
 
     def start_background(self):
         threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+def lan_address():
+    """This laptop's LAN IP: a UDP 'connect' picks the route's source address
+    without sending a packet; falls back to hostname, then loopback."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((os.environ.get("CELL_HOST") or "10.255.255.255", 1))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"

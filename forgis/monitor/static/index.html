@@ -20,6 +20,7 @@
   <div class="hdr">state age: <b id="age">?</b></div>
   <div id="banner" class="banner hidden">CELL UNREACHABLE</div>
   <div id="msg" class="banner hidden" role="status"></div>
+  <button id="logs-toggle">Logs <span id="logbadge" class="badge hidden">0</span></button>
   <button id="stop" class="stop">STOP <span class="kbd">Space/Esc</span></button>
 </header>
 
@@ -40,6 +41,14 @@
       out: <span class="mono" id="dout"></span></div>
     <div class="row">gripper: <span id="grip" class="mono"></span></div>
     <div class="row">motion: <span id="motion" class="mono"></span></div>
+    <div id="run-panel">
+      <h2>Run <span id="run-stale" class="badge hidden">STALE</span></h2>
+      <div id="run-status" class="mono">Run status unknown (no runner reporting)</div>
+      <div class="run-controls">
+        <button id="run-pause" disabled>Pause after cycle (not wired to any runner yet)</button>
+        <button id="run-abort" class="danger">Abort run (STOP)</button>
+      </div>
+    </div>
     <div id="motion-panel" class="hidden">
       <h2>Motion <span class="warn">Someone must be at the emergency stop</span></h2>
       <button data-act="go_home">Go home</button>
@@ -48,6 +57,16 @@
       <button data-act="freedrive_on">Freedrive on</button>
       <button data-act="freedrive_off">Freedrive off</button>
       <button data-act="recover">Recover</button>
+      <div class="pose-row">
+        <label for="pose-select">Pose:</label>
+        <select id="pose-select"></select>
+        <button id="goto-pose-btn" data-act="goto_pose">Go to pose</button>
+      </div>
+      <div id="confirm-row" class="hidden">
+        <button id="confirm-go"></button>
+        <button id="confirm-cancel">cancel</button>
+        <span id="confirm-count"></span>
+      </div>
     </div>
   </section>
 
@@ -55,16 +74,40 @@
     <h2>Cameras <button id="campause">pause cameras</button></h2>
     <div class="cams">
       <div class="cam"><h3>cam2 (wrist) <button data-cam="cam2">pause</button>
+          <label class="cam-opt"><input type="checkbox" id="cam2-overlay"> overlay</label>
           <span id="cam2age"></span></h3>
-        <img id="img-cam2" src="/cam/cam2.mjpg" alt="cam2"></div>
+        <img id="img-cam2" alt="cam2"></div>
       <div class="cam"><h3>cam1 (fixed, flipped) <button data-cam="cam1">pause</button>
           <span id="cam1age"></span></h3>
-        <img id="img-cam1" class="flip" src="/cam/cam1.mjpg" alt="cam1"></div>
+        <img id="img-cam1" class="flip" alt="cam1"></div>
     </div>
     <h2>3D</h2>
     <div id="view3d"></div>
   </section>
 </main>
+
+<div id="logdrawer" class="hidden">
+  <div id="logtoolbar">
+    <select id="loglevel">
+      <option value="all">all levels</option>
+      <option value="warn">warn+error</option>
+      <option value="error">error</option>
+    </select>
+    <select id="logsource">
+      <option value="all">all sources</option>
+      <option>cell</option><option>state</option><option>gripper</option>
+      <option>cam1</option><option>cam2</option><option>action</option>
+      <option>stop</option><option>server</option><option>client</option>
+    </select>
+    <input id="logsearch" type="text" placeholder="search logs">
+    <button id="logcopy">Copy</button>
+    <button id="logdl">Download .log</button>
+    <button id="logjump" class="hidden">jump to latest</button>
+    <span class="loghelp">Space/Esc = STOP everywhere, except in the search box:
+      Space types, Esc clears and leaves it</span>
+  </div>
+  <div id="loglist"></div>
+</div>
 <script type="module" src="/static/app.js"></script>
 </body>
 </html>
