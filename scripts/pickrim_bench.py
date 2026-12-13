@@ -18,6 +18,9 @@ when the exact angle clips a wall (pre-open widened; closing squares it up) -> c
 vs a reference taken closed at the bottom; the width can't tell with soft tips) -> lift -> lay it over a wall's rim
 (near/east/west; east/west land it in the flat-pick zone), centre 8 mm inside the rim edge, underside 5 mm over the
 rim -> open: it tips over into the bin, flipped -> photo of the landing spot, OPEN/CLOSED side up.
+--wall-model height (operator option): each gripper part vs the bin wall AT ITS HEIGHT (floor.json wall_lines; the walls
+flare 5-8 mm outward toward the rim) with --outer-reach (0.060, photos) instead of #34's floor-level box + 64 mm.
+Each survey saves survey_<time>.jpg: green pickable, red walls, orange neighbours, magenta not one block.
 --air-margin: the wall check's air round the 2F-140 parts under the rim (runner default 0.020 m; Stanley ran 0.010).
 Other modes: rim (hand-over + rim flip), pick/block/empty/plan (the older tilt-release flip; needs #37's planner).
 --auto: no Enter between moves (someone stays at the e-stop). Ctrl-C stops the arm at any time.
@@ -637,6 +640,22 @@ def _split(mask):
     return [mask]
 
 
+def _split_rec(runner, mask, w, h, tcp_pose, depth: int = 0) -> list:
+    """Split until every piece is one block's size (3+ blocks touching need more than one split)."""
+    info = _part_info(runner, mask, w, h, tcp_pose)
+    if info is None:
+        return []
+    if depth >= 4 or (info[1] <= SINGLE_MAX_MM[0] and info[2] <= SINGLE_MAX_MM[1]):
+        return [(mask, info)]
+    pieces = _split(mask)
+    if len(pieces) == 1:
+        return [(mask, info)]
+    out = []
+    for pc in pieces:
+        out += _split_rec(runner, pc, w, h, tcp_pose, depth + 1)
+    return out
+
+
 def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, pts_step: int = 3,
                  max_px: int = 15000) -> list[dict]:
     """Every <colour> block in a photo, blocks that touch split apart by block size. Each part: centre (base xy, on
@@ -654,15 +673,9 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
         if not min_px <= st[i, cv2.CC_STAT_AREA] <= max_px:
             continue
         comp = (lab == i).astype(np.uint8)
-        info = _part_info(runner, comp, w, h, tcp_pose)
-        if info is None:
-            continue
-        pieces = _split(comp) if (info[1] > SINGLE_MAX_MM[0] or info[2] > SINGLE_MAX_MM[1]) else [comp]
-        for pc in pieces:
+        pieces = _split_rec(runner, comp, w, h, tcp_pose)
+        for pc, inf in pieces:
             if pc.sum() < 0.5 * min_px:
-                continue
-            inf = info if len(pieces) == 1 else _part_info(runner, pc, w, h, tcp_pose)
-            if inf is None:
                 continue
             vs, us = np.nonzero(pc)
             parts.append({"colour": colour, "mask": pc, "c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
@@ -680,9 +693,55 @@ def others_than(own_pts, r: float = 0.008) -> np.ndarray:
     return BIN_POINTS[d > r]
 
 
+OUTER_REACH_M = 0.060  # --outer-reach: the 2F-140 outer fingers past the tips' gap (photos 54-60 mm; Yubo's model: 64)
+
+
+def height_aware_clearance(runner, x: float, y: float, z: float, opening_mm: float | None = None, quat=None, *,
+                           color: str | None = None):
+    """runner.check_bin_wall_clearance, but each gripper part (forgis.tool.TOOL_PARTS) is checked against the bin's
+    wall AT ITS HEIGHT: the floor-level box at the floor, the measured wall lines (config/floor.json wall_lines, from
+    touches ~100 mm up) higher, linearly between (the walls flare 5-8 mm outward toward the rim). The outer fingers
+    reach OUTER_REACH_M past the tips' gap; finger_pad_margin_m of air everywhere. Tilted tools: the runner's check."""
+    from forgis import tool as T
+    sb = runner.floor.source_bin
+    if quat is None:
+        return runner._orig_wall_check(x, y, z, opening_mm, quat, color=color)
+    R = rot(list(quat))
+    if math.degrees(math.acos(max(-1.0, min(1.0, -float(R[2, 2]))))) > 3.0:
+        return runner._orig_wall_check(x, y, z, opening_mm, quat, color=color)
+    tips_z = float(z) - T.FINGERTIP_BELOW_TCP_M
+    rim = float(sb.wall_top_z_m)
+    if tips_z >= rim + T.RIM_TIPS_CLEARANCE_M:
+        return True, "fingertips above bin wall top"
+    open_mm = runner.preopen_actual_mm(color) if opening_mm is None else float(opening_mm)
+    floor_z = float(runner.floor.z_at(float(x), float(y)))
+    th = math.atan2(R[1, 0], R[0, 0])
+    c, s_ = abs(math.cos(th)), abs(math.sin(th))
+    mrg = float(runner.finger_pad_margin_m)
+    parts = [(0.0, T.PINK_TIP_OUTER_M, T.PINK_DEPTH_M / 2, "pink tips"),
+             (T.PINK_FINGER_LENGTH_M - 0.004, T.PINK_TOP_OUTER_M, T.PINK_DEPTH_M / 2, "pink finger tops")]
+    for bottom, along, across, name in T.TOOL_PARTS[1:]:
+        parts.append((bottom, OUTER_REACH_M if "outer" in name else along, across, name))
+    for bottom, along, across, name in parts:
+        bz = tips_z + bottom
+        if bz >= rim + 0.005:
+            continue
+        f = min(1.0, max(0.0, (bz - floor_z) / 0.100))
+        xmin = sb.x_min + (0.102817 + 0.028473 * y - sb.x_min) * f
+        xmax = sb.x_max + (0.345673 + 0.032994 * y - sb.x_max) * f
+        ymin = sb.y_min + (0.422966 - 0.024116 * x - sb.y_min) * f
+        ymax = sb.y_max + (0.768768 - 0.028107 * x - sb.y_max) * f
+        ra, rc = open_mm / 2000.0 + along + mrg, across + mrg
+        mx, my = ra * c + rc * s_, ra * s_ + rc * c
+        if x - mx < xmin or x + mx > xmax or y - my < ymin or y + my > ymax:
+            return False, (f"{name} ({(bz - floor_z) * 1000:.0f} mm up) would reach x {x - mx:.3f}..{x + mx:.3f}, "
+                           f"y {y - my:.3f}..{y + my:.3f}; wall there x {xmin:.3f}..{xmax:.3f}, y {ymin:.3f}..{ymax:.3f}")
+    return True, "clear of the walls at every part's height"
+
+
 def fingers_clear(x: float, y: float, th: float, open_mm: float, obstacles) -> bool:
-    """The two open fingertips' footprints (each ~11 mm along the closing axis beyond the opening, 20 mm pink depth
-    across, +3 mm) hold no other block: the fingers come down to 2.5 mm over the floor, below a neighbour's top."""
+    """The two open fingertips' footprints (each ~5 mm thick past the opening, 20 mm pink depth across, +3 mm of air)
+    hold no other block: the fingers come down to 2.5 mm over the floor, below a neighbour's top."""
     if obstacles is None or len(obstacles) == 0:
         return True
     u = np.array([math.cos(th), math.sin(th)])
@@ -690,8 +749,10 @@ def fingers_clear(x: float, y: float, th: float, open_mm: float, obstacles) -> b
     rel = np.asarray(obstacles) - np.array([x, y])
     a, b = rel @ u, rel @ v
     for sgn in (1.0, -1.0):
-        ac = sgn * (open_mm / 2000.0 + 0.0035)
-        if int(((np.abs(a - ac) <= 0.0085) & (np.abs(b) <= 0.013)).sum()) >= 3:
+        # a pink tip is ~5 mm thick just outside the opening (PINK_TIP_OUTER_M) and ~20 mm deep: its footprint
+        # 2.5 mm +- 5.5 mm (5 mm + 3 mm air) past the opening's edge, +-13 mm across
+        ac = sgn * (open_mm / 2000.0 + 0.0025)
+        if int(((np.abs(a - ac) <= 0.0055) & (np.abs(b) <= 0.013)).sum()) >= 3:
             return False
     return True
 
@@ -750,15 +811,35 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         ev = evaluate_part(runner, p, p["colour"], w3, yaw, others_than(p["pts"]))
         if ev is None:
             p["why"] = "blocked"
-            print(f"   {tag}: no grip clears the walls and neighbours")
+            by = "neighbours" if evaluate_part(runner, p, p["colour"], w3, yaw, None) is not None else "walls"
+            p["by"] = by
+            print(f"   {tag}: not pickable - no grip clears the {by}")
             continue
         p["why"] = ""
         cands.append((ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
         print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)")
+    cands.sort(key=lambda c: (c[0], c[1]))
+    annotate_survey(ref_jpeg, parts, cands[0][2] if cands else None)
     if not cands:
         return None, parts
-    cands.sort(key=lambda c: (c[0], c[1]))
     return cands[0][2], parts
+
+
+def annotate_survey(jpeg: bytes, parts: list[dict], chosen) -> None:
+    """survey_<time>.jpg: each part outlined - green pickable (thick: the chosen one), red walls, orange neighbours,
+    magenta not one block's size; small yellow dots: what counts as other blocks (obstacles)."""
+    try:
+        import cv2
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        for p in parts:
+            col = {"": (0, 220, 0), "merged": (255, 0, 255), "outside": (128, 128, 128)}.get(
+                p.get("why", ""), (0, 0, 255) if p.get("by") == "walls" else (0, 165, 255))
+            cnts = cv2.findContours(p["mask"], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            cv2.drawContours(img, cnts, -1, col, 5 if p is chosen else 2)
+        OUT.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(OUT / f"survey_{time.strftime('%H%M%S')}.jpg"), img)
+    except Exception as e:
+        print(f"   (no survey picture: {e})")
 
 
 def hover_over(cell, runner, stop, xy, colour: str) -> None:
@@ -1041,7 +1122,12 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
             # block-sized only: the bin's shaded walls pass the black mask as huge regions (seen 02:39), and the
             # far wall's shade leaves blue speckle; a block is ~1.5-3k px from check_pose, touching ones <~15k
             if 250 <= st[i, cv2.CC_STAT_AREA] <= 15000:
-                blk[lab == i] = 1
+                comp = (lab == i).astype(np.uint8)
+                inf = _part_info(runner, comp, w, h, tcp_pose)
+                # block-shaped: >= ~2 cm across. A block's own shadow passes the black mask as a thin strip right
+                # where its fingers go (false 'neighbour'), and wall shading as slivers.
+                if inf is not None and inf[2] >= 18.0 and inf[1] >= 25.0:
+                    blk[comp > 0] = 1
     vs, us = np.nonzero(blk[::4, ::4])
     pts = []
     for u, v in zip(us * 4, vs * 4):
@@ -1139,13 +1225,11 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
         th = math.atan2(d[1], d[0]) + math.pi / 2  # closing axis across the drag: the claw's narrow side leads
         q = vertical_quat_tool_x(th)
         press = None
-        for sft in np.arange(0.0, 0.031, 0.003):
-            pt = b["c"] + d * sft
-            on_block = float(np.min(np.hypot(*(own - pt).T))) < 0.004
+        # on the block (its own floor points), nearest its centre first; the closed claw must clear the walls there
+        for pt in sorted(own[::4], key=lambda t: math.dist(t, b["c"])):
             z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
-            ok, _ = runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)
-            if on_block and ok:
-                press = pt
+            if runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]:
+                press = np.asarray(pt, float)
                 break
         if press is None:
             continue
@@ -1638,6 +1722,10 @@ def main() -> int:
     ap.add_argument("--reconnect-s", type=float, default=180.0,
                     help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
     ap.add_argument("--nudges", type=int, default=3, help="press-and-drag nudges toward the middle when nothing is pickable")
+    ap.add_argument("--wall-model", choices=("runner", "height"), default="runner",
+                    help="runner: #34's check (Yubo's, floor-level bin box at every height); height: each gripper part "
+                         "vs the bin's measured wall at its height + --outer-reach (operator option)")
+    ap.add_argument("--outer-reach", type=float, default=0.060, help="height model: outer fingers past the tips' gap, m")
     ap.add_argument("--air-margin", type=float, default=None,
                     help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
                          "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
@@ -1659,6 +1747,13 @@ def main() -> int:
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
     if args.grasp_lower is not None:
         GRASP_LOWER_M = float(args.grasp_lower)
+    if args.wall_model == "height":
+        global OUTER_REACH_M
+        OUTER_REACH_M = float(args.outer_reach)
+        runner._orig_wall_check = runner.check_bin_wall_clearance
+        runner.check_bin_wall_clearance = lambda *a, **k: height_aware_clearance(runner, *a, **k)
+        print(f"wall model: height-aware (bin wall at each part's height, outer fingers {OUTER_REACH_M * 1000:.0f} mm) "
+              "- operator option")
     if args.air_margin is not None:
         print(f"wall check air margin {runner.finger_pad_margin_m * 1000:.0f} -> {args.air_margin * 1000:.0f} mm (operator)")
         runner.finger_pad_margin_m = float(args.air_margin)
