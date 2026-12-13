@@ -1,7 +1,8 @@
 """STOP and the (allow_motion-gated) motion actions.
 
-stop(): the FIRST statement calls control_cell.stop() — no lock, no queue, no
-waiting on anything — then servo_stop()/gripper_stop() best effort. Motion
+stop(): touches STOP_LATCH (a local file), then calls control_cell.stop() — no
+lock, no queue, no waiting on anything — then servo_stop()/gripper_stop() best
+effort. Motion
 actions run in a worker thread; the busy lock covers only the flag, never a
 motion call.
 """
@@ -60,6 +61,11 @@ STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis"
 
 def stop(control_cell) -> dict:
     results = {}
+    try:  # a local file, before the stop: a bench between two moves sees it before it can send the next one
+        STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
+        STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
+    except OSError as e:
+        results["latch"] = f"error: {e}"
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001
@@ -71,11 +77,6 @@ def stop(control_cell) -> dict:
             results[key] = getattr(control_cell, name)()
         except Exception as e:  # noqa: BLE001 - servo may not be active; fine
             results[key] = f"error: {e}"
-    try:
-        STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
-        STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
-    except OSError as e:
-        results["latch"] = f"error: {e}"
     return results
 
 
