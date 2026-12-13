@@ -611,8 +611,28 @@ def rim_yaw(cell, wall_theta: float) -> float:
     return best
 
 
+def _bin_walls():
+    """config/floor.json source_bin (scripts/touch_off.py rim): wall_lines = each wall's inner face at FLOOR level
+    (the touches ~100 mm up moved down the draft: line = touch face + slope_in), draft_deg, depth_m."""
+    sb = json.loads((WT / "config" / "floor.json").read_text())["source_bin"]
+    return ({k: (float(v[0]), float(v[1])) for k, v in sb["wall_lines"].items()},
+            math.tan(math.radians(float(sb.get("draft_deg", 5.0)))), float(sb.get("depth_m", 0.117)))
+
+
+WALL_LINES, DRAFT_TAN, BIN_DEPTH_M = _bin_walls()
+
+
+def wall_at(wall: str, s: float, h: float) -> float:
+    """The wall's inner face at h (m) above the floor: x (x_min / x_max walls, s = y) or y (y_min / y_max, s = x).
+    The walls lean outward (draft): the rim's inner edge (h = depth) lies ~10 mm outside the floor-level line. Checked
+    on the cell 2026-12-13: cam2 put the west rim's inner edge at x 0.0959 at y 0.512; this gives 0.0961. (The lines
+    used to be typed in here and taken as the RIM edge: 10 mm inside it, and the bin had since moved 1 cm west.)"""
+    a, b = WALL_LINES[wall]
+    return a + b * s + (-1.0 if wall in ("x_min", "y_min") else 1.0) * h * DRAFT_TAN
+
+
 def rim_edge_y(x: float) -> float:
-    return 0.422966 - 0.024116 * x - 0.0015
+    return wall_at("y_min", x, BIN_DEPTH_M)
 
 
 RIM_WALL = "near"  # --rim-wall: near (y_min, closest to the robot), east (x_max) or west (x_min)
@@ -620,22 +640,21 @@ RIM_WALL = "near"  # --rim-wall: near (y_min, closest to the robot), east (x_max
 
 def rim_spot(inside: float, wall: str | None = None, along: float | None = None) -> tuple[np.ndarray, float, np.ndarray]:
     """(block centre xy over the rim, the wall's direction angle, unit vector into the bin) for the middle of a wall.
-    Walls from floor.json wall_lines (inner faces at touch height; +1.5 mm for the draft up to the rim):
-    y_min: y = 0.422966 - 0.024116 x; x_min: x = 0.102817 + 0.028473 y; x_max: x = 0.345673 + 0.032994 y.
+    Walls from floor.json wall_lines (floor level) + the draft up to the rim: wall_at(..., BIN_DEPTH_M).
     East/west flips land the block with its long side along x, inside the y-closing pick zone (x 0.17-0.31,
     y 0.54-0.64); the near wall lands it at y ~0.49, outside it."""
     wall = wall or RIM_WALL
     if wall == "near":
         x = 0.24 if along is None else float(along)
         edge = np.array([x, rim_edge_y(x)])
-        return edge + [0.0, inside], math.atan(-0.024116), np.array([0.0, 1.0])
+        return edge + [0.0, inside], math.atan(WALL_LINES["y_min"][1]), np.array([0.0, 1.0])
     y = 0.59 if along is None else float(along)  # middle of the 33 cm side walls
     if wall == "east":
-        edge = np.array([0.345673 + 0.032994 * y + 0.0015, y])
-        return edge - [inside, 0.0], math.atan2(1.0, 0.032994), np.array([-1.0, 0.0])
+        edge = np.array([wall_at("x_max", y, BIN_DEPTH_M), y])
+        return edge - [inside, 0.0], math.atan2(1.0, WALL_LINES["x_max"][1]), np.array([-1.0, 0.0])
     if wall == "west":
-        edge = np.array([0.102817 + 0.028473 * y - 0.0015, y])
-        return edge + [inside, 0.0], math.atan2(1.0, 0.028473), np.array([1.0, 0.0])
+        edge = np.array([wall_at("x_min", y, BIN_DEPTH_M), y])
+        return edge + [inside, 0.0], math.atan2(1.0, WALL_LINES["x_min"][1]), np.array([1.0, 0.0])
     raise ValueError(wall)
 
 
@@ -1103,8 +1122,8 @@ OUTER_REACH_M = 0.045  # --outer-reach: the widest part past the tips' gap. Stan
 def height_aware_clearance(runner, x: float, y: float, z: float, opening_mm: float | None = None, quat=None, *,
                            color: str | None = None):
     """runner.check_bin_wall_clearance, but each gripper part (forgis.tool.TOOL_PARTS) is checked against the bin's
-    wall AT ITS HEIGHT: the floor-level box at the floor, the measured wall lines (config/floor.json wall_lines, from
-    touches ~100 mm up) higher, linearly between (the walls flare 5-8 mm outward toward the rim). The outer fingers
+    wall AT ITS HEIGHT: the floor-level box at the floor, the wall 100 mm up (floor.json wall_lines, floor level, +
+    the draft: wall_at) higher, linearly between. The outer fingers
     reach OUTER_REACH_M past the tips' gap; finger_pad_margin_m of air everywhere. Tilted tools: the runner's check."""
     from forgis import tool as T
     sb = runner.floor.source_bin
@@ -1131,10 +1150,10 @@ def height_aware_clearance(runner, x: float, y: float, z: float, opening_mm: flo
         if bz >= rim + 0.005:
             continue
         f = min(1.0, max(0.0, (bz - floor_z) / 0.100))
-        xmin = sb.x_min + (0.102817 + 0.028473 * y - sb.x_min) * f
-        xmax = sb.x_max + (0.345673 + 0.032994 * y - sb.x_max) * f
-        ymin = sb.y_min + (0.422966 - 0.024116 * x - sb.y_min) * f
-        ymax = sb.y_max + (0.768768 - 0.028107 * x - sb.y_max) * f
+        xmin = sb.x_min + (wall_at("x_min", y, 0.100) - sb.x_min) * f  # the wall 100 mm up (floor-level line + draft)
+        xmax = sb.x_max + (wall_at("x_max", y, 0.100) - sb.x_max) * f
+        ymin = sb.y_min + (wall_at("y_min", x, 0.100) - sb.y_min) * f
+        ymax = sb.y_max + (wall_at("y_max", x, 0.100) - sb.y_max) * f
         ra, rc = open_mm / 2000.0 + along + mrg, across + mrg
         mx, my = ra * c + rc * s_, ra * s_ + rc * c
         if x - mx < xmin or x + mx > xmax or y - my < ymin or y + my > ymax:
@@ -1907,7 +1926,7 @@ def empty_reference(cell, runner, stop) -> bytes:
     return jpeg
 
 
-NEAR_WALL_THETA = math.atan(-0.024116)  # the near wall's direction (floor.json wall_lines y_min)
+NEAR_WALL_THETA = math.atan(WALL_LINES["y_min"][1])  # the near wall's direction (floor.json wall_lines y_min)
 NEAR_WALL_IN = np.array([-math.sin(NEAR_WALL_THETA), math.cos(NEAR_WALL_THETA)])  # its normal into the bin (~ +y)
 
 
@@ -1922,7 +1941,7 @@ def knock_off(cell, runner, stop, side: int, tips_above_rim: float) -> None:
     tool_x = side * n                          # stuck finger (side * tool_x) -> +n, into the bin
     q = vertical_quat_tool_x(math.atan2(tool_x[1], tool_x[0]))
     x_mid = 0.24
-    wall = np.array([x_mid, 0.422966 - 0.024116 * x_mid])   # the wall's inner face, rim height
+    wall = np.array([x_mid, wall_at("y_min", x_mid, BIN_DEPTH_M)])   # the wall's inner face, rim height
     start = wall - n * 0.01                    # block ~ TCP + 5 cm along n -> 4 cm inside the wall
     end = start - n * 0.07
     rim = float(runner.floor.source_bin.wall_top_z_m)
@@ -2638,14 +2657,17 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         return False
     wall, along = choice
     LAST_WALL, LAST_ALONG = wall, along
-    (bx, by), wall_theta, _ = rim_spot(args.rim_inside, wall, along)
+    # the WTN 4 is smaller across the wall than the RS PRO (40.8 vs 46.5 mm): at the RS PRO's 8 mm it lay 12 mm on
+    # the rim instead of 15 and fell straight in, unflipped (Yubo 06:37). Its own setting puts it further out.
+    rim_in = float(getattr(args, "rim_inside_beige", 0.003)) if colour == "beige" else float(args.rim_inside)
+    (bx, by), wall_theta, _ = rim_spot(rim_in, wall, along)
     theta = rim_yaw(cell, wall_theta)
     q = vertical_quat_tool_x(theta)
     rim_z = float(runner.floor.source_bin.wall_top_z_m)
     tcp_release = rim_z + args.rim_above + tcp_over_underside
     print(f"   held with the TCP {tcp_over_underside * 1000:.1f} mm above the block's underside -> release TCP z "
           f"{tcp_release:.4f} (underside {args.rim_above * 1000:.0f} mm over the rim), block centre "
-          f"({bx:.4f}, {by:.4f}), {args.rim_inside * 1000:.0f} mm inside the {wall} wall's rim edge")
+          f"({bx:.4f}, {by:.4f}), {rim_in * 1000:.0f} mm inside the {wall} wall's rim edge")
     for label, xyz, mono, spd in (("R1) high above the rim spot, claw along the wall", [bx, by, 0.30], None, None),
                                   ("R2) down to 3 cm above the release height", [bx, by, tcp_release + 0.03], "down", None),
                                   ("R3) slowly down to the release height", [bx, by, tcp_release], "down", 0.01)):
@@ -2700,6 +2722,8 @@ def main() -> int:
                     help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
     ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
     ap.add_argument("--rim-above", type=float, default=0.005, help="rim mode: block underside this far above the rim, m")
+    ap.add_argument("--rim-inside-beige", type=float, default=0.003, help="rim flips of a beige (WTN 4, smaller): its "
+                    "centre this far inside the rim edge, m (8 mm, the RS PRO's, left it falling in unflipped)")
     ap.add_argument("--colour", default="blue", help="pick mode: the colour to pick from the bin")
     ap.add_argument("--tilt", type=float, default=90.0)
     ap.add_argument("--push-height", type=float, default=0.04, help="fingertips above the pad while pushing, m")
