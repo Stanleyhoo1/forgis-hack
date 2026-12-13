@@ -91,6 +91,16 @@ def test_a_drag_across_the_zone_corner_counts():
     assert not pb.cam1_crosses(r, (0.20, SB.y_min + 0.11), (0.33, SB.y_min + 0.20))
 
 
+def test_crossing_catches_a_corner_clip_between_samples():
+    r, _ = runner()
+    c = (pb.CAM1_X_MIN_M, SB.y_min + pb.CAM1_WALL_M)
+    a, b = (c[0] - 0.05, c[1] - 0.0499), (c[0] + 0.0511, c[1] + 0.05)
+    assert pb.cam1_zone(r, c[0] + 0.0005, c[1] - 0.0004)
+    assert pb.cam1_crosses(r, a, b)
+    assert pb.cam1_crosses(r, b, a)
+    assert not pb.cam1_crosses(r, (c[0] - 0.05, c[1] - 0.049), (c[0] + 0.05, c[1] + 0.05))
+
+
 def test_nudges_never_drag_into_the_zone(monkeypatch):
     monkeypatch.setattr(pb, "evaluate_part", lambda *a, **k: ("long", 60.0, None))
     r, _ = runner()
@@ -140,3 +150,45 @@ def test_no_knock_off_while_the_keep_out_is_on(monkeypatch):
     monkeypatch.setattr(pb, "CAM1_WALL_M", 0.0)
     pb.release_check(cell, None, None, b"")
     assert len(knocks) == 2
+
+
+def _hover_runner(monkeypatch, seen):
+    r, _ = runner()
+    r.calib = SimpleNamespace(tcp_T_camera=np.eye(4))
+    r.inspect_height_m = 0.14
+    r.preopen_actual_mm = lambda c: 60.0
+    monkeypatch.setattr(pb, "open_gripper_mm", lambda *a: None)
+    monkeypatch.setattr(pb, "move_l", lambda runner, xyz, *a, **k: seen.append(list(xyz)))
+    monkeypatch.setattr(pb.time, "sleep", lambda s: None)
+    return r
+
+
+def test_lowered_close_up_does_not_cut_through_the_zone(monkeypatch):
+    seen = []
+    r = _hover_runner(monkeypatch, seen)
+    start = [0.16, SB.y_min + 0.03, FLOOR_Z + 0.07]  # a low shot just outside the zone (x < 0.17)
+    cell = SimpleNamespace(state=lambda: {"tcp_pose": start + [1, 0, 0, 0]})
+    dz = pb.hover_over(cell, r, None, (0.20, SB.y_min + 0.03), "blue", dz=-0.07)
+    safe = SB.wall_top_z_m + 0.02 + 0.032
+    path = [start] + seen
+    for a, b in zip(path, path[1:]):
+        for t in np.linspace(0, 1, 50):
+            x, y, z = (np.array(a) + t * (np.array(b) - np.array(a))).tolist()
+            assert not (pb.cam1_zone(r, x, y) and z < safe - 1e-9), (a, b)
+    assert seen[-1][2] - FLOOR_Z - 0.14 == pytest.approx(dz) and dz > -0.07
+
+
+def test_lowered_close_up_outside_the_zone_goes_straight(monkeypatch):
+    seen = []
+    r = _hover_runner(monkeypatch, seen)
+    cell = SimpleNamespace(state=lambda: {"tcp_pose": [0.24, 0.60, 0.20, 1, 0, 0, 0]})
+    assert pb.hover_over(cell, r, None, (0.25, 0.60), "blue", dz=-0.07) == pytest.approx(-0.07)
+    assert seen == [[0.25, 0.60, FLOOR_Z + 0.07]]
+
+
+@pytest.mark.parametrize("argv", [["--cam1-wall", "-0.01"], ["--cam1-wall", "nan"], ["--cam1-wall", "inf"], ["--mode", "pick"], ["--mode", "block"],
+                                  ["--mode", "empty"]])
+def test_refused_before_connecting(monkeypatch, argv):
+    monkeypatch.setattr(pb.sys, "argv", ["pickrim_bench.py", *argv])
+    monkeypatch.delenv("CELL_HOST", raising=False)
+    assert pb.main() == 1
