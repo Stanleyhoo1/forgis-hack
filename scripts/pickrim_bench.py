@@ -1135,6 +1135,7 @@ OUTER_REACH_M = 0.045  # --outer-reach: the widest part past the tips' gap. Stan
 CAM1_WALL_M = 0.07
 CAM1_X_MIN_M = 0.17
 CAM1_LEFT = 0  # blocks the last survey skipped for it
+CAM1_HOVER = False  # set by hover_over: inspection hovers are exempt (they clear cam1's real stack; raising gains nothing)
 
 
 def cam1_zone(runner, x: float, y: float) -> bool:
@@ -1167,7 +1168,7 @@ def add_cam1_keep_out(runner) -> None:
     inner = runner.check_bin_wall_clearance
 
     def check(x, y, z, *a, **k):
-        why = cam1_refusal(runner, x, y, z)
+        why = None if CAM1_HOVER else cam1_refusal(runner, x, y, z)
         return (False, why) if why else inner(x, y, z, *a, **k)
 
     runner.check_bin_wall_clearance = check
@@ -1416,14 +1417,19 @@ def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> None:
     hz = fz + runner.inspect_height_m + dz
     # cam2 is 5.4 cm off the claw: over a block near a wall the claw sits nearer that wall, its tips below the rim at
     # the usual height (live 03:5x: refused). Rise until it clears (as #34's survey does); else skip this block.
-    while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
-        hz += 0.01
-        if hz > fz + runner.inspect_height_m + 0.10:
-            raise RuntimeError("no hover height over this block clears the walls")
-    if hz > fz + runner.inspect_height_m + 1e-6:
-        print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
-    open_gripper_mm(runner, pre, stop)
-    move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
+    global CAM1_HOVER
+    CAM1_HOVER = True
+    try:
+        while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
+            hz += 0.01
+            if hz > fz + runner.inspect_height_m + 0.10:
+                raise RuntimeError("no hover height over this block clears the walls")
+        if hz > fz + runner.inspect_height_m + 1e-6:
+            print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
+        open_gripper_mm(runner, pre, stop)
+        move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
+    finally:
+        CAM1_HOVER = False
     time.sleep(0.5)
     runner._target_xyz = [x, y, fz]
 

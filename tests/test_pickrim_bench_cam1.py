@@ -54,6 +54,26 @@ def test_outside_the_zone_the_wall_check_decides(x, y, z):
     assert calls == [(x, y, z)]
 
 
+def test_hovers_are_exempt(monkeypatch):
+    r, _ = runner()
+    monkeypatch.setattr(pb, "CAM1_HOVER", True)
+    assert r.check_bin_wall_clearance(0.25, SB.y_min + 0.01, 0.12) == (True, "inner")
+
+
+def test_hover_over_is_not_raised_by_the_keep_out(monkeypatch):
+    seen = []
+    r, _ = runner()
+    r.calib = SimpleNamespace(tcp_T_camera=np.eye(4))
+    r.inspect_height_m = 0.14
+    r.preopen_actual_mm = lambda c: 60.0
+    monkeypatch.setattr(pb, "open_gripper_mm", lambda *a: None)
+    monkeypatch.setattr(pb, "move_l", lambda runner, xyz, *a, **k: seen.append((xyz, pb.CAM1_HOVER)))
+    monkeypatch.setattr(pb.time, "sleep", lambda s: None)
+    pb.hover_over(None, r, None, (0.25, SB.y_min + 0.03), "blue")
+    assert seen == [([0.25, SB.y_min + 0.03, FLOOR_Z + 0.14], True)]
+    assert pb.CAM1_HOVER is False
+
+
 def test_cam1_wall_0_turns_it_off(monkeypatch):
     monkeypatch.setattr(pb, "CAM1_WALL_M", 0.0)
     r, _ = runner()
