@@ -1798,10 +1798,19 @@ def tip_windows(jpeg: bytes) -> list[tuple[int, int, int, int]]:
     return wins
 
 
+JAWS_BLUE_MIN_S = 90  # the jaws check's blue: saturation at least this (main's colour_masks: 55)
+
+
 def _block_colour_mask(img):
+    """Block-coloured pixels for the jaws check. Blue needs S >= JAWS_BLUE_MIN_S: the grey bin's shaded floor is a
+    bluish grey (H ~113) whose saturation drifts with cam2's exposure (S 45 -> 66, V 97 -> 109 between a cycle's
+    reference and its check), so it crossed main's S >= 55 and gave a false STUCK (staged run 3, 12-13: 2942 px
+    in the left window, and a uniform floor 'turns with the gripper' too). Held blue blocks: 90-96 % of their
+    pixels at S >= 90 (5 live photos, 12-13)."""
     import cv2
     m = _main_defect().colour_masks(img)
-    mk = (m["blue"] | (m["black"] & ~m["blue"]) | m["beige"]).astype(np.uint8)
+    sat = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 1] >= JAWS_BLUE_MIN_S
+    mk = ((m["blue"] & sat) | (m["black"] & ~m["blue"]) | m["beige"]).astype(np.uint8)
     return cv2.morphologyEx(mk, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
 
 
