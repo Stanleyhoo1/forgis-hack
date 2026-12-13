@@ -1715,15 +1715,27 @@ class BlockDetection:
 
 
 DEFAULT_MAX_BLOCK_AREA_PX_1024X768: float = 12000.0
+DEFAULT_MIN_BLOCK_AREA_FRAC: float = 0.00042  # ~330 px @ 1024x768; keeps survey WTN 4 beige (~419 px) & corner black (~810 px)
 MAX_BLOB_ASPECT: float = 2.2           # reject elongated bin-wall shadows (real blocks are <= 1.3:1)
-MIN_BLOB_SOLIDITY_SOLID: float = 0.78  # blue/black RS PRO (real 0.80..0.89); rejects L-shaped merged pairs
+MIN_BLOB_SOLIDITY_SOLID: float = 0.75  # blue/black RS PRO (open-face survey >= 0.755); still rejects L-shaped merged pairs (0.743)
 MIN_BLOB_SOLIDITY_BEIGE: float = 0.45  # beige WTN 4 open/glared face (real 0.53..0.81)
+BLUE_MIN_SAT: int = 130                # real blue RS PRO S_med=181..225; rejects cool-grey bin walls (S=45..65) & blue wall glare (S<=124)
 BLACK_SHADOW_MAX_P20_V: float = 52.0   # real black blocks have dark core p20(V) <= 39; soft floor shadows > 52
 BLACK_MIN_EDGE_GRAD: float = 55.0      # real black blocks have crisp edges (80..93); soft/external shadows < 40
 BLACK_MIN_RING_CONTRAST_V: float = 35.0  # real black blocks contrast >= 51 V vs surrounding ring; shaded walls < 35
 BLACK_SMOOTH_SHADOW_P20_V: float = 40.0  # shaded side walls with p20(V) > 40 lack internal plastic texture
 BLACK_SMOOTH_MIN_INTERIOR_GRAD: float = 14.0  # real closed black blocks have interior grad >= 17; flat shaded walls <= 11
 BLACK_SOBEL_CANONICAL_WIDTH_PX: float = 1024.0  # normalize Sobel edge/interior grad to 1024-px cam2 width across 640/1024/2048 (#162)
+BLACK_PEEL_MIN_PARENT_AREA_PX_1024X768: float = 1500.0  # min rejected internal black contour area to trigger shaded-wall peel
+BLACK_PEEL_PARENT_MIN_P75_V: float = 46.0  # parent must contain shaded grey wall pixels (V>=46); never peels uniform dark blobs
+BLACK_PEEL_MAX_CHILD_AREA_RATIO: float = 0.65  # peeled block core must shed >= 35% shaded-wall collar from parent
+BLACK_PEEL_MID_V_MAX: int = 48         # stage-1 wall peel strips V=49..68 bin wall under full primary black quality gates
+BLACK_PEEL_DEEP_V_MAX: int = 34        # stage-2 deep peel rescues jet-black blocks abutting V=41..48 shaded near-walls
+BLACK_PEEL_DEEP_MAX_P20_V: float = 24.0  # jet-black blocks p20(V)=11..22; rejects blurred shadows (28) & wall pockets (>=29)
+BLACK_PEEL_DEEP_MIN_EDGE_GRAD: float = 28.0  # jet-black against V~42 wall has eG=30.5..51.5; flat/blurred shadows <= 24
+BLACK_PEEL_DEEP_MIN_RING_CONTRAST_V: float = 20.0  # jet-black against V~42 wall has ring_dV=23..38; wall pockets <= 18
+BLACK_PEEL_DEEP_MIN_AREA_FRAC: float = 0.00075  # ~590 px @ 1024x768; keeps RS PRO blocks (>=1100 px), rejects small bin cutouts (~394 px)
+BLACK_PEEL_DEDUP_PX_1024: float = 20.0  # centroid dedup radius (px @ 1024 width) between primary and peeled black detections
 PREOPEN_VERIFY_TOL_MM: float = 3.0     # max allowed shortfall (mm) between commanded pre-open and live gripper width
 EXCLUDED_TARGET_RADIUS_M: float = 0.025  # skip targets within 25 mm XY of a wall_clearance / descent_contact failure (#162)
 MAX_SINGLE_BLOCK_LONG_M: float = 0.075  # 60 mm RS PRO (real max 66.2 mm); rejects merged multi-block clusters
@@ -1747,7 +1759,7 @@ RELEASE_XY_OFFSETS_M: tuple[tuple[float, float], ...] = KIT_RELEASE_XY_OFFSETS_M
 def detect_blocks(
     bgr: np.ndarray,
     roi: tuple[float, float, float, float] = (0.16, 0.08, 0.84, 0.60),
-    min_area_frac: float = 0.0012,
+    min_area_frac: float = DEFAULT_MIN_BLOCK_AREA_FRAC,
     max_area_frac: float = 0.09,
     calib: FisheyeCalibration | None = None,
     empty_bin_bgr: np.ndarray | None = None,
@@ -1759,12 +1771,16 @@ def detect_blocks(
 
     Default ROI excludes the bottom 40% of cam2 (y <= 0.60) where the dark Robotiq 2F-140 fingers sit while
     avoiding clipping centred hover blocks. Rejects bin-wall shadows (aspect > 2.2, left/right/top ROI-edge
-    blobs, soft low-contrast bluish-grey floor shadows with p20(V) > 52), excludes strong saturated blue
-    (S >= 110) from the black mask so dark shadowed blue sides never read as black without eroding cool-LED
-    black blocks (#155/#156), uses a tight 3x3 CLOSE after 5x5 OPEN for blue/black so adjacent blocks < 6 mm
-    apart never bridge (retaining 5x5 CLOSE-before-OPEN for thin-walled beige WTN 4), and enforces contour
-    solidity so merged multi-block clusters are rejected. When `target_color` is set, strictly evaluates only
-    that colour's mask so crowded hover re-detection never snaps to a different-colour neighbour.
+    blobs, soft low-contrast bluish-grey floor shadows with p20(V) > 52), requires saturated blue (S >= 130)
+    so cool-grey bin walls (S=45..65) and blue wall reflections (S<=124) never bridge onto wall-adjacent blue
+    blocks, excludes strong saturated blue (S >= 110) from the black mask so dark shadowed blue sides never
+    read as black without eroding cool-LED black blocks (#155/#156), runs a 2-stage black wall-peel sub-pass
+    (V <= 48 under full black quality gates, plus V <= 34 for jet-black cores abutting V=41..48 shaded walls)
+    exclusively inside rejected internal shaded-wall contours so swallowed black blocks are recovered cleanly,
+    uses resolution-scaled OPEN then tight CLOSE for blue/black (retaining CLOSE-before-OPEN for thin-walled
+    beige WTN 4), and enforces contour solidity so merged multi-block clusters are rejected. When
+    `target_color` is set, strictly evaluates only that colour's mask so crowded hover re-detection never
+    snaps to a different-colour neighbour.
     """
     if bgr is None or bgr.size == 0:
         return []
@@ -1786,12 +1802,13 @@ def detect_blocks(
         diff = np.mean(np.abs(crop.astype(np.float32) - bg_crop.astype(np.float32)), axis=2)
         fg_mask = diff >= bg_diff_thresh
 
-    # Strong saturated blue (S >= 110; real blue S_med=181..212) excluded from black so shadowed blue sides
+    # Strong saturated blue (S >= 110; real blue S_med=181..225) excluded from black so shadowed blue sides
     # never register as black while preserving cool-LED black pixels (S=55..106) (#155/#156).
     strong_blue = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 35) & ~glare & fg_mask
+    black_base = (cs <= 120) & ~strong_blue & ~glare & fg_mask
     masks = {
-        "blue": ((ch >= 92) & (ch <= 138) & (cs >= 55) & (cv_ >= 35) & ~glare & fg_mask),
-        "black": ((cv_ <= 68) & (cs <= 120) & ~strong_blue & ~glare & fg_mask),
+        "blue": ((ch >= 92) & (ch <= 138) & (cs >= BLUE_MIN_SAT) & (cv_ >= 35) & ~glare & fg_mask),
+        "black": ((cv_ <= 68) & black_base),
         "beige": ((ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 90) & (cv_ <= 250) & ~glare & fg_mask),
     }
     norm_target = _normalize_held_color(target_color)
@@ -1799,110 +1816,215 @@ def detect_blocks(
         masks = {norm_target: masks[norm_target]}
 
     total_px = float(w * h)
+    area_scale = total_px / (1024.0 * 768.0)
     min_area = max(30.0, min_area_frac * total_px)
     if max_area_px is None:
-        cap_px = DEFAULT_MAX_BLOCK_AREA_PX_1024X768 * (total_px / (1024.0 * 768.0))
+        cap_px = DEFAULT_MAX_BLOCK_AREA_PX_1024X768 * area_scale
     else:
         cap_px = float(max_area_px)
     max_area = min(max_area_frac * total_px, cap_px)
-    kernel5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    kernel3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    kernel9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
+    def _scaled_odd_kernel(base_k_1024: int, min_k: int = 3) -> np.ndarray:
+        raw = base_k_1024 * (float(w) / BLACK_SOBEL_CANONICAL_WIDTH_PX)
+        k = max(min_k, 2 * int(round((raw - 1.0) / 2.0)) + 1)
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+    kernel_beige = _scaled_odd_kernel(5, min_k=5)
+    kernel_blue_open = _scaled_odd_kernel(5, min_k=3)
+    kernel_blk_open = _scaled_odd_kernel(3, min_k=3)
+    kernel_close3 = _scaled_odd_kernel(3, min_k=3)
+    kernel5_can = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel3_can = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    kernel9_can = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
     crop_grad: np.ndarray | None = None
+    cv_can: np.ndarray | None = None
     detections: list[BlockDetection] = []
+
+    def _ensure_black_maps() -> None:
+        nonlocal crop_grad, cv_can
+        if crop_grad is not None:
+            return
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        # Resolution-invariant Sobel edge/interior gradient & ring contrast (Yubo #162): normalize crop to
+        # 1024-px cam2 width so gradient & ring thresholds behave consistently across 640/1024/2048.
+        sobel_scale = BLACK_SOBEL_CANONICAL_WIDTH_PX / float(w)
+        if abs(sobel_scale - 1.0) > 0.02:
+            can_w = max(8, int(round(crop_w * sobel_scale)))
+            can_h = max(8, int(round(crop_h * sobel_scale)))
+            interp = cv2.INTER_AREA if sobel_scale < 1.0 else cv2.INTER_LINEAR
+            gray_sobel = cv2.resize(gray, (can_w, can_h), interpolation=interp)
+            cv_can = cv2.resize(cv_, (can_w, can_h), interpolation=interp)
+        else:
+            gray_sobel = gray
+            cv_can = cv_
+        gx = cv2.Sobel(gray_sobel, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray_sobel, cv2.CV_32F, 0, 1, ksize=3)
+        crop_grad = cv2.magnitude(gx, gy)
+
+    def _eval_contour(
+        color: str,
+        cnt: np.ndarray,
+        *,
+        min_sol: float,
+        contour_min_area: float = min_area,
+        blk_max_p20_v: float = BLACK_SHADOW_MAX_P20_V,
+        blk_min_edge_grad: float = BLACK_MIN_EDGE_GRAD,
+        blk_min_ring_dv: float = BLACK_MIN_RING_CONTRAST_V,
+        check_smooth_shadow: bool = True,
+    ) -> BlockDetection | None:
+        area = float(cv2.contourArea(cnt))
+        if not (contour_min_area <= area <= max_area):
+            return None
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        # Reject wall shadows / external structures touching the left, right, or top ROI border.
+        if bx <= 1 or by <= 1 or bx + bw >= crop_w - 1:
+            return None
+        rect = cv2.minAreaRect(cnt)
+        (cx, cy), (rw, rh), angle = rect
+        short_px, long_px = sorted((float(rw), float(rh)))
+        if short_px < 1e-3 or (long_px / max(1.0, short_px)) > MAX_BLOB_ASPECT:
+            return None
+        hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+        solidity = area / hull_area if hull_area > 0.0 else 0.0
+        if solidity < min_sol:
+            return None
+        if color == "black":
+            # Reject floor shadows & shaded box walls (e.g. p20(V) = 42 smooth shaded reject-box side):
+            # real black RS PRO blocks have dark core (p20(V) <= 39), crisp boundary gradient (>= 80),
+            # strong ring V contrast (>= 51 vs surrounding floor), and moulded interior texture (>= 17).
+            cnt_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+            cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
+            v_vals = cv_[cnt_mask > 0]
+            if v_vals.size == 0:
+                return None
+            p20_v = float(np.percentile(v_vals, 20))
+            if p20_v > blk_max_p20_v:
+                return None
+            _ensure_black_maps()
+            assert crop_grad is not None and cv_can is not None
+            if crop_grad.shape[:2] != (crop_h, crop_w):
+                cnt_mask_can = cv2.resize(
+                    cnt_mask, (crop_grad.shape[1], crop_grad.shape[0]), interpolation=cv2.INTER_NEAREST
+                )
+            else:
+                cnt_mask_can = cnt_mask
+            eroded = cv2.erode(cnt_mask_can, kernel5_can)
+            edge_band = cv2.subtract(cnt_mask_can, eroded)
+            edge_grad = float(np.mean(crop_grad[edge_band > 0])) if np.any(edge_band > 0) else 0.0
+            if edge_grad < blk_min_edge_grad:
+                return None
+            ring_band = cv2.subtract(cv2.dilate(cnt_mask_can, kernel9_can), cv2.dilate(cnt_mask_can, kernel3_can))
+            if np.any(ring_band > 0):
+                ring_dv = float(np.median(cv_can[ring_band > 0]) - np.median(v_vals))
+                if ring_dv < blk_min_ring_dv:
+                    return None
+            if check_smooth_shadow:
+                interior_grad = float(np.mean(crop_grad[eroded > 0])) if np.any(eroded > 0) else 0.0
+                if p20_v > BLACK_SMOOTH_SHADOW_P20_V and interior_grad < BLACK_SMOOTH_MIN_INTERIOR_GRAD:
+                    return None
+        u, v = float(cx + x0), float(cy + y0)
+        if calib is not None and not calib.within_valid_radius(u, v, w, h):
+            return None
+        raw_corners = cv2.boxPoints(rect)
+        corners_full = tuple((float(pt[0] + x0), float(pt[1] + y0)) for pt in raw_corners)
+        return BlockDetection(
+            color=color,
+            u=u,
+            v=v,
+            area_px=area,
+            angle_deg=float(angle if rw >= rh else angle + 90.0),
+            bbox=(bx + x0, by + y0, bw, bh),
+            box_corners_px=corners_full,
+        )
+
+    peel_min_parent_area = BLACK_PEEL_MIN_PARENT_AREA_PX_1024X768 * area_scale
+    peel_deep_min_area = max(min_area, BLACK_PEEL_DEEP_MIN_AREA_FRAC * total_px)
+    peel_dedup_px = BLACK_PEEL_DEDUP_PX_1024 * (float(w) / BLACK_SOBEL_CANONICAL_WIDTH_PX)
 
     for color, m in masks.items():
         bin_mask = m.astype(np.uint8) * 255
         if color == "beige":
             # CLOSE before OPEN so thin open-face WTN 4 walls bridge before speckle removal.
-            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel5)
-            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel_beige)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel_beige)
+        elif color == "black":
+            # 3x3-canonical OPEN + CLOSE preserves thin open-face black walls around metal clamps while
+            # keeping adjacent blocks >= 4 mm apart strictly separated.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel_blk_open)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel_close3)
         else:
-            # OPEN then tight 3x3 CLOSE so adjacent solid blue/black blocks < 6 mm apart never bridge.
-            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel5)
-            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel3)
+            # OPEN then tight 3x3 CLOSE so adjacent solid blue blocks < 6 mm apart never bridge.
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel_blue_open)
+            bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel_close3)
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if color == "black" and contours and crop_grad is None:
-            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            # Resolution-invariant Sobel edge/interior gradient (Yubo #162): normalize crop to 1024-px cam2 width
-            # so BLACK_MIN_EDGE_GRAD=55 and BLACK_SMOOTH_MIN_INTERIOR_GRAD=14 behave identically at 640/1024/2048!
-            sobel_scale = BLACK_SOBEL_CANONICAL_WIDTH_PX / float(w)
-            if abs(sobel_scale - 1.0) > 0.02:
-                can_w = max(8, int(round(crop_w * sobel_scale)))
-                can_h = max(8, int(round(crop_h * sobel_scale)))
-                interp = cv2.INTER_AREA if sobel_scale < 1.0 else cv2.INTER_LINEAR
-                gray_sobel = cv2.resize(gray, (can_w, can_h), interpolation=interp)
-            else:
-                gray_sobel = gray
-            gx = cv2.Sobel(gray_sobel, cv2.CV_32F, 1, 0, ksize=3)
-            gy = cv2.Sobel(gray_sobel, cv2.CV_32F, 0, 1, ksize=3)
-            crop_grad = cv2.magnitude(gx, gy)
         min_sol = MIN_BLOB_SOLIDITY_BEIGE if color == "beige" else MIN_BLOB_SOLIDITY_SOLID
+        accepted_black: list[BlockDetection] = []
+        rejected_peel_parents: list[tuple[np.ndarray, float]] = []
         for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if not (min_area <= area <= max_area):
-                continue
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            # Reject wall shadows / external structures touching the left, right, or top ROI border.
-            if bx <= 1 or by <= 1 or bx + bw >= crop_w - 1:
-                continue
-            rect = cv2.minAreaRect(cnt)
-            (cx, cy), (rw, rh), angle = rect
-            short_px, long_px = sorted((float(rw), float(rh)))
-            if short_px < 1e-3 or (long_px / max(1.0, short_px)) > MAX_BLOB_ASPECT:
-                continue
-            hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
-            solidity = area / hull_area if hull_area > 0.0 else 0.0
-            if solidity < min_sol:
-                continue
-            if color == "black":
-                # Reject floor shadows & shaded box walls (e.g. p20(V) = 42 smooth shaded reject-box side):
-                # real black RS PRO blocks have dark core (p20(V) <= 39), crisp boundary gradient (>= 80),
-                # strong ring V contrast (>= 51 vs surrounding floor), and moulded interior texture (>= 17).
-                cnt_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
-                cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
-                v_vals = cv_[cnt_mask > 0]
-                if v_vals.size == 0:
-                    continue
-                p20_v = float(np.percentile(v_vals, 20))
-                if p20_v > BLACK_SHADOW_MAX_P20_V:
-                    continue
-                assert crop_grad is not None
-                if crop_grad.shape[:2] != (crop_h, crop_w):
-                    cnt_mask_sobel = cv2.resize(
-                        cnt_mask, (crop_grad.shape[1], crop_grad.shape[0]), interpolation=cv2.INTER_NEAREST
-                    )
-                else:
-                    cnt_mask_sobel = cnt_mask
-                eroded = cv2.erode(cnt_mask_sobel, kernel5)
-                edge_band = cv2.subtract(cnt_mask_sobel, eroded)
-                edge_grad = float(np.mean(crop_grad[edge_band > 0])) if np.any(edge_band > 0) else 0.0
-                if edge_grad < BLACK_MIN_EDGE_GRAD:
-                    continue
-                ring_band = cv2.subtract(cv2.dilate(cnt_mask, kernel9), cv2.dilate(cnt_mask, kernel3))
-                if np.any(ring_band > 0):
-                    ring_dv = float(np.median(cv_[ring_band > 0]) - np.median(v_vals))
-                    if ring_dv < BLACK_MIN_RING_CONTRAST_V:
-                        continue
-                interior_grad = float(np.mean(crop_grad[eroded > 0])) if np.any(eroded > 0) else 0.0
-                if p20_v > BLACK_SMOOTH_SHADOW_P20_V and interior_grad < BLACK_SMOOTH_MIN_INTERIOR_GRAD:
-                    continue
-            u, v = float(cx + x0), float(cy + y0)
-            if calib is not None and not calib.within_valid_radius(u, v, w, h):
-                continue
-            raw_corners = cv2.boxPoints(rect)
-            corners_full = tuple((float(pt[0] + x0), float(pt[1] + y0)) for pt in raw_corners)
-            detections.append(
-                BlockDetection(
-                    color=color,
-                    u=u,
-                    v=v,
-                    area_px=area,
-                    angle_deg=float(angle if rw >= rh else angle + 90.0),
-                    bbox=(bx + x0, by + y0, bw, bh),
-                    box_corners_px=corners_full,
-                )
+            det = _eval_contour(color, cnt, min_sol=min_sol)
+            if det is not None:
+                detections.append(det)
+                if color == "black":
+                    accepted_black.append(det)
+            elif color == "black":
+                area = float(cv2.contourArea(cnt))
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                touches_edge = bx <= 1 or by <= 1 or bx + bw >= crop_w - 1
+                if area >= peel_min_parent_area and not touches_edge:
+                    rejected_peel_parents.append((cnt, area))
+
+        # Black wall-peel sub-pass: recover jet-black blocks swallowed by an internal shaded grey bin-wall
+        # U-ring (V=41..64) without ever relaxing primary V<=68 rejection of standalone shadows/walls.
+        if color == "black" and rejected_peel_parents:
+            peel_stages = (
+                (
+                    BLACK_PEEL_MID_V_MAX,
+                    min_area,
+                    BLACK_SHADOW_MAX_P20_V,
+                    BLACK_MIN_EDGE_GRAD,
+                    BLACK_MIN_RING_CONTRAST_V,
+                    True,
+                ),
+                (
+                    BLACK_PEEL_DEEP_V_MAX,
+                    peel_deep_min_area,
+                    BLACK_PEEL_DEEP_MAX_P20_V,
+                    BLACK_PEEL_DEEP_MIN_EDGE_GRAD,
+                    BLACK_PEEL_DEEP_MIN_RING_CONTRAST_V,
+                    False,
+                ),
             )
+            for parent_cnt, parent_area in rejected_peel_parents:
+                parent_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+                cv2.drawContours(parent_mask, [parent_cnt], -1, 255, -1)
+                parent_v = cv_[parent_mask > 0]
+                if parent_v.size == 0 or float(np.percentile(parent_v, 75)) < BLACK_PEEL_PARENT_MIN_P75_V:
+                    continue
+                for v_cap, stage_min_area, p20_cap, eg_min, rdv_min, chk_smooth in peel_stages:
+                    sub_bin = ((cv_ <= v_cap) & black_base & (parent_mask > 0)).astype(np.uint8) * 255
+                    sub_bin = cv2.morphologyEx(sub_bin, cv2.MORPH_OPEN, kernel_blk_open)
+                    sub_bin = cv2.morphologyEx(sub_bin, cv2.MORPH_CLOSE, kernel_close3)
+                    sub_cnts, _ = cv2.findContours(sub_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for sc in sub_cnts:
+                        if float(cv2.contourArea(sc)) > BLACK_PEEL_MAX_CHILD_AREA_RATIO * parent_area:
+                            continue
+                        det = _eval_contour(
+                            "black",
+                            sc,
+                            min_sol=min_sol,
+                            contour_min_area=stage_min_area,
+                            blk_max_p20_v=p20_cap,
+                            blk_min_edge_grad=eg_min,
+                            blk_min_ring_dv=rdv_min,
+                            check_smooth_shadow=chk_smooth,
+                        )
+                        if det is None:
+                            continue
+                        if any(math.hypot(det.u - a.u, det.v - a.v) < peel_dedup_px for a in accepted_black):
+                            continue
+                        detections.append(det)
+                        accepted_black.append(det)
 
     cx_mid, cy_mid = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
     detections.sort(key=lambda d: math.hypot(d.u - cx_mid, d.v - cy_mid))

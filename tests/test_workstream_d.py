@@ -8829,6 +8829,113 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertIn("kit_above", fb_m8._empty_jaw_refs_by_pose)
         self.assertNotIn("reject_above", fb_m8._empty_jaw_refs_by_pose)
 
+    def test_173_detect_blocks_9block_wall_peel_blue_sat_small_survey_and_res_invariance(self) -> None:
+        """#173: shaded-wall black peel, cool-grey S=60 / glare S=105 blue rejection, small survey blocks, multi-block res invariance."""
+        def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.array([[[h, s, v]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+            return (int(px[0]), int(px[1]), int(px[2]))
+
+        floor = np.full((768, 1024, 3), (125, 125, 125), dtype=np.uint8)
+
+        # 1. Black wall-peel (V=41..64 shaded bin-wall U-ring swallowing jet-black blocks):
+        #    - Stage-1 (V<=48) recovers mid-wall jet-black block (V=22) touching V=54 shaded wall.
+        #    - Stage-2 (V<=34) recovers deep near-wall jet-black block (V=15) embedded in V=42 shaded wall.
+        #    - Shaded wall U-ring itself & small V=20 bin-handle cutout (~324 px) produce ZERO false positives.
+        img_peel = floor.copy()
+        # Internal shaded grey bin-wall U-ring (V=54, ~23,000 px > 12,000 px cap, does not touch ROI border)
+        cv2.rectangle(img_peel, (290, 140), (350, 420), (54, 54, 54), -1)   # left shaded wall
+        cv2.rectangle(img_peel, (600, 140), (660, 420), (54, 54, 54), -1)   # right shaded wall
+        cv2.rectangle(img_peel, (290, 360), (660, 430), (54, 54, 54), -1)   # near shaded wall
+        # Deeper V=42 shaded band along near wall + small V=20 bin-handle cutout (18x18 = 324 px)
+        cv2.rectangle(img_peel, (360, 368), (590, 425), (42, 42, 42), -1)
+        cv2.rectangle(img_peel, (305, 220), (323, 238), (20, 20, 20), -1)
+        # Empty shaded wall U-ring -> ZERO detections!
+        self.assertEqual(detect_blocks(img_peel), [], "empty shaded bin-wall U-ring leaked FPs")
+
+        # Now place BLK2 (V=22, 36x32) abutting the V=54 wall and BLK3 (V=15, 36x32) inside the V=42 near-wall band
+        cv2.rectangle(img_peel, (420, 332), (456, 364), (22, 22, 22), -1)   # center (438, 348)
+        cv2.rectangle(img_peel, (490, 380), (526, 412), (15, 15, 15), -1)   # center (508, 396)
+        dets_peel = detect_blocks(img_peel)
+        self.assertEqual([d.color for d in dets_peel], ["black", "black"], f"wall-peel missed BLK2/BLK3: {dets_peel}")
+        pts_peel = sorted((d.u, d.v) for d in dets_peel)
+        self.assertAlmostEqual(pts_peel[0][0], 438.0, delta=4.0)
+        self.assertAlmostEqual(pts_peel[0][1], 348.0, delta=4.0)
+        self.assertAlmostEqual(pts_peel[1][0], 508.0, delta=4.0)
+        self.assertAlmostEqual(pts_peel[1][1], 396.0, delta=4.0)
+
+        # Uniform dark (V=16) L-shaped merged black pair (sol ~ 0.743 < 0.75) stays rejected (never wall-peeled!)
+        img_blk_l = floor.copy()
+        cv2.rectangle(img_blk_l, (420, 180), (540, 225), (16, 16, 16), -1)
+        cv2.rectangle(img_blk_l, (420, 180), (465, 310), (16, 16, 16), -1)
+        self.assertEqual(detect_blocks(img_blk_l), [])
+
+        # 2. Cool-grey S=60 bin wall & S=105 glossy blue wall-reflection bridge rejection (BLUE_MIN_SAT=130):
+        cool_wall_bgr = _hsv_bgr(111, 60, 92)
+        blue_glare_bgr = _hsv_bgr(112, 105, 115)
+        real_blue_bgr = _hsv_bgr(114, 210, 195)
+        img_wall_only = floor.copy()
+        cv2.rectangle(img_wall_only, (300, 160), (360, 340), cool_wall_bgr, -1)
+        cv2.rectangle(img_wall_only, (360, 210), (400, 260), blue_glare_bgr, -1)
+        self.assertEqual(detect_blocks(img_wall_only), [], "cool-grey S=60 wall / S=105 glare must be rejected")
+
+        img_blue_bridge = img_wall_only.copy()
+        cv2.rectangle(img_blue_bridge, (400, 212), (438, 246), real_blue_bgr, -1)  # true center (419, 229)
+        dets_blue = detect_blocks(img_blue_bridge)
+        self.assertEqual([d.color for d in dets_blue], ["blue"], f"wall-bridged blue missed: {dets_blue}")
+        self.assertAlmostEqual(dets_blue[0].u, 419.0, delta=3.0)
+        self.assertAlmostEqual(dets_blue[0].v, 229.0, delta=3.0)
+
+        # 3. Small survey-scale ~440 px WTN 4 beige & ~830 px open-face black (with bright clamp notch) retained,
+        #    while tiny speckles (< 120 px) stay rejected!
+        beige_bgr = _hsv_bgr(20, 30, 175)
+        img_small = floor.copy()
+        cv2.rectangle(img_small, (480, 190), (502, 210), beige_bgr, -1)       # 22x20 = 440 px survey beige
+        cv2.rectangle(img_small, (380, 190), (412, 218), (16, 16, 16), -1)    # 32x28 open-face black
+        cv2.rectangle(img_small, (386, 202), (406, 206), (200, 200, 200), -1) # internal silver clamp bar
+        # Tiny noise speckles
+        cv2.rectangle(img_small, (560, 260), (568, 268), (15, 15, 15), -1)    # 64 px black speckle
+        cv2.rectangle(img_small, (580, 260), (590, 270), real_blue_bgr, -1)   # 100 px blue speckle
+        cv2.rectangle(img_small, (600, 260), (610, 270), beige_bgr, -1)       # 100 px beige speckle
+        dets_small = detect_blocks(img_small)
+        self.assertEqual(sorted(d.color for d in dets_small), ["beige", "black"], f"small survey check failed: {dets_small}")
+
+        # 4. Synthetic 8-block multi-colour bin + 640x480 / 1024x768 / 2048x1536 resolution invariance:
+        img_multi = img_peel.copy()  # already contains shaded U-ring + BLK2 (438,348) + BLK3 (508,396)
+        cv2.rectangle(img_multi, (300, 160), (355, 340), cool_wall_bgr, -1)   # cool-grey S=60 wall
+        cv2.rectangle(img_multi, (355, 210), (375, 250), blue_glare_bgr, -1)  # S=105 wall reflection
+        cv2.rectangle(img_multi, (375, 212), (413, 246), real_blue_bgr, -1)   # blue #1 (wall-adjacent)
+        cv2.rectangle(img_multi, (445, 265), (483, 299), real_blue_bgr, -1)   # blue #2
+        cv2.rectangle(img_multi, (535, 285), (573, 319), real_blue_bgr, -1)   # blue #3
+        cv2.rectangle(img_multi, (540, 210), (578, 244), real_blue_bgr, -1)   # blue #4
+        cv2.rectangle(img_multi, (380, 165), (414, 195), (16, 16, 16), -1)    # black #1 (corner)
+        cv2.rectangle(img_multi, (485, 185), (507, 205), beige_bgr, -1)       # beige #1 (~440 px)
+        expected_cols = ["beige", "black", "black", "black", "blue", "blue", "blue", "blue"]
+        for wh in ((640, 480), (1024, 768), (2048, 1536)):
+            im_r = img_multi if wh == (1024, 768) else cv2.resize(
+                img_multi, wh, interpolation=cv2.INTER_AREA if wh[0] < 1024 else cv2.INTER_LINEAR
+            )
+            dets_r = detect_blocks(im_r)
+            self.assertEqual(
+                sorted(d.color for d in dets_r),
+                expected_cols,
+                f"multi-block mismatch at {wh}: {[(d.color, round(d.u), round(d.v)) for d in dets_r]}",
+            )
+
+        # 5. Real cam2 blocks_real regression guard (37/37 hits, 0 black FPs on non-black frames)
+        blocks_real_dir = Path(__file__).resolve().parent / "data" / "blocks_real"
+        if blocks_real_dir.is_dir():
+            jpgs = sorted(blocks_real_dir.glob("*.jpg"))
+            self.assertGreaterEqual(len(jpgs), 37)
+            for p in jpgs:
+                bn = p.name.lower()
+                exp = "blue" if "blue" in bn else ("black" if "black" in bn else "beige")
+                im = cv2.imread(str(p))
+                self.assertIsNotNone(im, f"failed to read {p}")
+                cols = [d.color for d in detect_blocks(im)]
+                self.assertIn(exp, cols, f"{p.name}: expected {exp} in {cols}")
+                if exp != "black":
+                    self.assertNotIn("black", cols, f"{p.name}: unexpected black FP in {cols}")
+
 
 if __name__ == "__main__":
     unittest.main()
