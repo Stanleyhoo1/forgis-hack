@@ -186,7 +186,7 @@ def test_lowered_close_up_outside_the_zone_goes_straight(monkeypatch):
     assert seen == [[0.25, 0.60, FLOOR_Z + 0.07]]
 
 
-@pytest.mark.parametrize("argv", [["--cam1-wall", "-0.01"], ["--mode", "pick"], ["--mode", "block"],
+@pytest.mark.parametrize("argv", [["--cam1-wall", "-0.01"], ["--cam1-wall", "nan"], ["--cam1-wall", "inf"], ["--mode", "pick"], ["--mode", "block"],
                                   ["--mode", "empty"]])
 def test_refused_before_connecting(monkeypatch, argv):
     monkeypatch.setattr(pb.sys, "argv", ["pickrim_bench.py", *argv])

@@ -3037,7 +3037,7 @@ def main() -> int:
     AUTO = args.auto
     global RIM_WALL
     RIM_WALL = args.rim_wall
-    if args.cam1_wall < 0:
+    if not math.isfinite(args.cam1_wall) or args.cam1_wall < 0:
         print("not moving: --cam1-wall must be >= 0 (0 turns cam1's keep-out off)")
         return 1
     if args.cam1_wall > 0 and args.mode in ("empty", "block", "pick"):
