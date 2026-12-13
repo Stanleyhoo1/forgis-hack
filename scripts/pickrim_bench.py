@@ -15,6 +15,8 @@ rim -> open: it tips over into the bin, flipped -> photo of the landing spot, OP
 --air-margin: the wall check's air round the 2F-140 parts under the rim (runner default 0.020 m; Stanley ran 0.010).
 Other modes: rim (hand-over + rim flip), pick/block/empty/plan (the older tilt-release flip; needs #37's planner).
 --auto: no Enter between moves (someone stays at the e-stop). Ctrl-C stops the arm at any time.
+Wi-Fi drops / random timeouts: reads are polled again and moves resumed (same target, from where the arm
+stopped, only if it is still and ready) for up to --reconnect-s (180 s).
 Photos go to data/pickrim_bench/ (FLIP_OUT to change).
 """
 
@@ -275,6 +277,108 @@ def pick_and_flip(cell, runner, stop, args, n: int) -> bool:
 # y = 0.422966 - 0.024116 x; the wall drafts ~1 mm outward up to the rim and the touches sat slightly inside the real
 # wall, so the rim's inner edge is taken 1.5 mm further out. The rim's flat top is ~15 mm wide (Stanley, measured).
 RIM_X = 0.24  # middle of the near wall, away from the corners (inner floor x 0.127..0.357)
+
+
+class ResilientCell:
+    """The cell, riding out Wi-Fi drops and random timeouts for up to budget_s (cell_api: Unreachable = nothing sent;
+    NoAnswer = sent, unanswered; a motion left unanswered gets a stop from the client first).
+    - reads (state, image, gripper_state, jog_status, capabilities) and stops: polled again until they answer;
+    - move_l / move_j: if nothing was sent, sent again once the cell answers; if it was sent, waits for the cell, for
+      the arm to be still and 'ready', then: target reached -> done, else the SAME target again from where it stopped
+      (a stop decelerates along the path, so it carries on along the same line). Not resumed in any other mode;
+    - gripper motions: the same command again (an absolute width or open/close).
+    A CellError the cell actually gave (refused, failed, 'stopped' by us or a protective stop) is never retried."""
+
+    READS = {"state", "image", "gripper_state", "jog_status", "capabilities", "stop", "gripper_stop"}
+    MOVES = {"move_l", "move_j"}
+    GRIPS = {"gripper_move", "gripper_open", "gripper_close"}
+
+    def __init__(self, cell, budget_s: float = 180.0):
+        self._c, self._budget = cell, float(budget_s)
+
+    def __getattr__(self, name):
+        attr = getattr(self._c, name)
+        if not callable(attr):
+            return attr
+        if name in self.READS:
+            return lambda *a, **k: self._retry(name, attr, a, k)
+        if name in self.MOVES:
+            return lambda *a, **k: self._move(name, attr, a, k)
+        if name in self.GRIPS:
+            return lambda *a, **k: self._grip(name, attr, a, k)
+        return attr
+
+    def _state_when_back(self, why: str, t0: float) -> dict:
+        from cell_api.client import NoAnswer
+        print(f"\n   !! connection problem ({why}); polling the cell for up to {self._budget:.0f} s ...", flush=True)
+        last = 0.0
+        while True:
+            try:
+                st = self._c.state()
+                print(f"   !! cell answering again after {time.monotonic() - t0:.0f} s", flush=True)
+                return st
+            except NoAnswer as e:
+                waited = time.monotonic() - t0
+                if waited > self._budget:
+                    raise NoAnswer(f"no connection to the cell for {waited:.0f} s ({e})") from None
+                if waited - last >= 10.0:
+                    print(f"   .. still no answer ({waited:.0f} s)", flush=True)
+                    last = waited
+                time.sleep(2.0)
+
+    def _retry(self, name, fn, a, k):
+        from cell_api.client import NoAnswer
+        t0 = time.monotonic()
+        while True:
+            try:
+                return fn(*a, **k)
+            except NoAnswer as e:
+                if time.monotonic() - t0 > self._budget:
+                    raise
+                self._state_when_back(f"{name}: {e}", t0)
+
+    def _grip(self, name, fn, a, k):
+        return self._retry(name, fn, a, k)  # absolute targets: sending again is the same command
+
+    @staticmethod
+    def _reached(name: str, target, st: dict) -> bool:
+        if name == "move_j":
+            q = st.get("position") or []
+            return len(q) == len(target) and max(abs(float(x) - float(y)) for x, y in zip(q, target)) < math.radians(0.5)
+        p = st.get("tcp_pose") or []
+        if len(p) < 7:
+            return False
+        dpos = math.dist([float(v) for v in p[:3]], [float(v) for v in target[:3]])
+        dot = abs(sum(float(x) * float(y) for x, y in zip(p[3:7], target[3:7])))
+        return dpos < 0.002 and 2.0 * math.acos(min(1.0, dot)) < math.radians(1.0)
+
+    def _move(self, name, fn, a, k):
+        from cell_api.client import NoAnswer, Unreachable
+        target = list(a[0]) if a else list(k.get("pose") or k.get("joints"))
+        t0 = time.monotonic()
+        while True:
+            try:
+                return fn(*a, **k)
+            except Unreachable as e:  # nothing sent: send it again once the cell answers
+                if time.monotonic() - t0 > self._budget:
+                    raise
+                self._state_when_back(f"{name} not sent: {e}", t0)
+            except NoAnswer as e:  # sent but unanswered: the client stopped the arm (or tried to)
+                if time.monotonic() - t0 > self._budget:
+                    raise
+                st = self._state_when_back(f"{name} unanswered: {e}", t0)
+                t1 = time.monotonic()
+                while st.get("moving") is True and time.monotonic() - t1 < 30.0:
+                    time.sleep(0.5)
+                    st = self._retry("state", self._c.state, (), {})
+                if st.get("moving") is True:
+                    raise RuntimeError(f"{name}: the arm is still moving 30 s after reconnecting: not resuming")
+                if st.get("mode") != "ready":
+                    raise RuntimeError(f"{name}: arm mode {st.get('mode')!r} after reconnecting: not resuming")
+                if self._reached(name, target, st):
+                    print(f"   !! {name} had already arrived", flush=True)
+                    return "reached (answer lost)"
+                print(f"   !! resuming {name} to the same target from where it stopped", flush=True)
 
 
 def quat_from_R(R) -> list[float]:
@@ -907,6 +1011,8 @@ def main() -> int:
                     help="close across the block's short side (46.5 mm), long side (60 mm) or whichever fits the walls")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N")
+    ap.add_argument("--reconnect-s", type=float, default=180.0,
+                    help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
     ap.add_argument("--air-margin", type=float, default=None,
                     help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
                          "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
@@ -915,7 +1021,11 @@ def main() -> int:
     global RIM_WALL
     RIM_WALL = args.rim_wall
 
-    cell = connect(timeout_s=60)
+    from cell_api import Cell
+    load_dotenv(REPO / ".env")
+    # quick calls answered within 15 s, moves within 60 s (cell_api's 600 s would hang 10 min on a lost answer)
+    cell = ResilientCell(Cell(os.environ["CELL_HOST"], os.environ["CELL_TOKEN"], port=int(os.environ.get("CELL_PORT", 5560)),
+                              timeout_s=15.0, move_timeout_s=60.0), budget_s=args.reconnect_s)
     # flip_tilt_deg / staging_pad_height_m / pad_overhang_clear only exist on #37's branch: pass what this checkout takes
     rkw = _kw_ok(FallbackPolicyRunner.__init__, dict(flip_tilt_deg=args.tilt, staging_pad_height_m=0.0,
                                                      pad_overhang_clear=False, move_l_speed=args.speed))
