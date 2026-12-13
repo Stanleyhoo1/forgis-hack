@@ -1073,15 +1073,13 @@ class LiveCellPolicyRunner:
                 self.cell.servo_start()
                 servo_started = True
             hover_misses = 0
-            settled_obs: tuple[dict[str, Any], float | None, str] | None = None  # observed after the last chunk
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
                 and not self._soft_stopped.is_set()
                 and time_left()
             ):
-                obs, width_m, mode = settled_obs or self._observe_for_policy()
-                settled_obs = None
+                obs, width_m, mode = self._observe_for_policy()
                 if "protective" in mode.lower():
                     return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -1094,6 +1092,43 @@ class LiveCellPolicyRunner:
                         reopened_after_grasp = True
                 if start_pos is None:
                     start_pos = obs["position"].copy()
+                if stop_on_pause and self.stage1_handover == "hover" and self._hover_gates(obs) is None:
+                    # In the hover band, tool near vertical: check at rest now, not only after a pause (a policy that
+                    # keeps descending never pauses). Stop-and-go stands still between chunks; streaming stops here.
+                    if servo_started and not self.stop_and_go:
+                        self._safe_servo_stop()
+                        servo_started = False
+                        settle_end = time.monotonic() + self.stop_and_go_settle_s
+                        while time.monotonic() < settle_end and not (
+                            stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                        ):
+                            time.sleep(0.02)
+                        obs, width_m, mode = self._observe_for_policy()
+                    done, why = self._stage1_done(obs, prompt)
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
+                    if done:
+                        keep_servo_alive = servo_started
+                        return StageResult(
+                            ok=True,
+                            reason=f"hover reached ({why})",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    hover_misses += 1
+                    if self.hover_max_misses and hover_misses >= self.hover_max_misses:
+                        # a clean end at rest like the timeout's: the orchestrator lifts and runs scripted stage 1
+                        return StageResult(
+                            ok=False,
+                            reason=f"checked at rest at hover height {hover_misses}x without the named block ({why})",
+                            error_kind="timeout",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
 
                 targets, grip_act = self.policy_fn(obs, prompt)
                 if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -1224,6 +1259,9 @@ class LiveCellPolicyRunner:
                         servo_started = True
                         policy_s += float(times[-1])
                     else:
+                        if not servo_started and hasattr(self.cell, "servo_start"):
+                            self.cell.servo_start()  # after a hover check at rest
+                            servo_started = True
                         self.cell.servo(times, positions)
                 if grip_act is not None and not (
                     stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
@@ -1262,23 +1300,6 @@ class LiveCellPolicyRunner:
                             return StageResult(ok=False, reason=f"the cell ended the servo by itself: {answer}",
                                                error_kind="servo_ended", steps=steps,
                                                elapsed_s=time.monotonic() - t0)
-                    if stop_on_pause and self.stage1_handover == "hover":
-                        # The arm stands on the chunk's last target: check for the hover after every chunk, not only
-                        # after a pause (a policy that drifts through the hover band never pauses in it). The next
-                        # chunk is planned from this same observation.
-                        settled_obs = self._observe_for_policy()
-                        done, why = self._stage1_done(settled_obs[0], prompt)
-                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                            break
-                        if done:
-                            return StageResult(
-                                ok=True,
-                                reason=f"hover reached after a chunk ({why})",
-                                min_gripper_width_m=min_width,
-                                last_gripper_width_m=last_width,
-                                steps=steps + 1,
-                                elapsed_s=time.monotonic() - t0,
-                            )
                 if gripper.error:
                     return StageResult(ok=False, reason=f"gripper fault: {gripper.error}", error_kind="gripper_fault",
                                        steps=steps, elapsed_s=time.monotonic() - t0)
@@ -1287,50 +1308,25 @@ class LiveCellPolicyRunner:
                 disp = float(np.max(np.abs(obs["position"] - start_pos)))
                 cmd_speed = float(np.max(np.abs(targets_arr[0] - obs["position"]))) / self.step_s
                 if stop_on_pause:
-                    # the whole chunk, not just its first step: stop-and-go has already run it from this obs
-                    sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
-                    steps_s = self.step_s * np.arange(1, len(sent) + 1)
-                    chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
-                    if disp >= 0.05 and chunk_speed < self.still_rad_s:
-                        still_since = still_since or time.monotonic()
-                        if time.monotonic() - still_since >= self.still_hold_s:
-                            # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
-                            settled = self.stop_and_go and self.stage1_handover == "hover"
-                            if settled and settled_obs is None:
-                                settled_obs = self._observe_for_policy()
-                            chk = settled_obs[0] if settled else obs
-                            done, why = self._stage1_done(chk, prompt)
-                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                                break
-                            if not done and self.stage1_handover == "hover" and self._hover_gates(chk) is None:
-                                hover_misses += 1
-                                if self.hover_max_misses and hover_misses >= self.hover_max_misses:
-                                    # a clean, settled end like the timeout's: the orchestrator lifts and runs scripted
-                                    return StageResult(
-                                        ok=False,
-                                        reason=f"settled at hover height {hover_misses}x without the named block "
-                                               f"({why})",
-                                        error_kind="timeout",
-                                        min_gripper_width_m=min_width,
-                                        last_gripper_width_m=last_width,
-                                        steps=steps,
-                                        elapsed_s=time.monotonic() - t0,
-                                    )
-                            if not done:
-                                still_since = None  # a pause on the way: keep servoing
-                                time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
-                                continue
-                            keep_servo_alive = True
-                            return StageResult(
-                                ok=True,
-                                reason=f"inspection pause reached ({why})",
-                                min_gripper_width_m=min_width,
-                                last_gripper_width_m=last_width,
-                                steps=steps,
-                                elapsed_s=time.monotonic() - t0,
-                            )
-                    else:
-                        still_since = None
+                    if self.stage1_handover == "pause":
+                        # the whole chunk, not just its first step: stop-and-go has already run it from this obs
+                        sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
+                        steps_s = self.step_s * np.arange(1, len(sent) + 1)
+                        chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
+                        if disp >= 0.05 and chunk_speed < self.still_rad_s:
+                            still_since = still_since or time.monotonic()
+                            if time.monotonic() - still_since >= self.still_hold_s:
+                                keep_servo_alive = True
+                                return StageResult(
+                                    ok=True,
+                                    reason="inspection pause reached (pause)",
+                                    min_gripper_width_m=min_width,
+                                    last_gripper_width_m=last_width,
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                        else:
+                            still_since = None
                 else:
                     # Stage 2 succeeds ONLY once gripper grasped AND reopened AND arm settled (Item 3).
                     if reopened_after_grasp and cmd_speed < self.still_rad_s:

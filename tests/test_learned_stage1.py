@@ -115,7 +115,7 @@ def test_hover_handover_needs_the_tool_near_vertical(quat, ok):
 
 
 @pytest.mark.parametrize("z,misses,calls,why", [
-    (0.12, 2, 2, "settled at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
+    (0.12, 2, 2, "at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
     (0.12, 0, None, "stage 1 timeout reached"),    # 0: wait for the timeout
     (0.30, 2, 0, "stage 1 timeout reached"),       # pauses above the band don't count
 ])
@@ -325,26 +325,76 @@ def test_stage1_never_sends_a_chunk_under_its_tcp_floor(floor, ok, sent):
     assert sent is None or n["servo"] == sent
 
 
-@pytest.mark.parametrize("band,ok", [((0.0, 1.0), True), ((0.08, 0.16), False)])
-def test_stop_and_go_hover_check_after_every_chunk(band, ok):
-    from tests.test_stop_and_go import TimedServoCell, runner
+def _quat_xyzw(R):
+    w = np.sqrt(max(1e-12, 1.0 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    if w > 1e-3:
+        return [(R[2, 1] - R[1, 2]) / (4 * w), (R[0, 2] - R[2, 0]) / (4 * w), (R[1, 0] - R[0, 1]) / (4 * w), w]
+    x = np.sqrt(max(0.0, 1.0 + R[0, 0] - R[1, 1] - R[2, 2])) / 2
+    return [x, (R[0, 1] + R[1, 0]) / (4 * x), (R[0, 2] + R[2, 0]) / (4 * x), (R[2, 1] - R[1, 2]) / (4 * x)]
 
-    n = {"policy": 0, "check": 0}
 
-    def keeps_moving(obs, _p):  # never pauses
-        n["policy"] += 1
-        q = np.asarray(obs["position"], dtype=np.float64)
-        return q[None, :] + np.arange(1, 17)[:, None] * np.array([0.0004, 0, 0, 0, 0, 0]), 0.0
+def _descend(q, dz):
+    """Joints moving the TCP dz straight down, orientation kept (damped least squares on the numerical Jacobian)."""
+    from forgis.fk import fk
 
-    def check(_f, _p):
-        n["check"] += 1
-        return True, "centred"
+    T0, J = fk(q), np.zeros((6, 6))
+    for j in range(6):
+        dq = np.zeros(6)
+        dq[j] = 1e-6
+        T = fk(q + dq)
+        dR = T[:3, :3] @ T0[:3, :3].T
+        J[:, j] = np.r_[T[:3, 3] - T0[:3, 3], (dR[2, 1] - dR[1, 2]) / 2, (dR[0, 2] - dR[2, 0]) / 2,
+                        (dR[1, 0] - dR[0, 1]) / 2] / 1e-6
+    return q + J.T @ np.linalg.solve(J @ J.T + 1e-9 * np.eye(6), np.r_[0, 0, dz, 0, 0, 0])
 
-    r = runner(TimedServoCell(cam_delay_s=0.01), keeps_moving, stage1_timeout_s=3.0, stop_and_go=True,
-               stop_and_go_settle_s=0.0, stage1_handover="hover", hover_check=check, hover_tcp_z_m=band)
-    res = r.run_stage1(PROMPT, threading.Event())
-    assert res.ok == ok, res.reason
-    if ok:
-        assert "after a chunk" in res.reason and n["policy"] == 1
-    else:
-        assert res.error_kind == "timeout" and n["check"] == 0  # TCP 0.3 m: above the band, no check
+
+class _DescendingCell(_Cell):
+    """Runs each servo batch at once to its last target; the TCP pose is forgis.fk's."""
+
+    def __init__(self, q):
+        super().__init__(0.0)
+        self.q, self.estops, self.lowest = np.asarray(q, float), 0, 9.0
+
+    def state(self):
+        from forgis.fk import fk
+
+        T = fk(self.q)
+        self.lowest = min(self.lowest, float(T[2, 3]))
+        return {"position": self.q.tolist(), "tcp_pose": [*T[:3, 3], *_quat_xyzw(T[:3, :3])], "mode": "ready",
+                "stamp": 1.0, "moving": False}
+
+    def servo(self, _t, p):
+        self.q = np.asarray(p[-1], float)
+        return "ok"
+
+    def stop(self):
+        self.estops += 1
+        return "ok"
+
+
+@pytest.mark.parametrize("stop_and_go", [True, False])
+@pytest.mark.parametrize("misses,why", [(2, "at hover height 2x"), (0, "floor")])
+def test_a_policy_that_keeps_descending_hands_to_scripted(stop_and_go, misses, why):
+    """15 mm down per chunk, never pausing (sim run v5's failure): scripted takes over at rest, no fence, no E-STOP."""
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])  # config/poses.json home, TCP z 0.445
+    for _ in range(15):
+        q = _descend(q, -0.015)  # start at TCP z 0.22
+    cell = _DescendingCell(q)
+    checks = []
+
+    def wrong_block(_f, _p):
+        checks.append(cell.state()["tcp_pose"][2])
+        return False, "no blue block centred in cam2"
+
+    def descends(obs, _p):
+        end = _descend(np.asarray(obs["position"], float), -0.015)
+        return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=wrong_block,
+        hover_max_misses=misses, stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
+    assert cell.estops == 0 and cell.lowest >= 0.085
+    assert all(0.08 <= z <= 0.16 for z in checks) and len(checks) == (misses or len(checks))
