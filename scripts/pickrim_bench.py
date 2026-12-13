@@ -916,11 +916,39 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
         p["others_mask"] = others
         # touching ANY other block (Yubo's run 09:15: a black one against a good blue - painted out, it cut the blue's
         # outline straight: 'outline 2.41' -> REJECT; only same-colour neighbours counted as touching)
-        grown = cv2.dilate(own.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0
-        if int((grown & others).sum()) >= 40:
+        big, small = touching_neighbours(own, [c["mask"] > 0 for c in allb])
+        if big:
             p["touching_any"] = True
             print("   it touches another block in the close-up")
+        elif small:
+            print(f"   {small} small block-coloured piece(s) touch it in the close-up (its shadow or a broken-off bit; "
+                  f"< {TOUCH_MIN_FRAC:.0%} of a block): not a neighbour")
     return p
+
+
+TOUCH_MIN_FRAC = 0.4  # a touching segment counts as a neighbouring BLOCK only at >= this share of the block's area
+
+
+def touching_neighbours(own, masks) -> tuple[int, int]:
+    """Segments touching the block (within 6 px, >= 40 px of contact) that aren't the block itself (< 50 % inside it):
+    (block-sized ones, smaller ones). Staged run 6 (12-13): black 2 (broken outline) was 'touching' in 3 of 4
+    close-ups with no block within 8 cm - a small dark piece next to it (its shadow or a broken-off bit) - so its
+    REJECT was never applied (nudged twice, set down once). A real neighbour is a whole block."""
+    import cv2
+    grown = cv2.dilate(own.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0
+    area = max(1, int(own.sum()))
+    big = small = 0
+    for cm_ in masks:
+        n = int(cm_.sum())
+        if not n or float((cm_ & own).sum()) / n >= 0.5:
+            continue
+        if int((grown & cm_ & ~own).sum()) < 40:
+            continue
+        if n >= TOUCH_MIN_FRAC * area:
+            big += 1
+        else:
+            small += 1
+    return big, small
 
 
 SINGLE_MAX_MM = (70.0, 58.0)  # a blob longer/wider than this is several blocks touching: split it (RS PRO measures
