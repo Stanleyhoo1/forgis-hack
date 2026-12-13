@@ -2770,8 +2770,13 @@ def inspect_part(part: dict) -> dict:
         ff = d.face_features(crop, b)
         res["face_conf"] = float(model.face(b.color, ff)[1])
         res["metal"] = float(ff[0])
+        res["edges"] = float(ff[1])
     part["face_seen"] = res.get("face")
     return res
+
+
+METAL_MISSING_MAX = 0.010  # decide(): a blue face with less metal than this ...
+OPEN_EDGES_MIN = 0.15      # ... and at least these edges (an open face's ribs) is open side up with its metal missing
 
 
 def decide(res: dict, colour: str) -> str:
@@ -2782,6 +2787,15 @@ def decide(res: dict, colour: str) -> str:
         return "UNKNOWN"
     # NO metal-based override of the side: an open block with its metal MISSING (a defect) has no busbar either -
     # treating that as 'closed' flipped a visible defect, again and again (live 04:5x). An unsure side: look again.
+    # But a BLUE face with no metal and an open face's edges is that defect (blue 1, all metal missing): staged run 6
+    # (12-13) read it side-unsure 5 times (metal 0.001-0.003, edges 0.190-0.213) before the 3-cycle REJECT; real
+    # closed blues today: edges 0.009-0.098, open blues with metal: metal >= 0.025. So: REJECT at once.
+    if (res.get("color") == "blue" and res.get("metal", 1.0) < METAL_MISSING_MAX
+            and res.get("edges", 0.0) >= OPEN_EDGES_MIN):
+        print(f"   an open blue face with its metal missing (metal {res.get('metal'):.3f}, edges {res.get('edges'):.3f}): "
+              "REJECT")
+        res["intact"], res["defect_reason"] = False, "metal missing (open face, no metal)"
+        return "REJECT"
     if res.get("face_conf", 1.0) < 0.6:
         print(f"   unsure which side is up ({face} {res.get('face_conf'):.2f}): look again")
         return "UNKNOWN"
