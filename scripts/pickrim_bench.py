@@ -645,6 +645,15 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
     if not p["single"]:
         raise RuntimeError("the block under the camera isn't one block's size (lying on another?)")
     p["jpeg"] = jpeg
+    allb = sam_blocks(jpeg, runner, st["tcp_pose"], 1500, 150000)  # cached: FastSAM already ran on this photo
+    if allb:
+        own = p["mask"] > 0
+        others = np.zeros_like(own)
+        for c in allb:
+            cm_ = c["mask"] > 0
+            if float((cm_ & own).sum()) / max(1, int(cm_.sum())) < 0.5:
+                others |= cm_
+        p["others_mask"] = others
     return p
 
 
@@ -1826,6 +1835,8 @@ def inspect_part(part: dict) -> dict:
     fill = np.median(img[ring], axis=0) if ring.any() else np.array([128, 128, 128])
     out = img.copy()
     out[~inner] = fill.astype(np.uint8)
+    if part.get("others_mask") is not None:  # a neighbour's sliver inside the halo (live 04:53: blue edge on a black block)
+        out[part["others_mask"] & (m == 0)] = fill.astype(np.uint8)
     h, w = out.shape[:2]
     cw, ch = int(w * INSPECT_CROP), int(h * INSPECT_CROP)
     x0, y0 = (w - cw) // 2, (h - ch) // 2
@@ -1866,13 +1877,11 @@ def decide(res: dict, colour: str) -> str:
     face, intact = res.get("face"), bool(res.get("intact"))
     if res.get("color") is None or face not in ("open", "closed"):
         return "UNKNOWN"
-    # an unsure "open" with no busbar in sight is the closed side (live 03:18: open 0.51, metal 0.001 -> scored against
-    # the open template -> REJECT of what was a closed block): judge only an open side clearly seen -> flip it
-    if (face == "open" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 1.0) < 0.015
-            and res.get("color") in ("blue", "black")):
-        print(f"   unsure 'open' ({res.get('face_conf'):.2f}) with no busbar visible (metal {res.get('metal'):.3f}): "
-              "treating it as closed side up -> flip")
-        return "FLIP"
+    # NO metal-based override of the side: an open block with its metal MISSING (a defect) has no busbar either -
+    # treating that as 'closed' flipped a visible defect, again and again (live 04:5x). An unsure side: look again.
+    if res.get("face_conf", 1.0) < 0.6:
+        print(f"   unsure which side is up ({face} {res.get('face_conf'):.2f}): look again")
+        return "UNKNOWN"
     if (face == "closed" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 0.0) >= 0.015
             and res.get("color") in ("blue", "black")):  # live 04:36: closed 0.53 with the busbar showing -> look again
         print(f"   unsure 'closed' ({res.get('face_conf'):.2f}) but the busbar shows (metal {res.get('metal'):.3f}): look again")
@@ -1987,6 +1996,19 @@ def inspect_at_hover(cell, runner, stop, cand: dict):
         route = decide(res, colour)
     print(f"   INSPECTION: {res.get('explanation', '')} | intact {res.get('intact')} "
           f"(conf {res.get('confidence')}) {res.get('defect_reason') or ''} -> {route}")
+    if route == "REJECT" and not (part.get("refined") or part.get("split")):
+        # a reject wastes a block if it's wrong (live 04:53: a good black block rejected): confirm it from a hover
+        # re-centred on the block as measured; disagreement -> set aside for this cycle
+        hover_over(cell, runner, stop, part["c"], colour)
+        part2 = block_at_hover(cell, runner, colour, runner._target_xyz, expect=dict(cand, c=part["c"]))
+        part2["survey_pts"] = cand.get("pts")
+        res2 = inspect_part(part2)
+        route2 = decide(res2, colour)
+        print(f"   SECOND LOOK: {res2.get('explanation', '')[-60:]} | intact {res2.get('intact')} -> {route2}")
+        if route2 == "REJECT":
+            return route, part2, colour
+        print(f"   the two looks disagree (REJECT / {route2}): not rejecting on that - setting it aside")
+        return "UNKNOWN", part2, colour
     return route, part, colour
 
 
@@ -2039,9 +2061,10 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                     route = "ISOLATE"
                 elif route == "KIT":
                     print("   it touches another block, but a cut-out outline only ever looks worse: KIT stands")
-            elif route == "UNKNOWN":
-                print("   can't read this block: leaving it")
-                return False
+            elif route == "UNKNOWN":  # still unsure after the second look: set it aside, go on with the others
+                SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
+                print("   still can't tell which side is up: setting it aside for this cycle")
+                continue
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
             break
         except RuntimeError as e:
