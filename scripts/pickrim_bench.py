@@ -582,7 +582,7 @@ def _kw_ok(fn, kw: dict) -> dict:
 
 
 FAST = {"on": False, "lin": 0.15, "clear_m": 0.03, "held_m": 0.008, "rim_ref_m": 0.125, "pre_tips_m": 0.045,
-        "descent": False, "log": None, "split_margin_m": 0.002, "ik_speed": None}
+        "descent": False, "log": None, "split_margin_m": 0.002, "ik_speed": None, "inbin": None}
 # --fast (Yubo's review 09:51: approach OK in principle, opt-in, every contact move unchanged): a move_l asked for at
 # the default speed runs at FAST["lin"] only when the fingertips - and a held block, held_m below them - stay at least
 # clear_m above max(the grey bin's rim, rim_ref_m: the boxes' rims) at BOTH ends: a straight line between two such
@@ -659,6 +659,11 @@ def move_l(runner, xyz, q, stop, **kw):
                 k2["label"] = f"{kw.get('label') or 'move'}:{'slow' if descending else 'fast'}-part"
                 move_l(runner, mid, q, stop, **k1)
                 return move_l(runner, xyz, q, stop, **k2)
+    if FAST["on"] and FAST["inbin"] and kw.get("speed") is None:
+        # --fast-inbin (Stanley 12-13, 'quite slow'): a default-speed move_l the --fast rule keeps slow (under the
+        # rims) is a NON-contact move by construction - every contact move passes its own explicit speed (feel 5 mm/s,
+        # drag 2 cm/s, set-downs 1 cm/s) and the guarded descent is the runner's own (runner.move_l_speed, untouched)
+        kw["speed"] = FAST["inbin"]
     if FAST["log"] is not None:
         try:
             start = list(runner.cell.state()["tcp_pose"])
@@ -2645,6 +2650,8 @@ def low_approach_target(runner, cur, x: float, y: float, grasp_z: float, above_z
     return None
 
 
+FAST_INBIN_MAX = 0.08  # --fast-inbin cap (m/s): below every --fast speed used (0.10-0.15), so the after-run check
+                       # (fast legs = speed == FAST['lin']) never confuses the two
 RIM_TURN_CLEAR_M = 0.015  # low approach: tips this far over the grey bin's rim for a turn near the walls
 
 
@@ -3766,6 +3773,9 @@ def main() -> int:
                     "data/inspector/model_live.json if it exists (refit 2026-12-13 with Yubo's capture-mode shots, framed as "
                     "the bench's hover frames blocks: today's falsely rejected good blocks pass, the caught defects still "
                     "caught), else the team's data/inspector/model.json. '' = the team's")
+    ap.add_argument("--fast-inbin", type=float, default=None, metavar="M_PER_S",
+                    help=f"with --fast: default-speed (non-contact) move_l legs under the rims at this speed (max "
+                         f"{FAST_INBIN_MAX}); contact moves and the guarded descent unchanged. Off by default")
     ap.add_argument("--no-low-approach", action="store_true",
                     help="turn the claw to the grasp angle up at the transit height (the old route), never at hover height")
     ap.add_argument("--black-metal-gate", action="store_true",
@@ -3830,6 +3840,10 @@ def main() -> int:
         FAST["on"], FAST["lin"] = True, min(0.15, float(args.fast_speed))
         if args.fast_descent is not None:
             FAST["descent"], FAST["pre_tips_m"] = True, max(0.04, float(args.fast_descent))
+        if getattr(args, "fast_inbin", None):
+            FAST["inbin"] = min(FAST_INBIN_MAX, max(0.01, float(args.fast_inbin)))
+            print(f"--fast-inbin: non-contact move_l legs under the rims at {FAST['inbin']:.2f} m/s (contact moves and "
+                  "the guarded descent keep their own speeds)")
         FAST["ik_speed"] = runner.move_j_speed  # the IK fallback inside move_l keeps it (_ik_speed)
         runner.move_j_speed = 0.25
         FAST["log"] = []  # every move, checked after the run (fast_log_report)
@@ -3980,6 +3994,7 @@ def fast_log_report(runner) -> None:
     lows = [min(float(m["start"][2]), float(m["end"][2])) - _T.FINGERTIP_BELOW_TCP_M - FAST["held_m"] for m in fast]
     bad = [m for m, lo in zip(fast, lows) if lo < thr - 1e-4]
     pre = [m for m in log if m.get("label") == "fast:pre-descent"]
+    inbin = [m for m in log if m["kind"] == "move_l" and FAST["inbin"] and m.get("speed") == FAST["inbin"]]
     OUT.mkdir(parents=True, exist_ok=True)
     f = OUT / f"fast_moves_{time.strftime('%H%M%S')}.json"
     f.write_text(json.dumps(log, default=float))
@@ -3989,6 +4004,8 @@ def fast_log_report(runner) -> None:
           + (f" -> {[m.get('label') for m in bad]}" if bad else " (none)"))
     print(f"  fast grasp descents: {len(pre)} ({'--fast-descent on' if FAST['descent'] else 'off'}); "
           f"move_j at {runner.move_j_speed} rad/s")
+    if FAST["inbin"]:
+        print(f"  in-bin non-contact move_l legs at {FAST['inbin']} m/s (--fast-inbin): {len(inbin)}")
 
 
 if __name__ == "__main__":
