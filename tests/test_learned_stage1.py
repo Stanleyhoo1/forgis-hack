@@ -24,13 +24,6 @@ from forgis.orchestrator import (  # noqa: E402
 PROMPT = "approach and inspect the blue terminal block"
 
 
-@pytest.fixture(autouse=True)
-def _own_stop_latch(tmp_path, monkeypatch):
-    """No test reads this machine's cell-monitor STOP latch (or another test file's)."""
-    monkeypatch.setenv("FORGIS_STOP_LATCH", str(tmp_path / "stop_latch"))
-    return tmp_path / "stop_latch"
-
-
 def frame(cx=320, cy=240, bgr=(200, 90, 20)):
     img = np.full((480, 640, 3), 170, np.uint8)
     cv2.rectangle(img, (cx - 40, cy - 25), (cx + 40, cy + 25), bgr, -1)
@@ -677,7 +670,8 @@ def test_a_runner_estop_latches_the_orchestrator_and_nothing_lifts():
     assert lifts == []
 
 
-@pytest.mark.parametrize("text,trips", [("old", False), (b"\xff\xfe", True), ("new", True)])
+@pytest.mark.parametrize("text,trips", [("old", False), (b"\xff\xfe", True), ("nan", True), ("inf", True),
+                                        ("new", True), ("unreadable", True)])
 def test_stop_latch_time(_own_stop_latch, text, trips):
     import os
     import time as _time
@@ -688,12 +682,14 @@ def test_stop_latch_time(_own_stop_latch, text, trips):
         _own_stop_latch.write_text(f"{runner._stop_latch_since - 5.0}")
     elif text == "new":
         _own_stop_latch.write_text(f"{_time.time()}")
-    else:  # not text: the file's own time counts
-        _own_stop_latch.write_bytes(text)
+    elif text == "unreadable":  # fails closed: only a missing file means no STOP
+        _own_stop_latch.mkdir()
+    else:  # not a finite time: the file's own time counts: the file's own time counts
+        _own_stop_latch.write_bytes(text if isinstance(text, bytes) else text.encode())
         os.utime(_own_stop_latch, (runner._stop_latch_since,) * 2)
     assert runner._check_stop_latch() is trips
     assert runner._estop_latched.is_set() is trips
-    if trips:  # Reset clears it until the next STOP
+    if trips and text != "unreadable":  # Reset clears it until the next STOP
         _time.sleep(0.01)
         runner.clear_estop_latch()
         assert not runner._check_stop_latch() and not runner._estop_latched.is_set()

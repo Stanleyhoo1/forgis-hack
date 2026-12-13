@@ -920,10 +920,14 @@ class LiveCellPolicyRunner:
         try:
             try:
                 t = float(path.read_text().strip())
-            except ValueError:  # unreadable text: the file's time instead
+                if not math.isfinite(t):
+                    raise ValueError(t)
+            except ValueError:  # not a finite time: the file's time instead
                 t = path.stat().st_mtime
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError:
+            t = math.inf  # there but unreadable: fail closed
         if t >= self._stop_latch_since and not self._estop_latched.is_set():
             self.emergency_stop()
         return t >= self._stop_latch_since
