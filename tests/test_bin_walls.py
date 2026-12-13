@@ -209,3 +209,67 @@ def test_runner_uses_the_widest_of_now_and_the_asked_opening():
     r.policy_fn = policy
     res = r.run_stage1("pick the blue block", threading.Event())
     assert res.error_kind == "wall_violation", res.reason
+
+
+def _tilted_frame(theta_deg, tips_xyz):
+    """base_T_tool0 with tool x along base x tilted theta about base y: the parts above the tips lean toward +x."""
+    th = np.radians(theta_deg)
+    Z = np.array([-np.sin(th), 0.0, -np.cos(th)])
+    X = np.array([np.cos(th), 0.0, -np.sin(th)])
+    T = np.eye(4)
+    T[:3, 0], T[:3, 1], T[:3, 2] = X, np.cross(Z, X), Z
+    T[:3, 3] = np.asarray(tips_xyz) - 0.272 * Z
+    return T
+
+
+def test_a_tilted_finger_edge_crossing_the_rim_height_is_checked_where_it_crosses():
+    walls = bw.load_walls()
+    gate = walls["top_z"] + bw.WALL_TOP_MARGIN_M
+    y, z = 0.59, gate - 0.01
+    a, sl = walls["lines"]["x_max"]
+    fa, fb, fc = walls["floor_abc"]
+    face = a + sl * y + (z - (fa * 0.3 + fb * y + fc)) * walls["tan_draft"]
+    T = _tilted_frame(20.0, [face - 0.012 - 0.005 * np.cos(np.radians(20)), y, z])
+    tip = [p for n, p in bw.tool_corners(T, 0.0) if n == "pink fingertips"]
+    assert min(bw._wall_clearances(p, walls)["x_max"] for p in tip) > bw.WALL_CLEARANCE_M   # the tips alone clear
+    ok, why = bw.check_frames([T], 0.0, walls)
+    assert not ok and "pink" in why and "x_max" in why, why
+
+
+def test_fingers_opening_past_the_band_are_still_checked():
+    walls = bw.load_walls()
+    y, z = 0.59, walls["top_z"] - 0.03
+    a, sl = walls["lines"]["x_max"]
+    T = _tilted_frame(0.0, [a + sl * y - 0.005, y, z])  # axis 12 mm inside x_max (draft), open tips 63 mm past it
+    ok, why = bw.check_frames([T], bw.tip_gap_m(OPEN), walls)
+    assert not ok and "x_max" in why, why
+    T = _tilted_frame(0.0, [a + sl * y + 0.30, y, z])   # the whole tool well past the bin
+    assert bw.check_frames([T], bw.tip_gap_m(OPEN), walls)[0]
+
+
+def test_a_width_range_checks_every_opening_between():
+    q = q_of("trial2_first_run_end")
+    batch = chunk(q, lowered(q, 0.13))
+    assert not bw.check_batch(batch, current=q, width_m=(CLOSED, OPEN))[0]
+    assert bw.check_batch(batch, current=q, width_m=(CLOSED, CLOSED))[0]
+
+
+def test_runner_counts_an_opening_still_under_way():
+    q = q_of("trial2_first_run_end")
+    goal = lowered(q, 0.13)
+    cell = _Cell(q, width=CLOSED)        # the reading lags: still closed
+    cell.gripper_move = lambda w, f: cell.events.append(("gripper_move", w))
+    calls = []
+
+    def policy(obs, _task):
+        calls.append(1)
+        here = np.asarray(obs["position"])
+        if len(calls) == 1:
+            return np.tile(here, (16, 1)), 0.0                       # stay put, open the gripper
+        return np.array(chunk(here, goal, 16)), 1.0                  # descend by the wall, asking closed
+
+    r = _runner(cell, goal, True)
+    r.policy_fn, r.stage1_timeout_s, r.step_s = policy, 5.0, 0.01
+    res = r.run_stage1("pick the blue block", threading.Event())
+    assert len(calls) == 2, res.reason
+    assert res.error_kind == "wall_violation", res.reason

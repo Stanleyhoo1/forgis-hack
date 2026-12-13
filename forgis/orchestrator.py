@@ -1041,9 +1041,11 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
-                    # the gripper's widest of now and what this chunk asks for: it may open while the chunk runs
+                    # every opening the gripper may pass through while the chunk runs: from now (width_m) to the
+                    # target it is still heading for (gripper._wanted) and to the one this chunk asks for
                     asked_w = None if grip_act is None else self._width_from_action(grip_act)
-                    wall_w = None if width_m is None else max(width_m, asked_w if asked_w is not None else width_m)
+                    ws = [w for w in (width_m, gripper._wanted, asked_w) if w is not None]
+                    wall_w = None if width_m is None else (min(ws), max(ws))
                     wall_ok, wall_reason = self.wall_checker(positions, current=q_send, width_m=wall_w)
                     if not wall_ok:
                         # like a refused waypoint, not an E-STOP: end this servo, the orchestrator lifts straight up
