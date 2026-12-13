@@ -18,26 +18,28 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pickrim_bench as pb  # noqa: E402
 
 
-class Refused(Exception):
+class Refused(Exception):  # cam1_present_test.Refused: raised before anything is sent
     pass
 
 
-class MotionError(Exception):
+class MotionError(Exception):  # cam1_present_test.MotionError: after the arm moved
     pass
 
 
-class Stopped(Exception):
+class Stopped(BaseException):  # cam1_inspect.Stopped is a BaseException
     pass
 
 
-def _mod(result=None, exc=None, calls=None):
+def _mod(result=None, exc=None, calls=None, keys=("blue_open_length",)):
     def present_and_inspect(cell, colour, **kw):
         calls.append((colour, kw))
         if exc is not None:
             raise exc
         return result
-    return SimpleNamespace(present_and_inspect=present_and_inspect, Refused=Refused, MotionError=MotionError,
-                           Stopped=Stopped)
+    model = SimpleNamespace(has=lambda k: k in keys)
+    return SimpleNamespace(present_and_inspect=present_and_inspect, Stopped=Stopped,
+                           cpt=lambda: SimpleNamespace(Refused=Refused, MotionError=MotionError),
+                           model_key=lambda c, f, g: f"{c}_{f}_{g}", load_model=lambda: model)
 
 
 @pytest.fixture
@@ -65,12 +67,19 @@ def test_verdicts(setup, verdict, route):
     assert pb.CAM1["state"] == "ok"
 
 
-def test_no_model_stops_further_trips(setup):
+def test_a_colour_without_a_model_rim_flips_without_the_trip(setup):
+    runner, moves, calls, use = setup
+    use(result={"verdict": "pass"})
+    assert pb.cam1_route(None, runner, threading.Event(), "black") is None
+    assert moves == [] and calls == []  # nothing moved, nothing presented
+    assert pb.cam1_route(None, runner, threading.Event(), "blue") == "KIT"  # blue still goes to cam1
+
+
+def test_no_model_verdict_rim_flips_and_keeps_cam1_for_other_colours(setup):
     runner, moves, calls, use = setup
     use(result={"verdict": "no_model"})
-    assert pb.cam1_route(None, runner, threading.Event(), "black") is None
-    assert pb.CAM1["state"] == "no_model"
-    assert pb.cam1_module() is None  # the next cycle rim-flips without a trip
+    assert pb.cam1_route(None, runner, threading.Event(), "blue") is None
+    assert pb.cam1_module() is not None
 
 
 def test_refused_before_motion_is_a_rim_flip(setup):
@@ -80,7 +89,7 @@ def test_refused_before_motion_is_a_rim_flip(setup):
 
 
 @pytest.mark.parametrize("exc", [MotionError("move_j failed"), Stopped("stop pressed"), RuntimeError("odd"),
-                                 ValueError("bad pose")])
+                                 ValueError("bad pose"), Exception("a cell error")])
 def test_anything_after_it_may_have_moved_ends_the_run(setup, exc):
     runner, moves, calls, use = setup
     use(exc=exc)
@@ -100,3 +109,24 @@ def test_without_cam1_nothing_moves(monkeypatch):
     runner = SimpleNamespace(_move_pose=lambda name, stop: moves.append(name))
     assert pb.cam1_route(None, runner, threading.Event(), "blue") is None
     assert moves == []
+
+
+def test_a_bench_abort_passes_through(setup):
+    runner, moves, calls, use = setup
+    use(exc=pb.RunAborted("monitor STOP"))
+    with pytest.raises(pb.RunAborted):
+        pb.cam1_route(None, runner, threading.Event(), "blue")
+
+
+def test_the_real_module_loads_with_its_blue_model(monkeypatch):
+    """Yubo's forgis/cam1_inspect.py from this checkout: loads (with its motion script), blue has a model, black and
+    beige don't (12-13)."""
+    monkeypatch.setitem(pb.CAM1, "on", True)
+    monkeypatch.setitem(pb.CAM1, "state", "unknown")
+    monkeypatch.setitem(pb.CAM1, "mod", None)
+    m = pb.cam1_module()
+    assert m is not None and Path(m.__file__).resolve() == ROOT / "forgis" / "cam1_inspect.py"
+    assert issubclass(m.cpt().Refused, Exception) and issubclass(m.Stopped, BaseException)
+    model = m.load_model()
+    assert model.has(m.model_key("blue", "open", "length"))
+    assert not model.has(m.model_key("black", "open", "length"))

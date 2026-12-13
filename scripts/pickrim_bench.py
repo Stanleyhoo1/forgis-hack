@@ -2728,23 +2728,39 @@ CAM1 = {"on": False, "mod": None, "state": "unknown", "speed": 0.10}  # --cam1, 
 
 
 def cam1_module():
-    """forgis.cam1_inspect (Yubo, 2026-12-13, in progress): None until the file exists / imports."""
+    """forgis/cam1_inspect.py (Yubo, branch yubo/cam1-inspect, merged here): None until it exists / imports. Looked for
+    in THIS checkout first (it finds its model, data/inspector/cam1_model.json, and the reviewed motion script,
+    scripts/cam1_present_test.py, next to itself), then REPO. It imports forgis.defect, which the arm library the
+    demo runs (FLIP_WT, #34 aa594ff) doesn't have: the bench's own copy (_main_defect, main's forgis/defect.py,
+    byte-identical to the one cam1_inspect was fitted with, md5 07401414) is registered under that name first."""
     if not CAM1["on"] or CAM1["state"] in ("off", "no_model"):
         return None
     if CAM1["mod"] is None:
         import importlib.util
-        f = REPO / "forgis" / "cam1_inspect.py"
+        here = Path(__file__).resolve().parents[1] / "forgis" / "cam1_inspect.py"
+        f = here if here.exists() else REPO / "forgis" / "cam1_inspect.py"
         if not f.exists():
             print(f"   cam1: {f} isn't there yet: rim flips as before")
             CAM1["state"] = "off"
             return None
         try:
+            try:
+                importlib.import_module("forgis.defect")
+            except ImportError:
+                sys.modules["forgis.defect"] = _main_defect()
             spec = importlib.util.spec_from_file_location("forgis_cam1_inspect", f)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules["forgis_cam1_inspect"] = mod  # its dataclasses look their module up there while it loads
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop("forgis_cam1_inspect", None)
+                raise
+            mod.cpt()  # the motion script (Refused / MotionError live there): load it now, before any motion
             CAM1["mod"] = mod
-        except Exception as e:  # noqa: BLE001 - any import problem: no cam1, the bench goes on
-            print(f"   cam1: can't load forgis/cam1_inspect.py ({e}): rim flips as before")
+            print(f"   cam1: {f} loaded (model {mod.DEFAULT_MODEL})")
+        except Exception as e:  # noqa: BLE001 - any import problem: no cam1, the bench goes on (nothing moved yet)
+            print(f"   cam1: can't load {f} ({e}): rim flips as before")
             CAM1["state"] = "off"
             return None
     return CAM1["mod"]
@@ -2756,21 +2772,37 @@ def cam1_usable() -> bool:
 
 def cam1_route(cell, runner, stop, colour: str):
     """The block HELD: move_j to source_above, cam1_inspect.present_and_inspect shows cam1 the face that was down
-    (closed side up -> its open face) and brings it back, still held. 'KIT' / 'REJECT', or None: no verdict (no model,
-    no view, Refused) -> the caller rim-flips as before. Stanley: no flips / set-downs where cam1 can judge.
-    Yubo's contract (12-13): present_and_inspect(cell, colour, face='open', grip='length', confirmed=True,
-    should_stop=...). Refused is raised BEFORE any motion -> rim flip. MotionError / Stopped, or anything else raised
-    once it may have moved -> the run ends (RunAborted): the arm stays where it is, possibly near cam1, holding the
-    block - a person takes over."""
+    (closed side up -> its open face) and brings it back, still held. 'KIT' / 'REJECT', or None: no verdict (no model
+    for the colour, no view, Refused) -> the caller rim-flips as before. Stanley: no flips / set-downs where cam1 can
+    judge. Yubo's contract (12-13): present_and_inspect(cell, colour, face='open', grip='length', confirmed=True,
+    should_stop=...). cam1_present_test.Refused is raised BEFORE any motion -> rim flip. cam1_present_test.MotionError,
+    cam1_inspect.Stopped (a BaseException), the cell's errors, anything else -> RunAborted: the run ends with the arm
+    where it is - possibly at cam1's presenting pose holding the block - and a person takes over."""
     m = cam1_module()
     if m is None:
         return None
-    refused = getattr(m, "Refused", None)
+    try:
+        refused = m.cpt().Refused
+    except Exception:  # noqa: BLE001
+        refused = None
+    try:  # no fitted model for this colour (black / beige today): rim flip without the trip (~30 s)
+        key = m.model_key(colour, "open", "length")
+        if not m.load_model().has(key):
+            print(f"   cam1: no model for {key} yet: rim flip")
+            return None
+    except Exception as e:  # noqa: BLE001 - an unreadable model: no cam1 this run, nothing moved
+        print(f"   cam1: model unusable ({e}): rim flips as before")
+        CAM1["state"] = "off"
+        return None
     runner._move_pose("source_above", stop)
     try:
-        r = m.present_and_inspect(cell, colour, face="open", grip="length", confirmed=True,
-                                  should_stop=stop.is_set)
-    except Exception as e:  # noqa: BLE001
+        r = m.present_and_inspect(cell, colour, face="open", grip="length", confirmed=True, speed=CAM1["speed"],
+                                  should_stop=stop.is_set, say=lambda *a, **k: print("   cam1:", *a))
+    except RunAborted:
+        raise
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:  # noqa: BLE001 - Stopped is a BaseException
         if refused is not None and isinstance(e, refused):
             print(f"   cam1 refused before moving ({e}): rim flip instead")
             return None
@@ -2781,8 +2813,7 @@ def cam1_route(cell, runner, stop, colour: str):
     v = r.get("verdict")
     print(f"   CAM1: {v} (score {r.get('score')}, tau {r.get('tau')}) {r.get('reason') or ''}")
     if v == "no_model":
-        CAM1["state"] = "no_model"  # not fitted yet: no more trips this run
-        return None
+        return None  # no model for THIS colour (black / beige today): rim flip; blue still goes to cam1
     CAM1["state"] = "ok"
     return {"pass": "KIT", "defect": "REJECT"}.get(v)  # no_view, refused colours, anything else: rim flip
 
