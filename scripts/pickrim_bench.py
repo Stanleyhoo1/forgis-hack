@@ -1,0 +1,853 @@
+"""Flip bench. Main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
+2026-12-13 00:36: held open side up, landed closed side up).
+
+    # from a checkout of this branch; FORGIS_REPO = a checkout holding .env (the cell address/token, never copied)
+    FORGIS_REPO=~/forgis-hack python scripts/pickrim_bench.py --mode pickrim --colour blue --rim-wall east --auto \
+        --air-margin 0.010
+
+pickrim: survey (#34 run_stage1) -> hover -> measure the block from the close-up (corners deprojected) -> grip across
+its short side (or its long side; --grip auto tries short first, long on the retry), the claw up to 30 deg off the block
+when the exact angle clips a wall (pre-open widened; closing squares it up) -> close 20 mm INSIDE the block's width at
+40 N (our soft pink tips absorb a 7 mm close-stop and hold nothing) -> cam2 checks it is held (blob area + patch NCC
+vs a reference taken closed at the bottom; the width can't tell with soft tips) -> lift -> lay it over a wall's rim
+(near/east/west; east/west land it in the flat-pick zone), centre 8 mm inside the rim edge, underside 5 mm over the
+rim -> open: it tips over into the bin, flipped -> photo of the landing spot, OPEN/CLOSED side up.
+--air-margin: the wall check's air round the 2F-140 parts under the rim (runner default 0.020 m; Stanley ran 0.010).
+Other modes: rim (hand-over + rim flip), pick/block/empty/plan (the older tilt-release flip; needs #37's planner).
+--auto: no Enter between moves (someone stays at the e-stop). Ctrl-C stops the arm at any time.
+Photos go to data/pickrim_bench/ (FLIP_OUT to change).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+import os  # noqa: E402
+# which checkout's forgis/ to run: wt_flip (#37's flip branch) by default, FLIP_WT=.../wt_pick for #34's latest
+WT = Path(os.environ.get("FLIP_WT", Path(__file__).resolve().parents[1]))  # the checkout whose forgis/ runs
+# .env and forgis/defect.py (main's inspector): this checkout, else FORGIS_REPO (a main checkout)
+REPO = WT if (WT / "forgis" / "defect.py").exists() else Path(os.environ.get("FORGIS_REPO", WT))
+sys.path.insert(0, str(WT))
+from dotenv import load_dotenv  # noqa: E402
+
+for _env in (WT / ".env", REPO / ".env", Path(os.environ.get("FORGIS_REPO", WT)) / ".env"):
+    if _env.exists():  # the cell address/token (never copied here)
+        load_dotenv(_env)
+        break
+from forgis.cell import connect  # noqa: E402
+from forgis.fallback_pick import FallbackPolicyRunner  # noqa: E402
+
+OUT = Path(os.environ.get("FLIP_OUT", WT / "data" / "pickrim_bench"))  # photos: bottom/ref/checks/results
+AUTO = False
+
+
+def ask(msg: str, required: bool = False) -> bool:
+    """In --auto mode only `required` steps wait for Enter; the rest just print and go."""
+    if AUTO and not required:
+        print(f"-> {msg}", flush=True)
+        return True
+    return input(f"{msg}  [Enter = go, q = abort] ").strip().lower() != "q"
+
+
+def show(wps) -> None:
+    for i, wp in enumerate(wps):
+        print(f"  {i}. {wp.name:18s} tcp {[round(v, 3) for v in wp.xyz]}  tilt {wp.tilt_deg:5.1f}  "
+              f"tips {wp.tips_above_pad_m * 100:5.1f} cm above the pad  gripper {wp.gripper_action or '-'}")
+
+
+def rot(q) -> np.ndarray:
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def move(runner, stop, xyz, quat, mono, label) -> None:
+    runner._safe_move_l([float(v) for v in xyz], list(quat), stop, check_walls=False, check_platform=False,
+                        monotonic_z_dir=mono, label=label)
+
+
+def push_over(cell, runner, stop, wps, args, at_xy=None) -> bool:
+    """Topple a block standing on its end onto the face that faced the flange in the grip (the closed face, when it
+    was handed over open side down): push toward the horizontal part of -tool_z at release, closed fingertips
+    ~4 cm above the pad (above the standing block's centre of mass). A block already lying flat (5 mm tall) is
+    passed over untouched."""
+    rel = next(w for w in wps if w.name == "release_tilted")
+    up = next(w for w in wps if w.name == "restore_vertical")
+    u = -rot(rel.quat)[:2, 2]
+    u = u / max(1e-9, float(np.linalg.norm(u)))
+    block = np.array(at_xy if at_xy is not None else rel.tips_xyz[:2])
+    push_tcp_z = float(runner.floor.table_z_m) + args.push_height + 0.032  # tips 32 mm below the TCP (tool.py)
+    start, end, high = block - 0.045 * u, block + 0.025 * u, float(up.xyz[2])
+    print(f"   push toward {u.round(2)}, block expected near {block.round(3)}, tips {args.push_height * 100:.0f} cm up")
+    if not ask("P1) close the gripper (the closed tips push)"):
+        return False
+    cell.gripper_move(0.0148, 18.0)
+    for label, xyz, mono in (("P2) over the push start", [*start, high], None),
+                             ("P3) down beside the block", [*start, push_tcp_z], "down"),
+                             ("P4) PUSH across", [*end, push_tcp_z], None),
+                             ("P5) straight up", [*end, high], "up")):
+        if not ask(f"{label}: tcp {[round(float(v), 3) for v in xyz]}"):
+            return False
+        move(runner, stop, xyz, up.quat, mono, f"push:{label[:3]}")
+    return True
+
+
+def which_side_up(jpeg: bytes) -> str:
+    """The inspector's face guess for the block nearest the image centre (main's fitted model, else defaults)."""
+    try:
+        import cv2
+        import importlib.util
+        # PR #37's branch predates forgis/defect.py: load main's copy by path (it only needs forgis.anomaly)
+        spec = importlib.util.spec_from_file_location("main_defect", REPO / "forgis" / "defect.py")
+        defect = importlib.util.module_from_spec(spec)
+        sys.modules["main_defect"] = defect
+        spec.loader.exec_module(defect)
+        from forgis.inspector import center_crop_jpeg
+        img = cv2.imdecode(np.frombuffer(center_crop_jpeg(jpeg, 0.65, repair_tears=True), np.uint8), cv2.IMREAD_COLOR)
+        b = defect.find_block(img)
+        if b is None:
+            return "no block found near the centre (look at the photo)"
+        face, conf = defect.load_model(REPO / "data" / "inspector" / "model.json").face(b.color, defect.face_features(img, b))
+        return f"{b.color}, {face.upper()} side up ({conf:.2f})"
+    except Exception as e:  # the photo is what counts
+        return f"(face check failed: {type(e).__name__})"
+
+
+PAD_XY, PAD_HALF = (0.561, 0.343), 0.15  # the taped pad (16.6 cm) and where a bounce lands; static things are diffed out
+
+
+def _main_defect():
+    import importlib.util
+    if "main_defect" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("main_defect", REPO / "forgis" / "defect.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["main_defect"] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules["main_defect"]
+
+
+def look(cell, runner, ref=None):
+    """Photo of the pad from above -> ('flat' | 'standing' | 'none', xy on the pad or None, jpeg). A block lying
+    flat shows its whole face (a blob < 2.2:1); standing on its end it shows only the end, a sliver >= 3:1. Only
+    blobs whose position lies on the pad count, so the blue ruler / scissors next to it can't trigger a push."""
+    import cv2
+    st = cell.state()
+    jpeg = cell.image("cam2")
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    masks = _main_defect().colour_masks(img)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    if ref is not None and ref.shape == img.shape:  # only what changed since the empty-pad photo (same pose)
+        diff = cv2.absdiff(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)) > 30
+        diff = cv2.dilate(diff.astype(np.uint8), k, iterations=2) > 0
+        masks = {c: m & diff for c, m in masks.items()}
+    best = None
+    for m in masks.values():
+        mu = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, k), cv2.MORPH_OPEN, k)
+        for c in cv2.findContours(mu, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+            area = float(cv2.contourArea(c))
+            if not (60 <= area <= 5000):
+                continue  # a block ~50 cm below the camera is ~1500 px flat, ~100-300 px standing
+            bx, by, bw, bh = cv2.boundingRect(c)
+            if bx <= 1 or by <= 1 or bx + bw >= w - 1 or by + bh >= h - 1 or by + bh > 0.62 * h:
+                continue  # touches the frame / reaches into the gripper's own fingers at the bottom
+            (cx, cy), (rw, rh), _ = cv2.minAreaRect(c)
+            aspect = max(rw, rh) / max(1.0, min(rw, rh))
+            xyz = runner.calib.pixel_to_plane_base(cx, cy, w, h, st["tcp_pose"],
+                                                   plane_z_m=float(runner.floor.table_z_m) + 0.03)
+            if xyz is None or max(abs(xyz[0] - PAD_XY[0]), abs(xyz[1] - PAD_XY[1])) > PAD_HALF:
+                continue
+            kind = "flat" if (aspect < 2.2 and area >= 500) else ("standing" if (aspect >= 3.0 and area <= 1500) else None)
+            if kind and (best is None or area > best[2]):
+                best = (kind, (float(xyz[0]), float(xyz[1])), area, round(aspect, 1))
+    if best is None:
+        return "none", None, jpeg
+    print(f"   look: {best[0]} block at {np.round(best[1], 3)} (blob {best[2]:.0f} px, {best[3]}:1)")
+    return best[0], best[1], jpeg
+
+
+def one_flip(cell, runner, stop, args, n: int) -> bool:
+    print(f"\n===== flip {n} =====")
+    ask("1) to staging_above")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    if args.mode == "block":
+        cell.gripper_move(0.1384, 18.0)
+        if not ask("2) HAND IT THE BLOCK: open side DOWN, fingers on its two long edges (take the last one off the pad)",
+                   required=True):
+            return False
+        cell.gripper_move(0.0148, 18.0)
+        time.sleep(1.0)
+        w = cell.gripper_state().get("width", 0.0)
+        ref = __import__("cv2").imdecode(np.frombuffer(cell.image("cam2"), np.uint8), 1)  # the pad, empty
+        print(f"   gripper reading {w * 1000:.1f} mm ({'holding' if w > 0.025 else 'EMPTY'})")
+        if w <= 0.025 and not ask("   no block held; carry on anyway?", required=True):
+            return False
+    else:
+        cell.gripper_move(0.0148, 18.0)
+        ref = __import__("cv2").imdecode(np.frombuffer(cell.image("cam2"), np.uint8), 1)
+    s = cell.state()
+    wps = runner.plan_tilt_release_flip(list(s["tcp_pose"]), q_start=list(s["position"]), require_fk=True)
+    show(wps)
+    for i, wp in enumerate(wps):
+        if not ask(f"{i + 3}) {wp.name}: tcp {[round(v, 3) for v in wp.xyz]}, tilt {wp.tilt_deg:.0f} deg"):
+            return False
+        mono = "down" if wp.name == "release_tilted" else ("up" if wp.name == "retreat_tilted" else None)
+        move(runner, stop, wp.xyz, wp.quat, mono, f"flip:{wp.name}")
+        if wp.gripper_action == "open":
+            ask("   open (release)")
+            cell.gripper_open()
+            time.sleep(1.0)
+    ask("back to staging_above to look at the pad")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    time.sleep(0.6)
+    kind, xy, _ = look(cell, runner, ref)
+    if kind == "standing":
+        print("   the block is STANDING on its end: pushing it over")
+        if not push_over(cell, runner, stop, wps, args, at_xy=xy):
+            return False
+        ask("back to staging_above, photo")
+        print("  ", runner._move_pose("staging_above", stop_event=stop))
+        time.sleep(0.6)
+    elif kind == "none":
+        print("   no block seen on the pad: it may have bounced off (check the table)")
+    OUT.mkdir(parents=True, exist_ok=True)
+    jpeg = cell.image("cam2")
+    p = OUT / f"flip_result_{time.strftime('%H%M%S')}.jpg"
+    p.write_bytes(jpeg)
+    print(f"   photo: {p}\n   RESULT: {which_side_up(jpeg)}")
+    return True
+
+
+def pick_and_flip(cell, runner, stop, args, n: int) -> bool:
+    """PR #34's scripted pick from the source bin (survey -> hover -> grasp -> lift) and PR #37's flip (stage 2 with
+    RouteDecision.FLIP: staging_above -> tilt -> drop on the pad), then look and push it over if it stands."""
+    from forgis.kit_state import RouteDecision
+
+    print(f"\n===== pick + flip {n} ({args.colour}) =====")
+    ask("1) to staging_above: photo of the empty pad (clear the pad first)")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    time.sleep(0.6)
+    ref = __import__("cv2").imdecode(np.frombuffer(cell.image("cam2"), np.uint8), 1)
+    prompt = f"approach and inspect the {args.colour} terminal block"
+    ask(f"2) survey the bin from source_above and hover over a {args.colour} block")
+    r1 = runner.run_stage1(prompt, stop, needed_colors=(args.colour,))
+    print(f"   stage 1: ok={r1.ok} {r1.reason}")
+    if not r1.ok:
+        return False
+    if not ask(f"3) GRASP: go down into the bin to the {args.colour} block, grasp, lift, then flip on the pad",
+               required=(n == 1)):
+        return False
+    r2 = runner.run_stage2(prompt, RouteDecision.FLIP, stop, expected_color=args.colour)
+    print(f"   stage 2 (grasp + flip): ok={r2.ok} {r2.reason}")
+    if not r2.ok:
+        return False
+    s = cell.state()
+    wps = runner.plan_tilt_release_flip(list(s["tcp_pose"]), q_start=list(s["position"]), require_fk=True)
+    ask("4) back to staging_above to look at the pad")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    time.sleep(0.6)
+    kind, xy, _ = look(cell, runner, ref)
+    if kind == "standing":
+        print("   STANDING on its end: pushing it over")
+        if not push_over(cell, runner, stop, wps, args, at_xy=xy):
+            return False
+        print("  ", runner._move_pose("staging_above", stop_event=stop))
+        time.sleep(0.6)
+    elif kind == "none":
+        print("   no block seen near the pad: it may have bounced further (check the table)")
+    jpeg = cell.image("cam2")
+    p = OUT / f"flip_result_{time.strftime('%H%M%S')}.jpg"
+    p.write_bytes(jpeg)
+    print(f"   photo: {p}\n   RESULT: {kind}; {which_side_up(jpeg)}")
+    return True
+
+
+# Near wall of the grey source bin (config/floor.json source_bin, Yubo's touch-off): inner face line at the touch height
+# y = 0.422966 - 0.024116 x; the wall drafts ~1 mm outward up to the rim and the touches sat slightly inside the real
+# wall, so the rim's inner edge is taken 1.5 mm further out. The rim's flat top is ~15 mm wide (Stanley, measured).
+RIM_X = 0.24  # middle of the near wall, away from the corners (inner floor x 0.127..0.357)
+
+
+def quat_from_R(R) -> list[float]:
+    """[qx, qy, qz, qw] of a rotation matrix (Shepperd)."""
+    R = np.asarray(R, float)
+    t = np.trace(R)
+    if t > 0:
+        k = 2.0 * math.sqrt(t + 1.0)
+        q = [(R[2, 1] - R[1, 2]) / k, (R[0, 2] - R[2, 0]) / k, (R[1, 0] - R[0, 1]) / k, 0.25 * k]
+    else:
+        i = int(np.argmax(np.diag(R)))
+        j, m = (i + 1) % 3, (i + 2) % 3
+        k = 2.0 * math.sqrt(1.0 + R[i, i] - R[j, j] - R[m, m])
+        q = [0.0, 0.0, 0.0, (R[m, j] - R[j, m]) / k]
+        q[i] = 0.25 * k
+        q[j] = (R[j, i] + R[i, j]) / k
+        q[m] = (R[m, i] + R[i, m]) / k
+    n = math.sqrt(sum(v * v for v in q))
+    return [float(v / n) for v in q]
+
+
+def _kw_ok(fn, kw: dict) -> dict:
+    import inspect
+    params = inspect.signature(fn).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kw)
+    return {k: v for k, v in kw.items() if k in params}
+
+
+def move_l(runner, xyz, q, stop, **kw):
+    """runner._safe_move_l, dropping keywords this checkout's version doesn't take (check_platform is #37's)."""
+    return runner._safe_move_l([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._safe_move_l, kw))
+
+
+def guarded_descend(runner, xyz, q, stop, lift_to_z: float, **kw) -> None:
+    """runner._guarded_descend; #34's newer version returns (ok, reason): on a failed descent lift straight up, raise."""
+    res = runner._guarded_descend([float(v) for v in xyz], list(q), stop, **_kw_ok(runner._guarded_descend, kw))
+    if isinstance(res, tuple) and not res[0]:
+        move_l(runner, [xyz[0], xyz[1], lift_to_z], q, stop, check_walls=False, monotonic_z_dir="up",
+               label="descent-abort:up")
+        raise RuntimeError(f"guarded descent stopped: {res[1]}; lifted straight up")
+
+
+def rim_yaw(cell, wall_theta: float) -> float:
+    """Of the two claw angles along the wall, the one that leaves wrist_3 nearest home's (no cable wind-up). A tool
+    pointing down turns opposite to wrist_3, and move_l turns the short way round (checked against IK)."""
+    st = cell.state()
+    R = rot(st["tcp_pose"][3:7])
+    yaw_now = math.atan2(R[1, 0], R[0, 0])
+    w3_now = float(st["position"][5])
+    home_w3 = math.radians(json.loads((WT / "config" / "poses.json").read_text())["home"]["joints_deg"][5])
+    def w3_after(t: float) -> float:
+        return w3_now - math.atan2(math.sin(t - yaw_now), math.cos(t - yaw_now))
+    best = min((wall_theta, wall_theta + math.pi), key=lambda t: abs(w3_after(t) - home_w3))
+    print(f"   claw along the wall at {math.degrees(best) % 360:.0f} deg: wrist_3 {math.degrees(w3_now):.0f} -> "
+          f"{math.degrees(w3_after(best)):.0f} deg (home {math.degrees(home_w3):.0f})")
+    return best
+
+
+def rim_edge_y(x: float) -> float:
+    return 0.422966 - 0.024116 * x - 0.0015
+
+
+RIM_WALL = "near"  # --rim-wall: near (y_min, closest to the robot), east (x_max) or west (x_min)
+
+
+def rim_spot(inside: float, wall: str | None = None) -> tuple[np.ndarray, float, np.ndarray]:
+    """(block centre xy over the rim, the wall's direction angle, unit vector into the bin) for the middle of a wall.
+    Walls from floor.json wall_lines (inner faces at touch height; +1.5 mm for the draft up to the rim):
+    y_min: y = 0.422966 - 0.024116 x; x_min: x = 0.102817 + 0.028473 y; x_max: x = 0.345673 + 0.032994 y.
+    East/west flips land the block with its long side along x, inside the y-closing pick zone (x 0.17-0.31,
+    y 0.54-0.64); the near wall lands it at y ~0.49, outside it."""
+    wall = wall or RIM_WALL
+    if wall == "near":
+        x = 0.24
+        edge = np.array([x, rim_edge_y(x)])
+        return edge + [0.0, inside], math.atan(-0.024116), np.array([0.0, 1.0])
+    y = 0.59  # middle of the 33 cm side walls
+    if wall == "east":
+        edge = np.array([0.345673 + 0.032994 * y + 0.0015, y])
+        return edge - [inside, 0.0], math.atan2(1.0, 0.032994), np.array([-1.0, 0.0])
+    if wall == "west":
+        edge = np.array([0.102817 + 0.028473 * y - 0.0015, y])
+        return edge + [inside, 0.0], math.atan2(1.0, 0.028473), np.array([1.0, 0.0])
+    raise ValueError(wall)
+
+
+def vertical_quat_tool_x(theta: float) -> list[float]:
+    """Tool pointing straight down with its closing axis (tool x) at base-xy angle theta."""
+    x = np.array([math.cos(theta), math.sin(theta), 0.0])
+    z = np.array([0.0, 0.0, -1.0])
+    y = np.cross(z, x)
+    return quat_from_R(np.column_stack([x, y, z]))
+
+
+def rim_flip(cell, runner, stop, args, n: int) -> bool:
+    """Stanley's ledge flip: lay the block across the bin's rim, long side pointing into the bin, its centre a little
+    INSIDE the rim's inner edge, and let go just above the rim: it tips over the edge and lands flipped in the bin."""
+    print(f"\n===== rim flip {n} =====")
+    ask("1) to staging_above")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    cell.gripper_move(0.1384, 18.0)
+    if not ask("2) HAND IT THE BLOCK: open side DOWN, fingers on its two LONG edges, its underside level with the "
+               "fingertip ends", required=True):
+        return False
+    cell.gripper_move(0.0148, 18.0)
+    time.sleep(1.0)
+    w = cell.gripper_state().get("width", 0.0)
+    print(f"   gripper reading {w * 1000:.1f} mm ({'holding' if w > 0.025 else 'EMPTY'})")
+    if w <= 0.025:
+        print("   no block held: stopping")
+        return False
+    rise = runner.gripper_calib.delta_m(46.5 if args.colour != "beige" else 40.9)
+    (bx, by), wall_theta, inward = rim_spot(args.rim_inside)
+    cur = cell.state()
+    cur_x = rot(cur["tcp_pose"][3:7])[:, 0]
+    theta = rim_yaw(cell, wall_theta)
+    q = vertical_quat_tool_x(theta)
+    rim_z = float(runner.floor.source_bin.wall_top_z_m)
+    tcp_release = rim_z + args.rim_above + 0.032 - rise  # block underside = tips at the block width
+    high = 0.30
+    print(f"   {RIM_WALL} wall: block centre ({bx:.4f}, {by:.4f}) ({args.rim_inside * 1000:.0f} mm inside the rim edge), "
+          f"underside {args.rim_above * 1000:.0f} mm above the rim (z {rim_z:.4f}) -> TCP z {tcp_release:.4f}")
+    for label, xyz, mono, spd in (("3) high above the rim spot, claw turned along the wall", [bx, by, high], None, None),
+                                  ("4) down to 3 cm above the release height", [bx, by, tcp_release + 0.03], "down", None),
+                                  ("5) slowly down to the release height", [bx, by, tcp_release], "down", 0.01)):
+        if not ask(f"{label}: tcp {[round(v, 4) for v in xyz]}"):
+            return False
+        move_l(runner, [float(v) for v in xyz], q, stop, speed=spd, check_walls=False, check_platform=False,
+                            monotonic_z_dir=mono, label=f"rim:{label[:2]}")
+    if not ask("6) OPEN: let go, the block should tip over the edge into the bin"):
+        return False
+    cell.gripper_open()
+    time.sleep(1.2)
+    ask("7) straight up")
+    move_l(runner, [bx, by, high], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
+                        label="rim:up")
+    # photo from above the landing area (camera, not the claw, over it), tool straight down as at staging_above
+    qv = list(cur["tcp_pose"][3:7])  # the vertical orientation the arm had at staging_above
+    Rv = rot(qv)
+    cam = Rv @ runner.calib.tcp_T_camera[:3, 3]
+    land = np.array([bx, by]) + inward * 0.06
+    hover = [float(land[0] - cam[0]), float(land[1] - cam[1]), 0.20]
+    ask(f"8) to a photo hover over the landing spot: tcp {[round(v, 3) for v in hover]}")
+    move_l(runner, hover, qv, stop, check_walls=False, check_platform=False, label="rim:photo")
+    time.sleep(0.6)
+    jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    p = OUT / f"rim_result_{time.strftime('%H%M%S')}.jpg"
+    p.write_bytes(jpeg)
+    print(f"   photo: {p}\n   RESULT: {which_side_up(jpeg)}")
+    ask("9) back to staging_above")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    return True
+
+
+def block_at_hover(cell, runner, colour: str, hit) -> tuple[np.ndarray, list[float], float]:
+    """From the hover close-up (cam2 centred over the target): the block's min-area-rect corners deprojected onto the
+    block-top plane. Returns its centre (base xy) and the tool_x angles that close ACROSS its short side (both
+    directions; a near-square WTN 4 also gets the two 90-degree turns)."""
+    import cv2
+    st = cell.state()
+    img = cv2.imdecode(np.frombuffer(cell.image("cam2"), np.uint8), cv2.IMREAD_COLOR)
+    b = _main_defect().find_block(img)
+    if b is None or b.color != colour:
+        raise RuntimeError(f"no {colour} block under the camera at the hover (found: {b.color if b else 'nothing'})")
+    h, w = img.shape[:2]
+    top_z = float(runner.floor.z_at(float(hit[0]), float(hit[1]))) + 0.005
+    corners = [runner.calib.pixel_to_plane_base(float(u), float(v), w, h, st["tcp_pose"], plane_z_m=top_z)
+               for u, v in cv2.boxPoints(b.rect)]
+    if any(c is None for c in corners):
+        raise RuntimeError("could not deproject the block's corners")
+    c = np.array([np.asarray(p, float)[:2] for p in corners])
+    centre = c.mean(axis=0)
+    sides = [c[(i + 1) % 4] - c[i] for i in range(4)]
+    lens = [float(np.linalg.norm(v)) for v in sides]
+    long_v = sides[int(np.argmax(lens))]
+    across = math.atan2(long_v[1], long_v[0]) + math.pi / 2
+    square = max(lens) < 1.15 * min(lens)
+    off = float(np.linalg.norm(centre - np.asarray(hit[:2], float)))
+    print(f"   block {b.color}: {max(lens) * 1000:.0f} x {min(lens) * 1000:.0f} mm, centre "
+          f"({centre[0]:.4f}, {centre[1]:.4f}), {off * 1000:.0f} mm from the stage-1 target; long axis at "
+          f"{math.degrees(math.atan2(long_v[1], long_v[0])):.0f} deg{' (square-ish: 4 turns)' if square else ''}")
+    if off > 0.02:
+        raise RuntimeError(f"hover block is {off * 1000:.0f} mm from the stage-1 target: not sure it's the same block")
+    turns = (0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi)
+    return centre, [across + t for t in turns], max(lens) * 1000.0
+
+
+ALIGN_MAX_DEG = 30  # jaws this far off a flat block's short axis still turn it square onto that side (< 45)
+BLOCK_LONG_MM = {"beige": 40.7}  # flat housings: RS PRO 60.0 x 46.5, Wieland WTN 4 40.7 x 40.9 (assets/cad)
+
+
+def _wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def aligning_grasp(runner, x: float, y: float, grasp_z: float, bases: list[float], long_mm: float, colour: str,
+                   w3_now: float, yaw_now: float, grip_mm: float | None = None, other_mm: float | None = None):
+    """Closing directions from the block's short axis out to +-ALIGN_MAX_DEG (each base: the short axis, both ways
+    round; 4 for a square block). The pre-open is widened to the block's width along that direction (+ the usual
+    margin) so the jaws clear its corners; closing then turns the block square onto its short side. Returns the
+    smallest angle that the runner's own wall check (unchanged) accepts with that opening and that keeps wrist_3
+    within 170 deg of home: (|angle| deg, wrist distance, theta, quat, pre-open mm, signed angle deg) or None."""
+    short_mm = runner.grasp_width_mm_for_color(colour)
+    margin_mm = runner.preopen_actual_mm(colour) - short_mm
+    long_mm = max(float(long_mm), short_mm)
+    if grip_mm is not None:  # closing across another side (e.g. the 60 mm length)
+        short_mm, long_mm = float(grip_mm), float(other_mm)
+    home_w3 = math.radians(json.loads((WT / "config" / "poses.json").read_text())["home"]["joints_deg"][5])
+    best = None
+    for a_deg in range(-ALIGN_MAX_DEG, ALIGN_MAX_DEG + 1, 2):
+        a = math.radians(a_deg)
+        open_mm = short_mm * math.cos(a) + long_mm * abs(math.sin(a)) + margin_mm
+        for base in bases:
+            th = base + a
+            q = vertical_quat_tool_x(th)
+            ok, _ = runner.check_bin_wall_clearance(x, y, grasp_z, opening_mm=open_mm, quat=q, color=colour)
+            w3_dist = abs(w3_now - _wrap(th - yaw_now) - home_w3)
+            if ok and w3_dist <= math.radians(170):
+                cand = (abs(a_deg), w3_dist, th, q, open_mm, a_deg)
+                if best is None or cand[:2] < best[:2]:
+                    best = cand
+    return best
+
+
+def survey(runner, stop, colour: str):
+    """runner.run_stage1, but a block whose exactly-aligned grasp the wall check refuses still counts when an
+    aligning grasp (up to ALIGN_MAX_DEG off) passes it: #34's survey otherwise drops diagonal blocks mid-bin."""
+    orig = runner.select_grasp_quat
+
+    def sel(x, y, z, base_quat, **kw):
+        force = kw.pop("_force", False)  # --grip long: judge by the long grip even if the short one passes
+        res = orig(x, y, z, base_quat, **kw)
+        short_yaw, col = kw.get("block_short_yaw_rad"), kw.get("color") or colour
+        if (res[1] and not force) or short_yaw is None:
+            return res
+        R = rot(list(base_quat))
+        lng, sht = BLOCK_LONG_MM.get(col, 60.0), runner.grasp_width_mm_for_color(col)
+        w3, yaw = float(kw.get("current_wrist3_rad") or 0.0), math.atan2(R[1, 0], R[0, 0])
+        best = None
+        if GRIP in ("short", "auto"):
+            best = aligning_grasp(runner, float(x), float(y), float(z), [short_yaw, short_yaw + math.pi], lng, col, w3, yaw)
+        if best is None and GRIP in ("long", "auto"):
+            best = aligning_grasp(runner, float(x), float(y), float(z),
+                                  [short_yaw + math.pi / 2, short_yaw - math.pi / 2], lng, col, w3, yaw, grip_mm=lng,
+                                  other_mm=sht)
+        if best is None:
+            return res
+        return best[3], True, f"aligning grasp {best[5]:+d} deg off the short axis, pre-open {best[4]:.0f} mm"
+
+    runner.select_grasp_quat = sel if GRIP != "long" else (lambda *a, **k: sel(*a, **{**k, "_force": True}))
+    try:
+        return runner.run_stage1(f"approach and inspect the {colour} terminal block", stop, needed_colors=(colour,))
+    finally:
+        del runner.select_grasp_quat  # back to the class's method
+
+
+HELD_ROI = (0.30, 0.70, 0.30, 0.62)  # u0, u1, v0, v1 (fractions): between the tips, above the 2F-140's black finger
+                                    # links (they and the gripper body fill the image below ~v 0.62 and to the sides)
+
+
+def colour_blob(jpeg: bytes, colour: str, near_uv=None):
+    """(area px, centroid u, v, bbox (x, y, w, h), grey image) of the <colour> blob inside HELD_ROI: nearest near_uv if
+    given, else the largest (where the block sits between the tips at the bottom of a grasp)."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    m = _main_defect().colour_masks(img)[colour].astype(np.uint8)
+    roi = np.zeros_like(m)
+    roi[int(HELD_ROI[2] * h):int(HELD_ROI[3] * h), int(HELD_ROI[0] * w):int(HELD_ROI[1] * w)] = 1
+    m = cv2.morphologyEx(m * roi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    n, _, stats, cents = cv2.connectedComponentsWithStats(m)
+    best = None
+    for i in range(1, n):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < 300:
+            continue
+        u, v = float(cents[i][0]), float(cents[i][1])
+        key = -math.hypot(u - near_uv[0], v - near_uv[1]) if near_uv is not None else area
+        if best is None or key > best[0]:
+            best = (key, area, u, v, tuple(int(t) for t in stats[i, :4]))
+    if best is None:
+        return None
+    return best[1], best[2], best[3], best[4], cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def _ncc(a, b) -> float:
+    a = a.astype(np.float32) - a.mean()
+    b = b.astype(np.float32) - b.mean()
+    return float((a * b).sum() / (math.sqrt(float((a * a).sum() * (b * b).sum())) + 1e-6))
+
+
+def held_by_camera(cell, colour: str, ref, tag: str) -> bool:
+    """cam2 rides on the wrist: a HELD block looks the same as in the reference (taken closed, at the bottom of the
+    grasp). Two cues, both needed: its <colour> blob keeps its area (0.6-1.6x; one left on the floor shrinks to
+    ~0.25x from transit) and the grey patch where it was still matches (NCC >= 0.2; real frames: held +0.4..+0.6,
+    left behind -0.4). The patch cue keeps black blocks honest next to the black fingers and dark backgrounds."""
+    jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"check_{tag}_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
+    b = colour_blob(jpeg, colour, near_uv=ref[1:3])
+    x, y, bw, bh = ref[3]
+    pad = 6
+    sl = (slice(max(0, y - pad), y + bh + pad), slice(max(0, x - pad), x + bw + pad))
+    import cv2
+    grey = cv2.cvtColor(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2GRAY)
+    ncc = _ncc(ref[4][sl], grey[sl])
+    if b is None:
+        print(f"   CAMERA CHECK {tag}: no {colour} blob between the tips (patch NCC {ncc:+.2f}) -> NOT HELD")
+        return False
+    ratio, shift = b[0] / ref[0], math.hypot(b[1] - ref[1], b[2] - ref[2])
+    ok = 0.6 <= ratio <= 1.6 and shift <= 80 and ncc >= 0.2
+    print(f"   CAMERA CHECK {tag}: {colour} blob x{ratio:.2f} of the grasp's, moved {shift:.0f} px, patch NCC {ncc:+.2f} "
+          f"-> {'HELD' if ok else 'NOT HELD'}")
+    return ok
+
+
+GRASP_LOWER_M = 0.0  # --grasp-lower: tips this much under #34's mid-block height (2.5 mm over the floor)
+LAST_SIDE = ""
+GRIP = "auto"  # --grip: close across the block's short side (46.5 mm), its long side (60 mm), or whichever fits
+SQUEEZE_MM = 20.0  # --squeeze: close target this far INSIDE the block's width (our soft tips give way: 7 mm held nothing)
+GRIP_FORCE_N = 40.0  # --grip-force
+RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
+
+
+def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float, tuple]:
+    """After run_stage1's hover: yaw from the block itself, pre-open, approach, guarded descent, partial close-stop,
+    CHECK held, lift, CHECK still held. Returns (grasp quat, TCP height above the block's underside while held).
+    Raises on any failed check, with the arm left above the bin."""
+    hit = runner._target_xyz
+    if hit is None:
+        raise RuntimeError("no target from stage 1")
+    centre, yaws, long_meas_mm = block_at_hover(cell, runner, colour, hit)
+    x, y = float(centre[0]), float(centre[1])
+    short_w = runner.grasp_width_mm_for_color(colour)
+    long_nom = BLOCK_LONG_MM.get(colour, 60.0)
+    st = cell.state()
+    q_now = np.asarray(st["position"], float)
+    R_now = rot(st["tcp_pose"][3:7])
+    yaw_now = math.atan2(R_now[1, 0], R_now[0, 0])
+    long_mm = min(max(long_meas_mm, long_nom), long_nom + 8.0)
+    options = []
+    if GRIP in ("short", "auto"):
+        options.append(("short", short_w, yaws, {}))
+    if GRIP in ("long", "auto") and long_nom > short_w + 5:
+        options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
+                        {"grip_mm": long_nom, "other_mm": short_w}))
+    best, grasp_w, side = None, short_w, ""
+    for name, w_mm, bases, kw in options:
+        gz = runner.safe_grasp_z_m(x, y, width_mm=w_mm) - GRASP_LOWER_M
+        b = aligning_grasp(runner, x, y, gz, bases, long_mm, colour, float(q_now[5]), yaw_now, **kw)
+        print(f"   {name} grip (across {w_mm:.1f} mm): "
+              + (f"claw {b[5]:+d} deg off, pre-open {b[4]:.0f} mm" if b else "no angle clears the walls"))
+        if b is not None and (best is None or b[:2] < best[:2]):
+            best, grasp_w, side = b, w_mm, name
+    preopen = runner.preopen_actual_mm(colour)
+    grasp_z = runner.safe_grasp_z_m(x, y, width_mm=grasp_w) - GRASP_LOWER_M
+    transit = runner._effective_transit_z_m()
+    above = [x, y, max(grasp_z + runner.approach_height_m, transit)]
+    if best is None:
+        raise RuntimeError(f"no claw angle within {ALIGN_MAX_DEG} deg of the block's short axis clears the walls "
+                           f"here (the 2F-140's outer fingers): skip this block")
+    _, _, th, q, preopen, a_deg = best
+    global LAST_SIDE
+    LAST_SIDE = side
+    print(f"   grasp: {side} grip, claw {a_deg:+d} deg off (at {math.degrees(th) % 360:.0f} deg), pre-open "
+          f"{preopen:.0f} mm{' - the jaws turn it square as they close' if a_deg else ''}")
+    runner._command_gripper_mm(preopen, stop_event=stop)
+    ask(f"G1) above the block at the grasp angle: {[round(v, 4) for v in above]}")
+    move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, label="pick:approach")
+    ask(f"G2) guarded descent to the grasp height: TCP z {grasp_z:.4f}")
+    guarded_descend(runner, [x, y, grasp_z], q, stop, above[2], opening_mm=preopen, color=colour, check_walls=True)
+    z_close = float(cell.state()["tcp_pose"][2])
+    under = float(runner.floor.z_at(x, y))
+    if abs(z_close - grasp_z) > 0.010:  # the release height is built on this reading: refuse a stale/odd one
+        move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up", label="odd-z:up")
+        raise RuntimeError(f"TCP z after the descent {z_close:.4f} is {abs(z_close - grasp_z) * 1000:.0f} mm off the "
+                           f"planned grasp z {grasp_z:.4f}; lifted without closing")
+    g = runner.gripper_calib
+    print(f"   at the bottom: TCP z {z_close:.4f}, tips ~{(z_close - 0.032 + g.delta_m(grasp_w) - under) * 1000:.1f} mm over "
+          f"the floor at the block's width (block {5.1 if colour != 'beige' else 6.1} mm tall)")
+    try:  # what the camera sees between the fingers just before closing (for diagnosing a miss)
+        OUT.mkdir(parents=True, exist_ok=True)
+        pb = OUT / f"bottom_{time.strftime('%H%M%S')}.jpg"
+        pb.write_bytes(cell.image("cam2"))
+        print(f"   photo before closing: {pb}")
+    except Exception as e:
+        print(f"   (no bottom photo: {e})")
+    target_mm = max(grasp_w - SQUEEZE_MM, 15.0)
+    target_m = g.reading_m_for_actual_mm(target_mm)
+    res = cell.gripper_move(target_m, GRIP_FORCE_N)
+    print(f"   squeeze: close to {target_mm:.1f} mm ({SQUEEZE_MM:.0f} mm inside the block) at {GRIP_FORCE_N:.0f} N -> "
+          f"holding {res.get('holding') if isinstance(res, dict) else '?'}, reached_goal "
+          f"{res.get('reached_goal') if isinstance(res, dict) else '?'}")
+    time.sleep(0.5)
+    gs = cell.gripper_state()
+    r = float(gs.get("width") or 0.0)
+    print(f"   closed: reading {r * 1000:.1f} mm (target {target_m * 1000:.1f}; ~{g.actual_mm_for_reading_m(r):.1f} mm "
+          f"between the tips), grip_detected {gs.get('grip_detected')}"
+          + (" - stopped early on the block" if r > target_m + 0.003 else
+             " - the soft pink tips give way, so the width can't tell; the camera checks after the lift"))
+    ref = colour_blob(cell.image("cam2"), colour)
+    if ref is None:
+        runner._command_gripper_mm(preopen, stop_event=stop)
+        time.sleep(0.4)
+        move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up", label="miss:up")
+        raise RuntimeError(f"no {colour} block between the tips in the camera after closing; opened and lifted clear")
+    print(f"   reference: {colour} blob {ref[0]} px at ({ref[1]:.0f}, {ref[2]:.0f}) between the closed tips")
+    (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").parent.mkdir(parents=True, exist_ok=True)
+    rise = min(0.013, max(0.0, runner.gripper_calib.delta_m(runner.gripper_calib.actual_mm_for_reading_m(float(r)))))
+    ask("G3) lift straight up")
+    move_l(runner, [x, y, transit], q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up",
+                        label="pick:lift", gripper_tip_rise_m=rise, min_fingertip_floor_m=0.001 if rise > 0 else None)
+    if not held_by_camera(cell, colour, ref, "after_lift"):
+        runner._command_gripper_mm(preopen, stop_event=stop)
+        raise RuntimeError("the block stayed on the floor (camera); gripper opened above the bin")
+    return q, z_close - under, ref
+
+
+def photo_landing(cell, runner, stop, tag: str) -> str:
+    """Hover the camera (not the claw) over where a rim-flipped block lands and classify it."""
+    from forgis import fk
+    T = fk.fk(np.radians(json.loads((WT / "config" / "poses.json").read_text())["staging_above"]["joints_deg"]))
+    qv = quat_from_R(T[:3, :3])
+    cam = T[:3, :3] @ runner.calib.tcp_T_camera[:3, 3]
+    spot, _, inward = rim_spot(0.0)
+    land = spot + inward * 0.068  # measured: a near-wall flip landed 68 mm inside the rim edge
+    hover = [float(land[0] - cam[0]), float(land[1] - cam[1]), 0.20]
+    ask(f"P1) photo hover over the landing spot: tcp {[round(v, 3) for v in hover]}")
+    move_l(runner, hover, qv, stop, check_walls=False, check_platform=False, label="rim:photo")
+    time.sleep(0.6)
+    jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    pth = OUT / f"{tag}_{time.strftime('%H%M%S')}.jpg"
+    pth.write_bytes(jpeg)
+    res = which_side_up(jpeg)
+    print(f"   photo: {pth}\n   RESULT: {res}")
+    return res
+
+
+def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
+    """Survey -> hover over a <colour> block -> grasp across its short side (checked) -> rim-ledge flip on the near
+    wall -> photo of the landing spot. With --auto nothing waits for Enter."""
+    print(f"\n===== pick + rim flip {n} ({args.colour}) =====")
+    ask(f"S1) survey the bin and hover over a {args.colour} block")
+    global GRIP
+    GRIP = args.grip  # reset each cycle (try 2 may switch sides)
+    tcp_over_underside = None
+    for attempt in (1, 2):
+        r1 = survey(runner, stop, args.colour)
+        print(f"   stage 1 (try {attempt}): ok={r1.ok} {r1.reason}")
+        if not r1.ok:
+            return False
+        try:
+            _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, args.colour)
+            break
+        except RuntimeError as e:
+            print(f"   pick try {attempt} failed: {e}")
+            if attempt == 2 or "clears the walls" in str(e) or "descent stopped" in str(e):
+                return False
+            if args.grip == "auto" and LAST_SIDE:
+                GRIP = "long" if LAST_SIDE == "short" else "short"
+                print(f"   re-surveying for a second try, gripping the other way ({GRIP} grip)")
+            else:
+                print("   re-surveying for a second try")
+    (bx, by), wall_theta, _ = rim_spot(args.rim_inside)
+    theta = rim_yaw(cell, wall_theta)
+    q = vertical_quat_tool_x(theta)
+    rim_z = float(runner.floor.source_bin.wall_top_z_m)
+    tcp_release = rim_z + args.rim_above + tcp_over_underside
+    print(f"   held with the TCP {tcp_over_underside * 1000:.1f} mm above the block's underside -> release TCP z "
+          f"{tcp_release:.4f} (underside {args.rim_above * 1000:.0f} mm over the rim), block centre "
+          f"({bx:.4f}, {by:.4f}), {args.rim_inside * 1000:.0f} mm inside the {RIM_WALL} wall's rim edge")
+    for label, xyz, mono, spd in (("R1) high above the rim spot, claw along the wall", [bx, by, 0.30], None, None),
+                                  ("R2) down to 3 cm above the release height", [bx, by, tcp_release + 0.03], "down", None),
+                                  ("R3) slowly down to the release height", [bx, by, tcp_release], "down", 0.01)):
+        ask(f"{label}: tcp {[round(v, 4) for v in xyz]}")
+        move_l(runner, [float(v) for v in xyz], q, stop, speed=spd, check_walls=False, check_platform=False,
+                            monotonic_z_dir=mono, label=f"rim:{label[:2]}")
+    if not held_by_camera(cell, args.colour, ref, "before_release"):
+        print("   the block is no longer in the gripper: not releasing over the rim; stopping")
+        return False
+    ask("R4) OPEN over the rim")
+    cell.gripper_open()
+    time.sleep(1.2)
+    ask("R5) straight up")
+    move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
+                        label="rim:up")
+    photo_landing(cell, runner, stop, "pickrim_result")
+    print("  ", runner._move_pose("staging_above", stop_event=stop))
+    return True
+
+
+def main() -> int:
+    global AUTO
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim"), default="plan")
+    ap.add_argument("--rim-wall", choices=("near", "east", "west"), default="near",
+                    help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
+    ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
+    ap.add_argument("--rim-above", type=float, default=0.005, help="rim mode: block underside this far above the rim, m")
+    ap.add_argument("--colour", default="blue", help="pick mode: the colour to pick from the bin")
+    ap.add_argument("--tilt", type=float, default=90.0)
+    ap.add_argument("--push-height", type=float, default=0.04, help="fingertips above the pad while pushing, m")
+    ap.add_argument("--speed", type=float, default=0.04, help="move_l speed, m/s")
+    ap.add_argument("--auto", action="store_true", help="no Enter between moves; only the block hand-over waits")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--grasp-lower", type=float, default=None, help="tips this much (m) under #34's mid-block grasp "
+                    "height (default 0.001)")
+    ap.add_argument("--grip", choices=("auto", "short", "long"), default="auto",
+                    help="close across the block's short side (46.5 mm), long side (60 mm) or whichever fits the walls")
+    ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
+    ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N")
+    ap.add_argument("--air-margin", type=float, default=None,
+                    help="m of air the wall check keeps round the gripper's parts under the bin rim (runner default "
+                         "0.020; the outer-finger reach 64 mm and the floor-level wall box are conservative too)")
+    args = ap.parse_args()
+    AUTO = args.auto
+    global RIM_WALL
+    RIM_WALL = args.rim_wall
+
+    cell = connect(timeout_s=60)
+    # flip_tilt_deg / staging_pad_height_m / pad_overhang_clear only exist on #37's branch: pass what this checkout takes
+    rkw = _kw_ok(FallbackPolicyRunner.__init__, dict(flip_tilt_deg=args.tilt, staging_pad_height_m=0.0,
+                                                     pad_overhang_clear=False, move_l_speed=args.speed))
+    runner = FallbackPolicyRunner(cell=cell, dry_run_motions=False, **rkw)
+    global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
+    GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
+    if args.grasp_lower is not None:
+        GRASP_LOWER_M = float(args.grasp_lower)
+    if args.air_margin is not None:
+        print(f"wall check air margin {runner.finger_pad_margin_m * 1000:.0f} -> {args.air_margin * 1000:.0f} mm (operator)")
+        runner.finger_pad_margin_m = float(args.air_margin)
+    print(f"forgis from {WT} ({', '.join(f'{k}={v}' for k, v in rkw.items())})")
+    stop = threading.Event()
+    st = cell.state()
+    print(f"arm mode {st['mode']}, jogging {cell.jog_status().get('on')}")
+    if args.mode not in ("rim", "pickrim"):  # the tilt flip (#37's planner)
+        poses = json.loads((WT / "config" / "poses.json").read_text())
+        q_stage = [math.radians(v) for v in poses["staging_above"]["joints_deg"]]
+        from forgis import fk
+        T = fk.fk(q_stage)
+        wps = runner.plan_tilt_release_flip([*T[:3, 3].tolist(), *quat_from_R(T[:3, :3])], q_start=q_stage,
+                                            require_fk=True)
+        print(f"plan from staging_above, tilt {args.tilt:g} deg, flat pad (all links checked):")
+        show(wps)
+        if args.mode == "plan":
+            return 0
+    if st["mode"] != "ready" or cell.jog_status().get("on"):
+        print("not moving: the arm must be 'ready' with jogging off")
+        return 1
+    try:
+        if args.mode in ("pick", "pickrim"):
+            err = runner._require_live_calibration()
+            if err:
+                print(f"not moving: {err}")
+                return 1
+        for n in range(1, args.repeat + 1):
+            ok = (pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
+                  else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
+                  else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
+            if not ok:
+                print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
+                return 1
+        return 0
+    except KeyboardInterrupt:
+        print("\nCtrl-C: STOP:", cell.stop())
+        return 1
+    except Exception as e:  # a refused or guarded move: report, stop, stay put
+        print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop()}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
