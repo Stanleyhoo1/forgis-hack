@@ -1,9 +1,9 @@
 """STOP and the (allow_motion-gated) motion actions.
 
 stop(): the FIRST statement calls control_cell.stop() — no lock, no queue, no
-waiting on anything — then servo_stop()/gripper_stop() best effort. Motion
-actions run in a worker thread; the busy lock covers only the flag, never a
-motion call.
+waiting on anything — then (optionally) freedrive(False), then
+servo_stop()/gripper_stop()/stop() best effort. Motion actions run in a worker
+thread; the busy lock covers only the flag, never a motion call.
 """
 
 from __future__ import annotations
@@ -51,12 +51,18 @@ class _StopGuard:
         return guarded
 
 
-def stop(control_cell) -> dict:
+def stop(control_cell, freedrive_off: bool = False) -> dict:
     results = {}
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001
         results["stop"] = f"error: {e}"
+    if freedrive_off:
+        # a freedrive arm stays limp after stop(): put it back in position hold
+        try:
+            results["freedrive_off"] = control_cell.freedrive(False)
+        except Exception as e:  # noqa: BLE001
+            results["freedrive_off"] = f"error: {e}"
     for name in ("servo_stop", "gripper_stop", "stop"):
         # the second stop catches a move whose request reached the cell just after the first
         key = "stop_again" if name == "stop" else name
@@ -91,30 +97,46 @@ def precondition(hub, name: str):
     return None
 
 
-def start_action(hub, name: str) -> dict:
+def _log(hub, level, msg):
+    try:
+        hub.logs.add(level, "action", msg)
+    except ValueError:
+        pass
+
+
+def start_action(hub, name: str, tab=None) -> dict:
+    who = f" by tab {str(tab)[:6]}" if tab else ""
+    _log(hub, "info", f"{name} requested{who}")
+    def refused(why):
+        _log(hub, "warn", f"{name} refused{who}: {why}")
+        return {"ok": False, "error": why}
     if not hub.allow_motion:
-        return {"ok": False, "error": "motion disabled (no --allow-motion)"}
+        return refused("motion disabled (no --allow-motion)")
     if name not in ACTIONS:
-        return {"ok": False, "error": f"unknown action {name!r}"}
-    refused = precondition(hub, name)
-    if refused:
-        return {"ok": False, "error": refused}
+        return refused(f"unknown action {name!r}")
+    why = precondition(hub, name)
+    if why:
+        return refused(why)
     with hub._busy_lock:
         if hub._busy:
-            return {"ok": False, "error": "another action is running"}
+            return refused("another action is running")
         hub._busy = True
     seq = hub._stop_seq  # a STOP from now on ends this action
     threading.Thread(target=_run, args=(hub, name, seq), daemon=True).start()
+    _log(hub, "info", f"{name} started")
     return {"ok": True, "started": name}
 
 
 def _run(hub, name, seq):
     ok, out, err = True, None, None
     cell = _StopGuard(hub.control_cell, hub, seq)
+    hub._running_action = name
+    hub._action_start = time.monotonic()
     try:
         if name == "go_home":
             from forgis.cell import go_home
-            out = go_home(cell, verbose=False)
+            out = go_home(cell, verbose=False,
+                          should_stop=lambda: hub._stop_seq != seq)
         elif name == "gripper_open":
             out = cell.gripper_open()
         elif name == "gripper_close":
@@ -127,6 +149,11 @@ def _run(hub, name, seq):
             out = cell.recover()
     except Exception as e:  # noqa: BLE001
         ok, err = False, str(e)
+    hub._running_action = None
+    if ok:
+        _log(hub, "info", f"{name} result: {out}")
+    else:
+        _log(hub, "error", f"{name} failed: {err}")
     with hub._busy_lock:
         hub._busy = False
         hub._last_action = {"action": name, "ok": ok,

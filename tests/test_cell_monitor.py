@@ -12,9 +12,10 @@ import math
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
-from forgis.monitor.fake_cell import FakeCell
+from forgis.monitor.fake_cell import FakeCell, Unreachable
 from forgis.monitor.hub import CellHub
 from forgis.monitor.kinematics import fk_tcp, pose_error
 from forgis.monitor.server import MonitorServer
@@ -74,14 +75,19 @@ class SSEClient:
 
     def close(self):
         self.alive = False
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        for f in (self.resp.close, self.conn.close):
+            # resp holds an fd reference: closing only conn doesn't send FIN
+            try:
+                f()
+            except Exception:
+                pass
 
 
 class ServerFixture:
-    def __init__(self, fake=None, lan=False, allow_motion=True, **hubkw):
+    """client=True (default): one SSEClient stays open, like a real dashboard,
+    so the deadman doesn't fire on action tests."""
+
+    def __init__(self, fake=None, lan=False, allow_motion=True, client=True, **hubkw):
         self.fake = fake or FakeCell()
         hubkw.setdefault("state_hz", 10)
         self.hub = CellHub(self.fake, self.fake, self.fake,
@@ -90,8 +96,11 @@ class ServerFixture:
         self.server = MonitorServer(self.hub, port=0, lan=lan)
         self.server.start_background()
         self.port = self.server.port
+        self.client = SSEClient(self.port, key=self.server.key) if client else None
 
     def close(self):
+        if self.client:
+            self.client.close()
         self.hub.close()
         self.server.httpd.shutdown()
         self.server.httpd.server_close()
@@ -124,12 +133,18 @@ class TestStopLatency(unittest.TestCase):
         self.addCleanup(fx.close)
         try:
             clients = []
-            cam_conn = None
+            poller_stop = threading.Event()
             if with_load:
                 clients = [SSEClient(fx.port) for _ in range(3)]
-                cam_conn = http_client.HTTPConnection("127.0.0.1", fx.port, timeout=30)
-                cam_conn.request("GET", "/cam/cam2.mjpg")
-                cam_conn.getresponse()   # stream stays open
+
+                def poll():   # a camera viewer at 10 Hz while image() sleeps ~3 s
+                    while not poller_stop.is_set():
+                        try:
+                            req(fx.port, "GET", "/api/cam/cam2.jpg?v=t")
+                        except Exception:
+                            pass
+                        poller_stop.wait(0.1)
+                threading.Thread(target=poll, daemon=True).start()
                 t0 = time.monotonic()
                 while fake.image_calls < 1 and time.monotonic() - t0 < 5:
                     time.sleep(0.05)
@@ -154,11 +169,10 @@ class TestStopLatency(unittest.TestCase):
             self.assertIsNotNone(fake.last_move_end)
             self.assertLess(fake.last_move_end - send_t, 2.0, "move did not return early")
         finally:
+            poller_stop.set()
             if with_load:
                 for c in clients:
                     c.close()
-                if cam_conn:
-                    cam_conn.close()
 
     def test_stop_latency(self):
         self._run_stop(with_load=False)
@@ -224,17 +238,41 @@ class TestFanout(unittest.TestCase):
 
 
 class TestCameras(unittest.TestCase):
+    def _jpg(self, port, cam="cam2", viewer="t", etag=None):
+        c = http_client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", f"/api/cam/{cam}.jpg?v={viewer}",
+                  headers={"If-None-Match": etag} if etag else {})
+        r = c.getresponse()
+        body = r.read()
+        h = dict(r.getheaders())
+        c.close()
+        return r.status, body, h
+
+    def _poll(self, port, cam, stop, hz=10, viewer="t"):
+        while not stop.is_set():
+            try:
+                self._jpg(port, cam, viewer)
+            except Exception:
+                pass
+            stop.wait(1.0 / hz)
+
+    def test_mjpg_route_removed(self):
+        fx = ServerFixture(allow_motion=False)
+        self.addCleanup(fx.close)
+        status, _ = req(fx.port, "GET", "/cam/cam2.mjpg")
+        self.assertEqual(status, 404)
+
     def test_image_gating(self):
         fake = FakeCell()
         fx = ServerFixture(fake=fake, allow_motion=False, cam_fps=1.0, state_hz=10)
         self.addCleanup(fx.close)
         n0 = fake.image_calls
         time.sleep(0.8)
-        self.assertEqual(fake.image_calls, n0, "image() called with no stream open")
+        self.assertEqual(fake.image_calls, n0, "image() called with nobody polling")
 
-        conn = http_client.HTTPConnection("127.0.0.1", fx.port, timeout=30)
-        conn.request("GET", "/cam/cam2.mjpg")
-        conn.getresponse()
+        stop = threading.Event()
+        threading.Thread(target=self._poll, args=(fx.port, "cam2", stop),
+                         daemon=True).start()
         n0 = fake.image_calls
         time.sleep(2.2)
         calls = fake.image_calls - n0
@@ -242,25 +280,53 @@ class TestCameras(unittest.TestCase):
         self.assertLessEqual(calls, 4)
         self.assertGreaterEqual(calls, 1)
 
+        # ETag: If-None-Match with the current ETag -> 304, then a new frame -> new ETag
+        status, body, h = self._jpg(fx.port)
+        self.assertEqual(status, 200)
+        etag = h.get("ETag")
+        self.assertTrue(etag)
+        status, body, _ = self._jpg(fx.port, etag=etag)
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        seq0 = fx.hub._cam_meta["cam2"]["seq"]
+        t0 = time.monotonic()
+        while fx.hub._cam_meta["cam2"]["seq"] == seq0 and time.monotonic() - t0 < 4:
+            time.sleep(0.1)
+        status, _, h2 = self._jpg(fx.port)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(h2.get("ETag"), etag)
+
+        # stop polling -> image() calls cease within the lease + slack
+        stop.set()
+        time.sleep(fx.hub.cam_lease_s + 1.0)
+        n0 = fake.image_calls
+        time.sleep(1.5)
+        self.assertEqual(fake.image_calls, n0,
+                         "image() kept running after the viewer left")
+
+        # global pause: polling but no image() calls
+        status, _ = post(fx.port, "/api/cameras", {"paused": True})
+        self.assertEqual(status, 200)
+        stop.clear()
+        threading.Thread(target=self._poll, args=(fx.port, "cam1", stop),
+                         daemon=True).start()
+        n0 = fake.image_calls
+        time.sleep(1.2)
+        self.assertEqual(fake.image_calls, n0, "image() called while paused")
+        stop.set()
+        post(fx.port, "/api/cameras", {"paused": False})
+
         # a slow image must not drop the state rate
+        stop.clear()
+        threading.Thread(target=self._poll, args=(fx.port, "cam2", stop),
+                         daemon=True).start()
         fake.image_sleep = 3.0
         n0 = fake.state_calls
         time.sleep(1.5)
         rate = (fake.state_calls - n0) / 1.5
         self.assertGreater(rate, 6, f"state rate dropped to {rate:.1f} during image()")
         fake.image_sleep = None
-        conn.close()
-
-        # global pause stops calls
-        status, _ = post(fx.port, "/api/cameras", {"paused": True})
-        self.assertEqual(status, 200)
-        conn2 = http_client.HTTPConnection("127.0.0.1", fx.port, timeout=30)
-        conn2.request("GET", "/cam/cam1.mjpg")
-        conn2.getresponse()
-        n0 = fake.image_calls
-        time.sleep(1.2)
-        self.assertEqual(fake.image_calls, n0, "image() called while paused")
-        conn2.close()
+        stop.set()
 
 
 class TestUnreachable(unittest.TestCase):
@@ -419,6 +485,642 @@ class TestSnapshot(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(snap["derived"]["voltages"], "not reported")
+
+
+class TestDeadman(unittest.TestCase):
+    def test_deadman_stops_when_no_dashboard(self):
+        fake = FakeCell()
+        fake.move_duration = 8.0
+        fx = ServerFixture(fake=fake, client=False)
+        self.addCleanup(fx.close)
+        client = SSEClient(fx.port)
+        time.sleep(0.3)
+        wait_reachable(fx.hub)
+        status, _ = post(fx.port, "/api/action", {"action": "go_home", "confirm": True})
+        self.assertEqual(status, 200)
+        t0 = time.monotonic()
+        while not fake._moving and time.monotonic() - t0 < 5:
+            time.sleep(0.02)
+        self.assertTrue(fake._moving)
+        client.close()
+        t_close = time.monotonic()
+        while fake.stop_time is None and time.monotonic() - t_close < 6:
+            time.sleep(0.05)
+        self.assertIsNotNone(fake.stop_time, "deadman never stopped the move")
+        dt = fake.stop_time - t_close
+        print(f"\ndeadman stop {dt:.2f} s after the last dashboard left")
+        self.assertGreater(dt, 1.8)
+        self.assertLess(dt, 3.2)
+        t0 = time.monotonic()
+        while fx.hub._busy and time.monotonic() - t0 < 4:
+            time.sleep(0.05)
+        snap, _ = fx.hub.snapshot
+        self.assertTrue(snap["last_stop"]["reason"].startswith("deadman"))
+
+    def test_no_deadman_while_connected(self):
+        fake = FakeCell()
+        fake.move_duration = 8.0
+        fx = ServerFixture(fake=fake)   # client connected
+        self.addCleanup(fx.close)
+        wait_reachable(fx.hub)
+        post(fx.port, "/api/action", {"action": "go_home", "confirm": True})
+        time.sleep(3.0)
+        self.assertIsNone(fake.stop_time, "STOP sent while a dashboard was connected")
+        fake.stop()
+
+
+class TestFreedriveStop(unittest.TestCase):
+    def test_stop_exits_freedrive(self):
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake, allow_motion=True)
+        self.addCleanup(fx.close)
+        fake.freedrive(True)
+        t0 = time.monotonic()   # STOP decides from the latest snapshot: wait for it
+        while fx.hub._state is None or fx.hub._state.get("mode") != "freedrive":
+            assert time.monotonic() - t0 < 3
+            time.sleep(0.05)
+        status, body = post(fx.port, "/api/stop")
+        self.assertEqual(status, 200)
+        res = json.loads(body)["results"]
+        self.assertIn("freedrive_off", res)
+        self.assertEqual(fake._mode, "ready")
+
+    def test_stop_no_freedrive_call_when_ready(self):
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake)
+        self.addCleanup(fx.close)
+        calls = []
+        orig = fake.freedrive
+        fake.freedrive = lambda on: (calls.append(on), orig(on))[1]
+        status, _ = post(fx.port, "/api/stop")
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, [])
+
+
+class TestGoHomeStopHook(unittest.TestCase):
+    def test_should_stop_hook(self):
+        import forgis.cell
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake)
+        self.addCleanup(fx.close)
+        wait_reachable(fx.hub)
+        seen = {}
+        done = threading.Event()
+
+        def fake_go_home(cell, **kw):
+            seen["should_stop"] = kw.get("should_stop")
+            seen["before"] = seen["should_stop"]()
+            done.wait(5)
+            seen["after"] = seen["should_stop"]()
+            return {"ok": True}
+
+        with unittest.mock.patch.object(forgis.cell, "go_home", fake_go_home):
+            status, _ = post(fx.port, "/api/action",
+                             {"action": "go_home", "confirm": True})
+            self.assertEqual(status, 200)
+            t0 = time.monotonic()
+            while "should_stop" not in seen and time.monotonic() - t0 < 3:
+                time.sleep(0.02)
+            self.assertIsNotNone(seen.get("should_stop"))
+            self.assertFalse(seen["before"])
+            post(fx.port, "/api/stop")
+            done.set()
+            t0 = time.monotonic()
+            while "after" not in seen and time.monotonic() - t0 < 3:
+                time.sleep(0.02)
+        self.assertTrue(seen["after"])
+
+
+class TestLanUrl(unittest.TestCase):
+    def test_lan_url(self):
+        fx = ServerFixture(allow_motion=False, lan=True)
+        self.addCleanup(fx.close)
+        url = fx.server.url()
+        self.assertNotIn("0.0.0.0", url)
+        self.assertIn("?key=", url)
+
+
+class TestClientCount(unittest.TestCase):
+    def test_clients_drop_on_close(self):
+        fx = ServerFixture(allow_motion=False, client=False)
+        self.addCleanup(fx.close)
+        c = SSEClient(fx.port)
+        t0 = time.monotonic()
+        while fx.hub._clients < 1 and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        self.assertEqual(fx.hub._clients, 1)
+        c.close()
+        t0 = time.monotonic()
+        while fx.hub._clients > 0 and time.monotonic() - t0 < 1.5:
+            time.sleep(0.05)
+        self.assertEqual(fx.hub._clients, 0, "client count didn't drop within 1.5 s")
+
+    def test_clients_drop_while_offline(self):
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake, allow_motion=False, client=False)
+        self.addCleanup(fx.close)
+        c = SSEClient(fx.port)
+        t0 = time.monotonic()
+        while fx.hub._clients < 1 and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        fake.set_offline(True)   # no snapshots published: keepalive pings detect the close
+        time.sleep(0.3)
+        c.close()
+        t0 = time.monotonic()
+        while fx.hub._clients > 0 and time.monotonic() - t0 < 1.5:
+            time.sleep(0.05)
+        self.assertEqual(fx.hub._clients, 0)
+
+
+# ---------- logs ----------
+
+class TestLogBook(unittest.TestCase):
+    def test_ring_buffer_and_since(self):
+        from forgis.monitor.logbook import LogBook
+        lb = LogBook(maxlen=5)
+        for i in range(12):
+            lb.add("info", "server", f"m{i}")
+        all_ = lb.all()
+        self.assertEqual(len(all_), 5)
+        self.assertEqual([e["msg"] for e in all_], [f"m{i}" for i in range(7, 12)])
+        self.assertEqual(all_[-1]["id"], 12)
+        self.assertEqual([e["id"] for e in lb.since(10)], [11, 12])
+        lb2 = LogBook(maxlen=1000)
+        for i in range(1100):
+            lb2.add("info", "server", "x")
+        self.assertEqual(len(lb2.all()), 1000)
+
+    def test_validation(self):
+        from forgis.monitor.logbook import LogBook
+        lb = LogBook()
+        with self.assertRaises(ValueError):
+            lb.add("bogus", "server", "x")
+        with self.assertRaises(ValueError):
+            lb.add("info", "bogus", "x")
+
+    def test_scrub(self):
+        from forgis.monitor.logbook import LogBook
+        lb = LogBook()
+        lb.add_secret("SECRETtoken123")
+        lb.add_secret("ab")          # too short: ignored
+        e = lb.add("info", "client", "ab stays tok SECRETtoken123 url http://x/?key=K1234567&token=T99")
+        self.assertNotIn("SECRETtoken123", e["msg"])
+        self.assertNotIn("K1234567", e["msg"])
+        self.assertIn("key=***", e["msg"])
+        self.assertIn("token=***", e["msg"])
+        self.assertIn("ab", e["msg"])
+
+    def test_file(self):
+        import tempfile
+        from forgis.monitor.logbook import LogBook
+        with tempfile.TemporaryDirectory() as d:
+            lb = LogBook(log_dir=d, file_prefix="testlog")
+            e = lb.add("warn", "cam2", "hello")
+            files = list(Path(d).glob(f"testlog_{e['t'][:10].replace('-', '')}.log"))
+            self.assertEqual(len(files), 1)
+            line = files[0].read_text().strip()
+            self.assertIn("WARN", line) and self.assertIn("cam2", line) and self.assertIn("hello", line)
+
+
+class TestWatch(unittest.TestCase):
+    def test_torn_rows(self):
+        import cv2
+        import numpy as np
+        from forgis.monitor import watch
+        img = np.full((480, 640), 40, np.uint8)
+        img += (np.linspace(0, 20, 480)[:, None]).astype(np.uint8)
+        clean = cv2.imencode(".jpg", img)[1].tobytes()
+        self.assertEqual(watch.torn_rows(clean), 0)
+        img2 = img.copy()
+        r = np.arange(60)
+        img2[80:140] = (((r // 8) % 2) * 255).astype(np.uint8)[:, None] * np.ones((1, 640), np.uint8)
+        torn = cv2.imencode(".jpg", img2)[1].tobytes()
+        self.assertGreater(watch.torn_rows(torn), 3)
+
+    def test_temp_hysteresis(self):
+        from forgis.monitor.watch import StateWatch
+        w = StateWatch()
+        st = {"mode": "ready", "extras": {}}
+        for j in range(6):
+            st["extras"][f"joint_temperature_{j}"] = 45
+        w.feed(st); w.feed(st)   # establishes prev zone
+        for t, want in ((49, None), (51, "warn"), (51, None), (49.5, None), (47, "info")):
+            st["extras"]["joint_temperature_0"] = t
+            out = [e for e in w.feed(st) if "temperature" in e[2] and "joint 0" in e[2]]
+            if want:
+                self.assertEqual(out[0][0], want, t)
+            else:
+                self.assertEqual(out, [], t)
+        st["extras"]["joint_temperature_1"] = 61
+        out = w.feed(st)
+        self.assertEqual([e[0] for e in out if "joint 1" in e[2]], ["error"])
+
+    def test_current_spike_needs_home_baseline(self):
+        from forgis.monitor.watch import StateWatch, CURRENT_SPIKE_FACTOR
+        import numpy as np
+        w = StateWatch()
+        home = np.radians([-90, -90, 90, -90, -90, 0]).tolist()
+        away = list(home); away[0] += 1.0
+        def st(pos, cur):
+            return {"mode": "ready", "moving": False, "position": pos,
+                    "current": cur, "extras": {}}
+        # no baseline yet: a big current away from home logs nothing
+        self.assertEqual([e for e in w.feed(st(away, [9] * 6)) if "current" in e[2]], [])
+        learned = w.feed(st(home, [0.5] * 6))
+        self.assertTrue(any("baseline" in e[2] for e in learned))
+        w.feed(st(home, [0.6] * 6))
+        self.assertFalse(any("baseline" in e[2] for e in w.feed(st(home, [0.6] * 6))))
+        spike = w.feed(st(away, [0.6 * CURRENT_SPIKE_FACTOR * 1.5] * 6))
+        self.assertTrue(any(e[0] == "warn" and "current" in e[2] for e in spike))
+        # re-armed below 1.5x, and at most once per joint per 10 s
+        self.assertFalse(any("current" in e[2] for e in w.feed(st(away, [0.6 * CURRENT_SPIKE_FACTOR * 1.5] * 6))))
+
+    def test_digital_io_int_and_list(self):
+        from forgis.monitor.watch import StateWatch
+        w = StateWatch()
+        out = w.feed({"mode": "ready", "digital_in": 3, "digital_out": [1, 0, 0, 0, 0, 0, 0, 0]})
+        w.feed({"mode": "ready", "digital_in": 3, "digital_out": [1, 0, 0, 0, 0, 0, 0, 0]})
+        out = w.feed({"mode": "ready", "digital_in": 4, "digital_out": [0] * 8})
+        msgs = [e[2] for e in out]
+        self.assertTrue(any("digital_in 00000011 -> 00000100" in m for m in msgs))
+        self.assertTrue(any("digital_out" in m and "10000000 ->" in m or "digital_out 10000000 -> 00000000" in m for m in msgs))
+
+    def test_mode_change(self):
+        from forgis.monitor.watch import StateWatch
+        w = StateWatch()
+        w.feed({"mode": "ready", "extras": {}})
+        out = w.feed({"mode": "protective_stop", "extras": {}})
+        self.assertIn(("error", "state", "mode ready -> protective_stop"), out)
+        out = w.feed({"mode": "ready", "extras": {}})
+        self.assertIn(("info", "state", "mode protective_stop -> ready"), out)
+
+
+class TestLogEntriesEndToEnd(unittest.TestCase):
+    def test_mode_stop_action_client_entries(self):
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake)
+        self.addCleanup(fx.close)
+        time.sleep(0.6)
+        fake.trigger_protective_stop()
+        t0 = time.monotonic()
+        while "protective_stop" not in " ".join(e["msg"] for e in fx.hub.logs.all()) \
+                and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        msgs = [(e["level"], e["source"], e["msg"]) for e in fx.hub.logs.all()]
+        self.assertIn(("error", "state", "mode ready -> protective_stop"), msgs)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 8:   # recover() is refused for 5 s after the stop
+            try:
+                fake.recover()
+                break
+            except Exception:
+                time.sleep(0.5)
+        t0 = time.monotonic()
+        while "mode protective_stop -> ready" not in " ".join(e["msg"] for e in fx.hub.logs.all()) \
+                and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        # a STOP with a trigger + tab id logs trigger, tab, latency
+        h = {"X-Monitor": "1", "X-Monitor-Tab": "tabXYZ123", "Content-Type": "application/json"}
+        code, _ = req(fx.port, "POST", "/api/stop", {"trigger": "Space"}, h)
+        self.assertEqual(code, 200)
+        stp = [e for e in fx.hub.logs.all() if e["source"] == "stop"]
+        self.assertTrue(stp)
+        self.assertIn("Space", stp[-1]["msg"])
+        self.assertIn("tabXYZ", stp[-1]["msg"])
+        self.assertIn("ms", stp[-1]["msg"])
+        self.assertIn("127.0.0.1", stp[-1]["msg"])
+        # action request + result
+        code, body = post(fx.port, "/api/action", {"action": "gripper_open", "confirm": True})
+        self.assertTrue(json.loads(body).get("ok"))
+        t0 = time.monotonic()
+        while not any("gripper_open result" in e["msg"] for e in fx.hub.logs.all()) \
+                and time.monotonic() - t0 < 4:
+            time.sleep(0.05)
+        msgs = [e["msg"] for e in fx.hub.logs.all()]
+        self.assertTrue(any("gripper_open requested" in m for m in msgs))
+        self.assertTrue(any("gripper_open result" in m for m in msgs))
+        # client connect/disconnect
+        n0 = len([e for e in fx.hub.logs.all() if e["source"] == "client"])
+        c = SSEClient(fx.port)
+        time.sleep(0.6)
+        c.close()
+        time.sleep(0.8)
+        cmsgs = [e["msg"] for e in fx.hub.logs.all()[n0:] if e["source"] == "client"]
+        self.assertTrue(any("connected" in m and "tabs open" in m for m in cmsgs))
+        self.assertTrue(any("disconnected" in m for m in cmsgs))
+
+    def test_unreachable_entries(self):
+        fake = FakeCell()
+        fx = ServerFixture(fake=fake, allow_motion=False)
+        self.addCleanup(fx.close)
+        time.sleep(0.4)
+        fake.set_offline(True)
+        t0 = time.monotonic()
+        while not any(e["level"] == "error" and "unreachable" in e["msg"]
+                      for e in fx.hub.logs.all()) and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        fake.set_offline(False)
+        t0 = time.monotonic()
+        while not any("reachable again" in e["msg"]
+                      for e in fx.hub.logs.all()) and time.monotonic() - t0 < 5:
+            time.sleep(0.05)
+        msgs = [e["msg"] for e in fx.hub.logs.all()]
+        self.assertTrue(any("unreachable" in m for m in msgs))
+        self.assertTrue(any("reachable again after" in m for m in msgs))
+
+    def test_deadman_log_entry(self):
+        fake = FakeCell()
+        fake.move_duration = 8.0
+        fx = ServerFixture(fake=fake, client=False)
+        self.addCleanup(fx.close)
+        wait_reachable(fx.hub)
+        client = SSEClient(fx.port)
+        code, body = post(fx.port, "/api/action", {"action": "go_home", "confirm": True})
+        self.assertTrue(json.loads(body).get("ok"))
+        t0 = time.monotonic()
+        while not fake._moving and time.monotonic() - t0 < 5:
+            time.sleep(0.05)
+        client.close()
+        t0 = time.monotonic()
+        while not any("deadman" in e["msg"] for e in fx.hub.logs.all()) \
+                and time.monotonic() - t0 < 6:
+            time.sleep(0.05)
+        self.assertTrue(any(e["level"] == "error" and e["source"] == "stop"
+                            and e["msg"].startswith("deadman") for e in fx.hub.logs.all()))
+
+
+class TestSSELogs(unittest.TestCase):
+    def test_init_and_incremental_logs(self):
+        fx = ServerFixture(allow_motion=False, client=False)
+        self.addCleanup(fx.close)
+        fx.hub.logs.add("warn", "server", "pre-existing entry")
+        c = SSEClient(fx.port)
+        t0 = time.monotonic()
+        while b"event: init" not in c.data and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        self.assertIn(b"pre-existing entry", c.data)
+        fx.hub.logs.add("warn", "server", "fresh-entry-42")
+        t0 = time.monotonic()
+        while b"event: logs" not in c.data and time.monotonic() - t0 < 3:
+            time.sleep(0.05)
+        self.assertIn(b"event: logs", c.data)
+        self.assertIn(b"fresh-entry-42", c.data)
+        c.close()
+
+
+class TestApiLog(unittest.TestCase):
+    def test_client_log(self):
+        fx = ServerFixture(allow_motion=False)
+        self.addCleanup(fx.close)
+        code, _ = req(fx.port, "POST", "/api/log", {"level": "warn", "msg": "hi"},
+                      {"Content-Type": "application/json"})   # no X-Monitor -> 403
+        self.assertEqual(code, 403)
+        h = {"X-Monitor": "1", "X-Monitor-Tab": "tabA1", "Content-Type": "application/json"}
+        code, _ = req(fx.port, "POST", "/api/log",
+                      {"level": "bogus", "msg": "x" * 1000, "source": "cell"}, h)
+        self.assertEqual(code, 200)
+        e = fx.hub.logs.all()[-1]
+        self.assertEqual(e["source"], "client")          # forced
+        self.assertEqual(e["level"], "info")             # clamped
+        self.assertLessEqual(len(e["msg"]), 510)         # tab prefix + 500-char msg
+        # rate limit: 20/s
+        for _ in range(30):
+            req(fx.port, "POST", "/api/log", {"level": "info", "msg": "spam"}, h)
+        n = len([e for e in fx.hub.logs.all() if e["msg"].endswith("spam")])
+        self.assertLessEqual(n, 25)
+        self.assertTrue(any("rate-limited" in e["msg"] for e in fx.hub.logs.all()))
+
+
+SENTINEL_TOKEN = "SENTINELtok_DEADBEEF99"
+
+
+class TestSecrets(unittest.TestCase):
+    def test_token_and_key_never_in_logs_sse_or_file(self):
+        import tempfile
+        class LeakyCell(FakeCell):
+            def __init__(self):
+                super().__init__(token=SENTINEL_TOKEN)
+                self._boom = True
+            def state(self):
+                if self._boom:
+                    raise Unreachable(f"auth fail {SENTINEL_TOKEN} http://h/?key=")
+                return super().state()
+        fake = LeakyCell()
+        with tempfile.TemporaryDirectory() as d:
+            hub = CellHub(fake, fake, fake, state_hz=10, log_dir=d,
+                          log_prefix="t")
+            hub.logs.add_secret(SENTINEL_TOKEN)
+            hub.start()
+            self.addCleanup(hub.close)
+            server = MonitorServer(hub, host="0.0.0.0", port=0, lan=True)
+            self.addCleanup(lambda: (server.httpd.shutdown(), server.httpd.server_close()))
+            server.start_background()
+            hub.logs.add_secret(server.key)
+            # make the cell leak the key in an error message once reachable
+            key = server.key
+            time.sleep(1.2)
+            fake._boom = False
+            time.sleep(0.5)
+            # a client log carrying both secrets
+            h = {"X-Monitor": "1", "X-Monitor-Tab": "t1", "Content-Type": "application/json"}
+            req(server.port, "POST", f"/api/log?key={key}",
+                {"level": "info", "msg": f"leak {SENTINEL_TOKEN} http://x/?key={key}"}, h)
+            hub.logs.add("warn", "cell", f"again {SENTINEL_TOKEN} key={key}")
+            # read raw SSE bytes
+            c = SSEClient(server.port, key=key)
+            time.sleep(0.8)
+            c.close()
+            blob = c.data
+            for b in (SENTINEL_TOKEN.encode(), key.encode()):
+                self.assertNotIn(b, json.dumps(hub.logs.all()).encode())
+                self.assertNotIn(b, blob)
+            for f in Path(d).glob("t_*.log"):
+                txt = f.read_bytes()
+                self.assertNotIn(SENTINEL_TOKEN.encode(), txt)
+                self.assertNotIn(key.encode(), txt)
+
+
+# ---------- 3D arm (page vs forgis.fk) ----------
+
+class TestArm3D(unittest.TestCase):
+    HOME = np_home = None
+
+    def _poses(self):
+        import numpy as np
+        from forgis import fk
+        rng = np.random.default_rng(7)
+        lim = np.array(fk.JOINT_LIMITS_RAD)
+        return [np.radians([-90, -90, 90, -90, -90, 0])] + \
+               [rng.uniform(lim[:, 0], lim[:, 1]) for _ in range(5)]
+
+    def test_frames_match_fk(self):
+        import numpy as np
+        from forgis import fk
+        from forgis.monitor import kinematics
+        for q in self._poses():
+            sent = kinematics.link_frames(q)
+            ref = fk.link_frames(q)
+            for i, name in enumerate(
+                    ("shoulder", "upper_arm", "forearm", "wrist_1", "wrist_2",
+                     "wrist_3", "tool0", "tcp"), start=1):
+                d = np.abs(sent[i][:, 3] - ref[name][:, 3]).max()
+                self.assertLess(d, 1e-3, name)
+                np.testing.assert_allclose(sent[i][:3, :3], ref[name][:3, :3], atol=1e-9)
+
+    def test_app_js_constants_and_home_geometry(self):
+        import re
+        import numpy as np
+        from forgis import fk
+        src = (ROOT / "forgis/monitor/static/app.js").read_text()
+        def const(name):
+            m = re.search(rf"\b{name}\s*=\s*(-?[0-9.]+)", src)
+            self.assertIsNotNone(m, name)
+            return float(m.group(1))
+        self.assertEqual((const("UPPER_ARM_Z"), const("FOREARM_Z"), const("WRIST1_Z")),
+                         (0.1762, 0.0393, -0.135))
+        self.assertAlmostEqual(const("TCP_Z"), fk.TCP_FROM_TOOL0_M)
+        f = fk.link_frames(np.radians([-90, -90, 90, -90, -90, 0]))
+        ua = f["upper_arm"][:3, 3] + 0.1762 * f["upper_arm"][:3, 2]
+        self.assertAlmostEqual(ua[0], -0.176, delta=0.002)
+        fa = (f["wrist_1"][:3, 3] - 0.135 * f["wrist_1"][:3, 2]) - \
+             (f["forearm"][:3, 3] + 0.0393 * f["forearm"][:3, 2])
+        self.assertLess(abs(math.degrees(math.atan2(fa[0], fa[1]))), 0.5)
+
+    def _extract_three_math(self):
+        import re
+        src = (ROOT / "forgis/monitor/static/app.js").read_text()
+        def grab_function(name):
+            m = re.search(rf"function {name}\([^)]*\) \{{", src)
+            self.assertIsNotNone(m, name)
+            i, depth = m.end() - 1, 0
+            while True:
+                c = src[i]
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[m.start():i + 1]
+                i += 1
+        consts = re.search(r"const UPPER_ARM_Z[^;]+;", src).group(0)
+        alongz = re.search(r"const alongZ = [^;]+;", src).group(0)
+        return "\n".join([consts, alongz, grab_function("decompose"),
+                          grab_function("armBodies")])
+
+    def test_arm_bodies_node(self):
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not on PATH")
+        import os
+        import subprocess
+        import tempfile
+        import numpy as np
+        from forgis import fk
+        from forgis.monitor import kinematics
+
+        poses = self._poses()
+        frames = [[np.asarray(m).flatten().tolist() for m in kinematics.link_frames(q)]
+                  for q in poses]
+        math_js = self._extract_three_math()
+        stub = """
+class V3 {
+  constructor(x=0,y=0,z=0){this.x=x;this.y=y;this.z=z}
+  clone(){return new V3(this.x,this.y,this.z)}
+  copy(v){this.x=v.x;this.y=v.y;this.z=v.z;return this}
+  add(v){this.x+=v.x;this.y+=v.y;this.z+=v.z;return this}
+  sub(v){this.x-=v.x;this.y-=v.y;this.z-=v.z;return this}
+  addScaledVector(v,s){this.x+=v.x*s;this.y+=v.y*s;this.z+=v.z*s;return this}
+  length(){return Math.hypot(this.x,this.y,this.z)}
+  normalize(){const l=this.length()||1;this.x/=l;this.y/=l;this.z/=l;return this}
+  distanceTo(v){return Math.hypot(this.x-v.x,this.y-v.y,this.z-v.z)}
+  applyQuaternion(q){
+    const {x,y,z}=this; const qx=q.x,qy=q.y,qz=q.z,qw=q.w;
+    const ix=qw*x+qy*z-qz*y, iy=qw*y+qz*x-qx*z, iz=qw*z+qx*y-qy*x, iw=-qx*x-qy*y-qz*z;
+    this.x=ix*qw+iw*-qx+iy*-qz-iz*-qy;
+    this.y=iy*qw+iw*-qy+iz*-qx-ix*-qz;
+    this.z=iz*qw+iw*-qz+ix*-qy-iy*-qx;
+    return this;
+  }
+}
+class Quat { constructor(x=0,y=0,z=0,w=1){this.x=x;this.y=y;this.z=z;this.w=w} }
+class M4 {
+  constructor(){this.e=new Array(16).fill(0);this.e[0]=this.e[5]=this.e[10]=this.e[15]=1}
+  fromArray(a){this.e=a.slice();return this}
+  transpose(){const t=this.e; const m=[t[0],t[4],t[8],t[12],t[1],t[5],t[9],t[13],
+    t[2],t[6],t[10],t[14],t[3],t[7],t[11],t[15]]; this.e=m; return this}
+  decompose(p,q,s){
+    const e=this.e;
+    p.x=e[12];p.y=e[13];p.z=e[14];
+    const m11=e[0],m12=e[4],m13=e[8], m21=e[1],m22=e[5],m23=e[9],
+          m31=e[2],m32=e[6],m33=e[10];
+    const tr=m11+m22+m33;
+    if(tr>0){const S=Math.sqrt(tr+1)*2;q.w=0.25*S;q.x=(m32-m23)/S;q.y=(m13-m31)/S;q.z=(m21-m12)/S}
+    else if(m11>m22&&m11>m33){const S=Math.sqrt(1+m11-m22-m33)*2;q.w=(m32-m23)/S;q.x=0.25*S;q.y=(m12+m21)/S;q.z=(m13+m31)/S}
+    else if(m22>m33){const S=Math.sqrt(1+m22-m11-m33)*2;q.w=(m13-m31)/S;q.x=(m12+m21)/S;q.y=0.25*S;q.z=(m23+m32)/S}
+    else{const S=Math.sqrt(1+m33-m11-m22)*2;q.w=(m21-m12)/S;q.x=(m13+m31)/S;q.y=(m23+m32)/S;q.z=0.25*S}
+    s.x=Math.hypot(m11,m21,m31);s.y=Math.hypot(m12,m22,m32);s.z=Math.hypot(m13,m23,m33);
+    return this;
+  }
+}
+const THREE = {Vector3:V3, Quaternion:Quat, Matrix4:M4};
+"""
+        run = """
+const FRAMES = %s;
+const out = FRAMES.map(fr => {
+  const f = fr.map(decompose);
+  return armBodies(f).map(b => [b[0].x, b[0].y, b[0].z, b[1].x, b[1].y, b[1].z]);
+});
+console.log(JSON.stringify(out));
+"""
+        script = stub + math_js + run % json.dumps(frames)
+        results = {}
+        real_three = os.environ.get("THREE_MODULE") or \
+            "/tmp/claude-1000/s/620272543287/scratchpad/arm3d/vendor/three/build/three.module.js"
+        variants = {"stub": (script, False)}
+        if real_three and Path(real_three).is_file():
+            esm = f"import * as THREE from {json.dumps('file://' + real_three)};\n" + math_js + run % json.dumps(frames)
+            variants["real"] = (esm, True)
+        for tag, (code, is_mjs) in variants.items():
+            with tempfile.NamedTemporaryFile("w", suffix=".mjs" if is_mjs else ".js",
+                                             delete=False) as tf:
+                tf.write(code)
+                fname = tf.name
+            try:
+                r = subprocess.run(["node", fname], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                results[tag] = json.loads(r.stdout.strip().splitlines()[-1])
+            finally:
+                os.unlink(fname)
+        home_ref = fk.link_frames(np.radians([-90, -90, 90, -90, -90, 0]))
+        for tag, out in results.items():
+            for qi, q in enumerate(poses):
+                ref = fk.link_frames(q)
+                b = out[qi]
+                pts = [np.array(row[:3]) for row in b] + [np.array(row[3:]) for row in b]
+                # joints' origins: base, shoulder, upper_arm, forearm, wrist_1..3
+                origins = {
+                    "shoulder": ref["shoulder"][:3, 3], "upper_arm": ref["upper_arm"][:3, 3],
+                    "forearm": ref["forearm"][:3, 3], "wrist_1": ref["wrist_1"][:3, 3],
+                    "wrist_2": ref["wrist_2"][:3, 3], "wrist_3": ref["wrist_3"][:3, 3]}
+                expected = [np.zeros(3), origins["shoulder"], origins["upper_arm"],
+                            origins["forearm"], origins["wrist_1"], origins["wrist_2"],
+                            origins["wrist_3"]]
+                # pts[0..7] = bodies' 'from', pts[8..15] = bodies' 'to'
+                got = [pts[0], pts[8], pts[1], pts[11], pts[13], pts[14], pts[15]]
+                for name, e_, g in zip(
+                        ("base", "shoulder", "upper_arm", "forearm", "wrist_1",
+                         "wrist_2", "wrist_3"), expected, got):
+                    self.assertLess(np.abs(e_ - g).max(), 1e-3, f"{tag} {name} pose{qi}")
+                # offset tube ends
+                ua_z = ref["upper_arm"][:3, 2]; fa_z = ref["forearm"][:3, 2]; w1_z = ref["wrist_1"][:3, 2]
+                checks = [
+                    (pts[9], ref["upper_arm"][:3, 3] + 0.1762 * ua_z, "ua0"),
+                    (pts[10], ref["forearm"][:3, 3] + 0.1762 * ua_z, "ua1"),
+                    (pts[4], ref["forearm"][:3, 3] + 0.0393 * fa_z, "fa0"),
+                    (pts[12], ref["wrist_1"][:3, 3] - 0.135 * w1_z, "fa1"),
+                ]
+                for g, e_, name in checks:
+                    self.assertLess(np.abs(e_ - g).max(), 1e-3, f"{tag} {name} pose{qi}")
 
 
 if __name__ == "__main__":

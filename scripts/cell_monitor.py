@@ -13,6 +13,7 @@ whenever --allow-motion is used.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import time
@@ -59,7 +60,7 @@ def main():
     else:
         from forgis.cell import connect
         state_cell = connect(timeout_s=2.0)
-        image_cell = connect(timeout_s=5.0)
+        image_cell = connect(timeout_s=15.0)  # full-size JPEGs over the venue Wi-Fi: 1-8 s each (12 Dec)
         control_cell = connect(timeout_s=30.0)
 
     if args.check_fk:
@@ -69,12 +70,26 @@ def main():
     from forgis.monitor.hub import CellHub
     from forgis.monitor.server import MonitorServer
 
+    log_dir = ROOT / "logs"
     hub = CellHub(state_cell, image_cell, control_cell,
                   state_hz=args.state_hz, gripper_hz=args.gripper_hz,
-                  cam_fps=args.cam_fps, allow_motion=args.allow_motion)
+                  cam_fps=args.cam_fps, allow_motion=args.allow_motion,
+                  log_dir=log_dir,
+                  log_prefix="cell_monitor_fake" if args.fake else "cell_monitor")
+    # things that must never land in a log file or the browser's Logs drawer
+    for s in (os.environ.get("CELL_TOKEN"),
+              getattr(state_cell, "token", None) or getattr(state_cell, "_token", None)):
+        hub.logs.add_secret(s)
     hub.start()
     server = MonitorServer(hub, host="0.0.0.0" if args.lan else args.host,
                            port=args.port, lan=args.lan)
+    hub.logs.add_secret(server.key)
+    hub.logs.add("info", "server",
+                 f"monitor started: {'fake' if args.fake else 'real'} cell, port {server.port}, "
+                 f"--allow-motion {'on' if args.allow_motion else 'off'}, "
+                 f"--lan {'on' if args.lan else 'off'}, cam-fps {args.cam_fps}, state-hz {args.state_hz}")
+    print(f"cell monitor logs: {log_dir}/cell_monitor{'_fake' if args.fake else ''}_<date>.log",
+          flush=True)
     print(f"cell monitor: {server.url()}"
           + ("  [MOTION ENABLED - someone at the emergency stop]"
              if args.allow_motion else "  [read-only]"), flush=True)
@@ -90,7 +105,10 @@ def main():
         # an action runs in a daemon thread: exiting would leave the arm finishing
         # its move with nobody to stop it from here, so stop it first
         if hub._busy:
-            print(f"exiting with an action running: STOP -> {hub.stop()}", flush=True)
+            res = hub.stop(reason="exit")
+            print(f"exiting with an action running: STOP -> {res}", flush=True)
+            hub.logs.add("error", "stop", f"exit while an action ran: STOP sent -> {res.get('stop')!r}")
+        hub.logs.add("info", "server", "monitor stopping")
         hub.close()
 
 
