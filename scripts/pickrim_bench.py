@@ -1037,7 +1037,10 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     long_nom = BLOCK_LONG_MM.get(colour, 60.0)
     across = part["long_yaw"] + math.pi / 2
     square = colour == "beige"  # the RS PRO measures near-square (clamps, shadow) but isn't: 60 x 46.5
-    yaws = [across + t for t in ((0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi))]
+    # beige: closing ALONG its longer outline axis first (fingers on its ends, ~47 mm apart), as the long grip does for
+    # the RS PRO. Yubo's run 07:11-07:12: two grips across it (fingers on the long sides) stopped at 25-27 mm and the
+    # block slid out on the lift; the one along it held. Across only where along doesn't fit.
+    yaws = [across + t for t in ((math.pi / 2, -math.pi / 2, 0.0, math.pi) if square else (0.0, math.pi))]
     long_mm = min(max(part["long"], long_nom), long_nom + 8.0)
     options = []
     # the LONG grip first (fingers on the flatter short ends): closing fully at 60 N, the short grip's tips wrapped
@@ -1046,7 +1049,12 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
     if GRIP in ("long", "auto") and long_nom > short_w + 5:
         options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
                         {"grip_mm": long_nom, "other_mm": short_w}))
-    if GRIP in ("short", "auto") or square or long_nom <= short_w + 5:  # beige (WTN 4, square): either way
+    if square:
+        # aligning_grasp ranks angles by wrist travel, not by order: the along / across preference needs two options.
+        # After a slip here, the other one first (on a ~44 x 44 mm outline the 'long' axis can flip between looks)
+        pair = [("short", short_w, yaws[:2], {}), ("short", short_w, yaws[2:], {})]
+        options.extend(pair[::-1] if grip_fails_at((x, y)) % 2 == 1 else pair)
+    elif GRIP in ("short", "auto") or long_nom <= short_w + 5:
         options.append(("short", short_w, yaws, {}))
     best = None
     for name, w_mm, bases, kw in options:
