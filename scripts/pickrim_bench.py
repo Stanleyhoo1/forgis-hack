@@ -1111,284 +1111,55 @@ def tip_windows(jpeg: bytes) -> list[tuple[int, int, int, int]]:
     return wins
 
 
-def jaws_stuck(cell, empty_ref: bytes, tag: str) -> int:
-    """At check_pose with the gripper fully open: grey pixels next to each tip that changed by > 45 vs the empty-jaws
-    reference taken at the same pose. Colour-free, so black blocks next to the black fingers count too.
-    0 = empty; -1 = a block on the -tool_x finger (image left); +1 = on the +tool_x finger; 2 = can't tell."""
+def _block_colour_mask(img):
+    import cv2
+    m = _main_defect().colour_masks(img)
+    mk = (m["blue"] | (m["black"] & ~m["blue"]) | m["beige"]).astype(np.uint8)
+    return cv2.morphologyEx(mk, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+
+
+def jaws_stuck(cell, empty_ref: bytes, tag: str, runner=None, stop=None) -> int:
+    """At check_pose, gripper fully open: block-coloured pixels that APPEARED next to a tip since the empty-jaws
+    reference (a block taken off the floor below only makes them fewer: the plain pixel diff called that 'stuck',
+    live 03:19). If some appeared, the wrist turns 20 deg and looks again: a block hooked on a finger turns with the
+    camera (same pixels), a block on the floor doesn't. 0 = empty; -1 / +1 = stuck on the -tool_x (image left) /
+    +tool_x finger; 2 = can't tell."""
     import cv2
     jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"check_{tag}_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
-    a = cv2.cvtColor(cv2.imdecode(np.frombuffer(empty_ref, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2GRAY)
-    b = cv2.cvtColor(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2GRAY)
-    d = (cv2.absdiff(a, b) > 45).astype(np.uint8)
+    A = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    Rf = cv2.imdecode(np.frombuffer(empty_ref, np.uint8), cv2.IMREAD_COLOR)
     wins = tip_windows(empty_ref)
-    changed = [int(d[y0:y1, x0:x1].sum()) for x0, y0, x1, y1 in wins]
     if len(wins) < 2:
-        res = 2
-    elif max(changed) < STUCK_PX:
-        res = 0
-    else:
-        res = -1 if changed[0] >= changed[1] else 1
-    print(f"   JAWS CHECK {tag}: changed px next to the [left, right] tip {changed} (stuck >= {STUCK_PX}) -> "
-          + {0: "EMPTY", -1: "BLOCK STUCK ON THE LEFT (-tool_x) FINGER", 1: "BLOCK STUCK ON THE RIGHT (+tool_x) FINGER",
-             2: "tips not found: can't tell"}[res])
-    return res
-
-
-LANDING_IN_M = 0.068    # a rim-flipped block lands ~68 mm inside the rim edge (measured, near wall)
-LANDING_R_M = 0.05      # keep other blocks this far from that spot
-ALONG = {"near": (0.24, 0.20, 0.28), "east": (0.59, 0.55, 0.63, 0.51, 0.67), "west": (0.59, 0.55, 0.63, 0.51, 0.67)}
-BIN_POINTS = np.zeros((0, 2))  # block pixels on the bin floor (base xy), from this cycle's empty-jaws photo
-
-
-def gripper_free_mask(h: int, w: int) -> np.ndarray:
-    """At check_pose the gripper fills the bottom of cam2's frame and both sides below the tips; keep the rest
-    (including the bin's near-wall strip between the tips)."""
-    keep = np.ones((h, w), np.uint8)
-    keep[int(0.73 * h):] = 0
-    keep[int(0.54 * h):, : int(0.37 * w)] = 0
-    keep[int(0.54 * h):, int(0.63 * w):] = 0
-    return keep
-
-
-def _deproject(runner, us, vs, w, h, tcp_pose) -> np.ndarray:
-    pts = []
-    for u, v in zip(us, vs):
-        p = runner.calib.pixel_to_plane_base(float(u), float(v), w, h, tcp_pose, floor=runner.floor, z_offset_m=runner.h_c_m)
-        if p is not None:
-            pts.append((float(p[0]), float(p[1])))
-    return np.array(pts) if pts else np.zeros((0, 2))
-
-
-def colour_blobs_on_floor(jpeg: bytes, runner, tcp_pose, colour: str) -> list[dict]:
-    """Every <colour> blob in the bin-wide photo (touching walls or other blocks too), on the bin floor: centroid and
-    its floor points (every 3rd px). The survey's detector drops clusters and misses blocks near walls."""
-    import cv2
-    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    h, w = img.shape[:2]
-    mm = _main_defect().colour_masks(img)
-    m = (mm[colour] & ~mm["blue"]) if colour == "black" else mm[colour]
-    m = m.astype(np.uint8) * gripper_free_mask(h, w)
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
-    sb = runner.floor.source_bin
-    out = []
-    for i in range(1, n):
-        if not 400 <= st[i, cv2.CC_STAT_AREA] <= 15000:  # a block is ~1.5-3k px from here; ~4 touching ~12k
-            continue
-        vs, us = np.nonzero(lab == i)
-        pts = _deproject(runner, us[::3], vs[::3], w, h, tcp_pose)
-        if len(pts) == 0:
-            continue
-        pts = pts[(pts[:, 0] > sb.x_min - 0.01) & (pts[:, 0] < sb.x_max + 0.01) & (pts[:, 1] > sb.y_min - 0.01)
-                  & (pts[:, 1] < sb.y_max + 0.01)]
-        if len(pts) < 20:
-            continue
-        out.append({"c": pts.mean(axis=0), "pts": pts, "px": int(st[i, cv2.CC_STAT_AREA])})
-    return out
-
-
-def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
-    """Every block-coloured pixel (blue | black | beige; every 4th px; the gripper's bottom of the frame left out)
-    deprojected onto the bin floor: an occupancy map that doesn't depend on detect_blocks (which missed 3 of 8 blocks
-    in the bin from this pose, live 02:12)."""
-    import cv2
-    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    h, w = img.shape[:2]
-    m = _main_defect().colour_masks(img)
-    keep = gripper_free_mask(h, w)
-    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    blk = np.zeros((h, w), np.uint8)
-    for col in ("blue", "black", "beige"):
-        mc = ((m[col] & ~m["blue"]) if col == "black" else m[col]).astype(np.uint8) * keep
-        mc = cv2.morphologyEx(mc, cv2.MORPH_OPEN, k5)
-        n, lab, st, _ = cv2.connectedComponentsWithStats(mc)
-        for i in range(1, n):
-            # block-sized only: the bin's shaded walls pass the black mask as huge regions (seen 02:39), and the
-            # far wall's shade leaves blue speckle; a block is ~1.5-3k px from check_pose, touching ones <~15k
-            if 250 <= st[i, cv2.CC_STAT_AREA] <= 15000:
-                comp = (lab == i).astype(np.uint8)
-                inf = _part_info(runner, comp, w, h, tcp_pose)
-                # block-shaped: >= ~2 cm across. A block's own shadow passes the black mask as a thin strip right
-                # where its fingers go (false 'neighbour'), and wall shading as slivers.
-                if inf is not None and inf[2] >= 18.0 and inf[1] >= 25.0:
-                    blk[comp > 0] = 1
-    vs, us = np.nonzero(blk[::4, ::4])
-    pts = []
-    for u, v in zip(us * 4, vs * 4):
-        p = runner.calib.pixel_to_plane_base(float(u), float(v), w, h, tcp_pose, floor=runner.floor, z_offset_m=runner.h_c_m)
-        if p is not None:
-            pts.append((float(p[0]), float(p[1])))
-    pts = np.array(pts) if pts else np.zeros((0, 2))
-    sb = runner.floor.source_bin
-    keep = (pts[:, 0] > sb.x_min) & (pts[:, 0] < sb.x_max) & (pts[:, 1] > sb.y_min) & (pts[:, 1] < sb.y_max)
-    return pts[keep]
-
-
-def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
-    """The first spot along the wall (middle first) whose landing area holds no other block: (along, True); else
-    (the emptiest, False)."""
-    others = BIN_POINTS
-    if len(others) and picked_xy is not None:
-        others = others[np.hypot(*(others - np.asarray(picked_xy[:2], float)).T) > 0.04]  # the block being moved
-    best = None
-    for along in ALONG[wall]:
-        spot, _, inward = rim_spot(0.0, wall, along)
-        land = spot + inward * LANDING_IN_M
-        cnt = int((np.hypot(*(others - land).T) < LANDING_R_M).sum()) if len(others) else 0
-        print(f"   landing area on the {wall} wall at {along:.2f} ({land[0]:.3f}, {land[1]:.3f}): "
-              f"{cnt} block px {'-> FREE' if cnt < 15 else '(occupied)'}")
-        if cnt < 15:
-            return along, True
-        if best is None or cnt < best[0]:
-            best = (cnt, along)
-    if not quiet_fallback:
-        print(f"   !! no free landing area on the {wall} wall: the emptiest is at {best[1]:.2f}")
-    return best[1], False
-
-
-def choose_rim(wall: str, picked_xy) -> tuple[str, float]:
-    """The asked wall if it has a free landing area, else the opposite side wall (east <-> west; near -> east, whose
-    landing is also in the pick zone), else the asked wall's emptiest spot."""
-    along, ok = free_rim_along(wall, picked_xy)
-    if ok:
-        return wall, along
-    other = {"east": "west", "west": "east", "near": "east"}[wall]
-    print(f"   trying the {other} wall instead")
-    along2, ok2 = free_rim_along(other, picked_xy)
-    if ok2:
-        return other, along2
-    print(f"   !! no free landing area anywhere: dropping on the {wall} wall's emptiest spot ({along:.2f})")
-    return wall, along
-
-
-NUDGE_DEST = [(x, y) for x in (0.215, 0.24, 0.265) for y in (0.565, 0.59, 0.615)]  # the flat-pick zone's middle
-CONTACT_N = 3.0       # force change that means the closed tips touched something
-PRESS_M = 0.0015      # pressed this much further after contact
-MAX_PRESS_N = 20.0
-
-
-def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
-    """The nearest spot (1.5 cm grid over the bin floor, nearest first) where this block, dragged there as it lies,
-    would be PICKABLE: no other block within 3.5 cm of it and a grip whose fingers clear the walls and the neighbours
-    (Stanley: not toward the middle, just somewhere clear it can be picked)."""
-    sb = runner.floor.source_bin
-    grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
-            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
-    grid.sort(key=lambda d: math.dist(d, b["c"]))
-    for d in grid:
-        if math.dist(d, b["c"]) < 0.012:
-            continue
-        if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
-            continue
-        if evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others) is not None:
-            return d
-    return None
-
-
-def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: float = 0.0):
-    """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
-    destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
-    Returns (blob, press_xy, theta, end_xy, dest) or None."""
-    best = None
-    for b in blobs:
-        own = b["pts"]
-        others = BIN_POINTS
-        if len(others):
-            dmin = np.min(np.hypot(others[:, None, 0] - own[None, ::5, 0], others[:, None, 1] - own[None, ::5, 1]), axis=1)
-            others = others[dmin > 0.006]
-        def occ(pt):
-            return int((np.hypot(*(others - np.asarray(pt)).T) < LANDING_R_M).sum()) if len(others) else 0
-        dest = nudge_destination(runner, b, others, w3, yaw)
-        if dest is None:
-            continue
-        vec = np.asarray(dest) - b["c"]
-        dist = float(np.linalg.norm(vec))
-        if dist < 0.015:
-            continue
-        d = vec / dist
-        th = math.atan2(d[1], d[0]) + math.pi / 2  # closing axis across the drag: the claw's narrow side leads
-        q = vertical_quat_tool_x(th)
-        press = None
-        # on the block (its own floor points), nearest its centre first; the closed claw must clear the walls there
-        for pt in sorted(own[::4], key=lambda t: math.dist(t, b["c"])):
-            z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
-            if runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]:
-                press = np.asarray(pt, float)
-                break
-        if press is None:
-            continue
-        end = press + vec
-        z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
-        if not runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0, quat=q)[0]:
-            continue
-        key = math.dist(b["c"], prefer) if prefer is not None else dist  # keep at the block nudged last
-        if best is None or key < best[0]:
-            best = (key, b, press, th, end, dest)
-    return None if best is None else best[1:]
-
-
-def _force(cell) -> np.ndarray:
-    w = np.mean([np.asarray(cell.state()["wrench"][:3], float) for _ in range(3)], axis=0)
-    return w
-
-
-def nudge(cell, runner, stop, plan) -> bool:
-    """Press-and-drag one <colour> block toward the free middle of the bin with the CLOSED gripper (it fits within
-    ~3 cm of a wall; the open one needs ~10 cm). Contact is felt through the wrench, so a block lying on another one
-    (5 mm higher) is pressed the same 1.5 mm. False if there was nothing to nudge or nothing was felt."""
-    b, press, th, end, dest = plan
-    q = vertical_quat_tool_x(rim_yaw_like(cell, th))
-    fz = float(runner.floor.z_at(float(press[0]), float(press[1])))
-    tcp_for_tips = lambda tips_above_floor: fz + tips_above_floor + 0.032 - runner.gripper_calib.delta_m(0.0)
-    print(f"   nudge: press the block at ({press[0]:.3f}, {press[1]:.3f}), drag {np.linalg.norm(end - press) * 100:.1f} cm to "
-          f"({end[0]:.3f}, {end[1]:.3f}) (block centre -> ({dest[0]:.3f}, {dest[1]:.3f}))")
-    cell.gripper_close()
-    transit = runner._effective_transit_z_m()
-    move_l(runner, [float(press[0]), float(press[1]), transit], q, stop, check_walls=True, opening_mm=0.0, label="nudge:above")
-    move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(0.016)], q, stop, check_walls=True, opening_mm=0.0,
-           monotonic_z_dir="down", label="nudge:down")
-    f0 = _force(cell)
-    tips = 0.016
-    touched = False
-    while tips > 0.0026:
-        tips = round(tips - 0.001, 4)
-        move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, speed=0.005, check_walls=True,
-               opening_mm=0.0, monotonic_z_dir="down", min_fingertip_floor_m=0.002, label="nudge:feel")
-        df = float(np.linalg.norm(_force(cell) - f0))
-        if df > CONTACT_N:
-            touched = True
-            print(f"   nudge: touched at tips {tips * 1000:.0f} mm over the floor (force +{df:.1f} N)")
-            break
-    if not touched:
-        print("   nudge: felt nothing down to a single block's top: not dragging")
-        move_l(runner, [float(press[0]), float(press[1]), transit], q, stop, check_walls=True, opening_mm=0.0,
-               monotonic_z_dir="up", label="nudge:up")
-        return False
-    tips = max(0.002, tips - PRESS_M)
-    move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, speed=0.005, check_walls=True,
-           opening_mm=0.0, monotonic_z_dir="down", min_fingertip_floor_m=0.002, label="nudge:press")
-    df = float(np.linalg.norm(_force(cell) - f0))
-    if df > MAX_PRESS_N:
-        tips += 0.001
-        move_l(runner, [float(press[0]), float(press[1]), tcp_for_tips(tips)], q, stop, check_walls=True, opening_mm=0.0,
-               label="nudge:ease")
-    move_l(runner, [float(end[0]), float(end[1]), tcp_for_tips(tips)], q, stop, speed=0.02, check_walls=True,
-           opening_mm=0.0, min_fingertip_floor_m=0.002, label="nudge:drag")
-    move_l(runner, [float(end[0]), float(end[1]), transit], q, stop, check_walls=True, opening_mm=0.0,
-           monotonic_z_dir="up", label="nudge:up")
-    return True
-
-
-def rim_yaw_like(cell, theta: float) -> float:
-    """theta or theta + 180 deg, whichever leaves wrist_3 nearest home's."""
-    st = cell.state()
-    R = rot(st["tcp_pose"][3:7])
-    yaw_now = math.atan2(R[1, 0], R[0, 0])
-    w3 = float(st["position"][5])
-    home_w3 = math.radians(json.loads((WT / "config" / "poses.json").read_text())["home"]["joints_deg"][5])
-    return min((theta, theta + math.pi), key=lambda t: abs(w3 - math.atan2(math.sin(t - yaw_now), math.cos(t - yaw_now)) - home_w3))
+        print(f"   JAWS CHECK {tag}: tips not found -> can't tell")
+        return 2
+    new = _block_colour_mask(A) & ~_block_colour_mask(Rf)
+    inc = [int(new[y0:y1, x0:x1].sum()) for x0, y0, x1, y1 in wins]
+    if max(inc) < STUCK_PX:
+        print(f"   JAWS CHECK {tag}: block-coloured px appeared next to the [left, right] tip {inc} -> EMPTY")
+        return 0
+    side = -1 if inc[0] >= inc[1] else 1
+    if runner is not None:  # rigidity: does it turn with the camera?
+        pose, qv = check_pose()
+        R = rot(qv)
+        th = math.atan2(R[1, 0], R[0, 0])
+        move_l(runner, pose, vertical_quat_tool_x(th + math.radians(20)), stop, check_walls=False, check_platform=False,
+               label="jaws:turn")
+        time.sleep(0.6)
+        C = cv2.imdecode(np.frombuffer(cell.image("cam2"), np.uint8), cv2.IMREAD_COLOR)
+        move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="jaws:back")
+        x0, y0, x1, y1 = wins[0 if side == -1 else 1]
+        a = new[y0:y1, x0:x1]
+        c = _block_colour_mask(C)[y0:y1, x0:x1]
+        overlap = float((a & c).sum()) / max(1, int(a.sum()))
+        if overlap < 0.5:
+            print(f"   JAWS CHECK {tag}: {inc} px appeared, but they didn't turn with the gripper (overlap {overlap:.2f}): "
+                  "a block on the floor -> EMPTY")
+            return 0
+        print(f"   JAWS CHECK {tag}: {inc} px appeared and turned with the gripper (overlap {overlap:.2f})")
+    print(f"   JAWS CHECK {tag}: -> BLOCK STUCK ON THE {'LEFT (-tool_x)' if side == -1 else 'RIGHT (+tool_x)'} FINGER")
+    return side
 
 
 def empty_reference(cell, runner, stop) -> bytes:
@@ -1442,7 +1213,7 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
     cell.gripper_open()
     time.sleep(0.8)
-    side = jaws_stuck(cell, empty_ref, "after_release")
+    side = jaws_stuck(cell, empty_ref, "after_release", runner, stop)
     for k, above in enumerate((0.012, 0.006)):
         if side == 0:
             return True
@@ -1452,7 +1223,7 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
         knock_off(cell, runner, stop, side, above)
         move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
         time.sleep(0.8)
-        side = jaws_stuck(cell, empty_ref, f"after_knock{k + 1}")
+        side = jaws_stuck(cell, empty_ref, f"after_knock{k + 1}", runner, stop)
     return side == 0
 
 
@@ -1594,7 +1365,14 @@ def inspect_part(part: dict) -> dict:
     OUT.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(OUT / f"inspect_{time.strftime('%H%M%S')}.jpg"), crop)
     d = _main_defect()
-    return d.inspect(crop, d.load_model(REPO / "data" / "inspector" / "model.json"))
+    model = d.load_model(REPO / "data" / "inspector" / "model.json")
+    res = d.inspect(crop, model)
+    b = d.find_block(crop)
+    if b is not None:  # the face call's confidence and the metal share, for decide()'s tie-break
+        ff = d.face_features(crop, b)
+        res["face_conf"] = float(model.face(b.color, ff)[1])
+        res["metal"] = float(ff[0])
+    return res
 
 
 def decide(res: dict, colour: str) -> str:
@@ -1603,6 +1381,13 @@ def decide(res: dict, colour: str) -> str:
     face, intact = res.get("face"), bool(res.get("intact"))
     if res.get("color") is None or face not in ("open", "closed"):
         return "UNKNOWN"
+    # an unsure "open" with no busbar in sight is the closed side (live 03:18: open 0.51, metal 0.001 -> scored against
+    # the open template -> REJECT of what was a closed block): judge only an open side clearly seen -> flip it
+    if (face == "open" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 1.0) < 0.015
+            and res.get("color") in ("blue", "black")):
+        print(f"   unsure 'open' ({res.get('face_conf'):.2f}) with no busbar visible (metal {res.get('metal'):.3f}): "
+              "treating it as closed side up -> flip")
+        return "FLIP"
     if res.get("color") != colour:
         print(f"   !! the inspector sees {res.get('color')}, the survey {colour}")
     if face == "closed":
