@@ -348,6 +348,7 @@ def inspect(bgr: np.ndarray, model: InspectorModel | None = None) -> dict[str, A
     face, face_conf = model.face(block.color, ff)
     key = f"{block.color}_{face}"
     out: dict[str, Any] = {"color": block.color, "face": face, "source": "forgis.defect",
+                           "block_center_px": (float(block.center[0]), float(block.center[1])),
                            "explanation": f"{block.color} ({block.color_conf:.2f}), {face} side up ({face_conf:.2f}); "
                                           f"metal {ff[0]:.3f}, edges {ff[1]:.3f}"}
     if not model.has(key):

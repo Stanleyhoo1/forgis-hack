@@ -68,6 +68,7 @@ RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
         "wall_clearance",
         "tilted_hover",
         "hover_target_mismatch",
+        "cam2_unavailable",
     }
 )
 
@@ -1439,7 +1440,7 @@ class LiveCellPolicyRunner:
     def hold_and_inspect(
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
-        """Capture full-res cam2 (retrying transient RPC drops, #221 #6) and inspect asynchronously while holding."""
+        """Capture full-res cam2 (retrying transient RPC drops & corrupt/empty JPEGs, #221 #6 / #258) and inspect while holding."""
         frame = b""
         for attempt in range(3):
             if stop_event.is_set():
@@ -1448,9 +1449,22 @@ class LiveCellPolicyRunner:
                     InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
                     None,
                 )
-            frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
-            if frame:
-                break
+            cand_frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
+            if cand_frame:
+                valid_img = True
+                try:
+                    import cv2
+
+                    arr = np.frombuffer(cand_frame, dtype=np.uint8)
+                    dec = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size > 0 else None
+                    valid_img = dec is not None and dec.size > 0
+                except ImportError:
+                    valid_img = True
+                except Exception:  # noqa: BLE001
+                    valid_img = False
+                if valid_img:
+                    frame = cand_frame
+                    break
             if attempt + 1 < 3:
                 time.sleep(0.05)
         if not frame:
@@ -1459,7 +1473,7 @@ class LiveCellPolicyRunner:
                     color=None,
                     intact=False,
                     confidence=0.0,
-                    defect_reason="cam2_unavailable: failed to capture cam2 frame after retries",
+                    defect_reason="cam2_unavailable: empty or corrupt cam2 frame after retries",
                     source="cam2_unavailable",
                     latency_s=0.0,
                     face="unknown",
@@ -1468,7 +1482,14 @@ class LiveCellPolicyRunner:
                 None,
             )
         with self._cell_lock:
-            hold_pos = list(self.cell.state()["position"])
+            st_hold = self.cell.state()
+            hold_pos = list(st_hold["position"])
+            tcp_hold = st_hold.get("tcp_pose")
+            self._last_inspect_tcp_pose = (
+                [float(v) for v in tcp_hold]
+                if isinstance(tcp_hold, (list, tuple, np.ndarray)) and len(tcp_hold) >= 7
+                else None
+            )
         self._servoing = True
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -2237,11 +2258,14 @@ class KittingOrchestrator:
             if judge_dropped_override is None:
                 judge_dropped = bool(getattr(cand, "newly_appeared", False))
             short_clock = self.demo_remaining_s() < self.short_clock_s
+            reason_lo = (verdict.defect_reason or "").lower()
             cam2_unavail = (
-                verdict.source == "cam2_unavailable"
+                verdict.source in ("cam2_unavailable", "camera")
+                or "corrupt jpeg" in reason_lo
+                or "empty jpeg" in reason_lo
                 or (
                     not inspect_jpeg
-                    and "inspector not available" in (verdict.defect_reason or "").lower()
+                    and ("inspector not available" in reason_lo or verdict.source in ("defect-unconfigured", "anomaly-error"))
                 )
             )
             with self._lock:
@@ -2272,6 +2296,29 @@ class KittingOrchestrator:
                 self._log_recovery("second_look", action.reason)
                 attempt += 1
                 continue
+            # R3: Record inspected block's projected base XY & colour on fallback_runner so Stage-2
+            # _acquire_hover_target matches the inspected block (even 76-107 mm off image centre!)
+            # and refuses neighbour swaps or colour mismatches.
+            rec_hover_fn = getattr(self.fallback_runner, "record_inspected_hover_target", None)
+            if callable(rec_hover_fn) and action.decision != RouteDecision.SKIP:
+                inspect_tcp = getattr(inspect_runner, "_last_inspect_tcp_pose", None)
+                if inspect_tcp is None:
+                    for _cand_runner in (inspect_runner, self.fallback_runner):
+                        _c = getattr(_cand_runner, "cell", None)
+                        _st_fn = getattr(_c, "state", None)
+                        if callable(_st_fn):
+                            try:
+                                _st = _st_fn()
+                                _tp = _st.get("tcp_pose") if isinstance(_st, dict) else None
+                                if isinstance(_tp, (list, tuple, np.ndarray)) and len(_tp) >= 7:
+                                    inspect_tcp = [float(v) for v in _tp]
+                                    break
+                            except Exception:  # noqa: BLE001
+                                pass
+                try:
+                    rec_hover_fn(verdict, inspect_jpeg, inspect_tcp)
+                except Exception:  # noqa: BLE001
+                    pass
             break
         return verdict, inspect_jpeg, action, judge_dropped
 
@@ -2308,6 +2355,9 @@ class KittingOrchestrator:
                 self._call_go_home(self.fallback_runner)
 
             consecutive_misses = 0
+            consecutive_hover_mismatches = 0
+            consecutive_cam2_unavail = 0
+            max_hover_mismatch_retries = max(self.max_grasp_retries, 3)
             empty_surveys = 0
 
             for cycle in range(1, self.max_cycles + 1):
@@ -2533,13 +2583,25 @@ class KittingOrchestrator:
                             self._ensure_stopped_state(f"Stopped ({s2_flip.reason})")
                             return
                         if s2_flip.error_kind in (RECOVERABLE_STAGE2_ERRORS | {"dropped_before_flip"}):
+                            is_hover_mismatch = s2_flip.error_kind == "hover_target_mismatch"
+                            is_cam2_unavail = s2_flip.error_kind == "cam2_unavailable"
+                            rec_action = (
+                                RouteAction(
+                                    decision=RouteDecision.SKIP,
+                                    prompt=None,
+                                    reason=f"cam2_unavailable during flip hover acquire ({s2_flip.reason})",
+                                    color=action.color,
+                                )
+                                if is_cam2_unavail
+                                else action
+                            )
                             with self._lock:
                                 ev = self.kit.record_outcome(
                                     verdict,
-                                    action,
-                                    grasp_ok=False,
+                                    rec_action,
+                                    grasp_ok=(None if (is_hover_mismatch or is_cam2_unavail) else False),
                                     grasp_note=s2_flip.reason,
-                                    placed_ok=False,
+                                    placed_ok=bool(is_cam2_unavail),
                                     note=f"flip aborted ({s2_flip.error_kind}); re-surveying",
                                     has_crop=bool(inspect_jpeg),
                                     faces_seen=sorted(block_state.faces_seen),
@@ -2552,17 +2614,48 @@ class KittingOrchestrator:
                             if self.recorder is not None:
                                 self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
                                 self.recorder.end_cycle(success=False)
-                            consecutive_misses += 1
-                            self._log_recovery(
-                                s2_flip.error_kind,
-                                f"cycle {cycle} flip miss #{consecutive_misses}: {s2_flip.reason}",
-                            )
+                            if is_hover_mismatch:
+                                consecutive_hover_mismatches += 1
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip hover mismatch #{consecutive_hover_mismatches}: {s2_flip.reason}",
+                                )
+                            elif is_cam2_unavail:
+                                consecutive_cam2_unavail += 1
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip cam2_unavailable #{consecutive_cam2_unavail}: {s2_flip.reason}",
+                                )
+                            else:
+                                consecutive_misses += 1
+                                consecutive_hover_mismatches = 0
+                                consecutive_cam2_unavail = 0
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip miss #{consecutive_misses}: {s2_flip.reason}",
+                                )
                             if not self._post_cycle_lift(active_runner, cycle, f"post-{s2_flip.error_kind} lift"):
                                 return
                             if self._stop_event.is_set() or self._estop_latched.is_set():
                                 self._ensure_stopped_state(f"Stopped after {s2_flip.error_kind}")
                                 return
-                            if consecutive_misses > self.max_grasp_retries:
+                            if is_hover_mismatch and consecutive_hover_mismatches > max_hover_mismatch_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_hover_mismatches} consecutive hover target mismatches ({s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            if is_cam2_unavail and consecutive_cam2_unavail > max_hover_mismatch_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_cam2_unavail} consecutive cam2_unavailable hover acquires ({s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            if not is_hover_mismatch and not is_cam2_unavail and consecutive_misses > self.max_grasp_retries:
                                 self._set_state(
                                     Stage.ERROR,
                                     f"Aborted after {consecutive_misses} consecutive failed picks ({s2_flip.error_kind}: {s2_flip.reason})",
@@ -2639,6 +2732,8 @@ class KittingOrchestrator:
                     block_state.flip_attempts += 1
                     block_state.picked = True
                     consecutive_misses = 0
+                    consecutive_hover_mismatches = 0
+                    consecutive_cam2_unavail = 0
 
                     if self.flip_mode == "rim":
                         # Rim ledge flip drops the flipped block back into the source bin: record flip outcome
@@ -2720,6 +2815,33 @@ class KittingOrchestrator:
                     if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
                         block_state.record_clean_face(verdict.normalized_face())
                     if action.decision == RouteDecision.SKIP:
+                        # L2: Ensure post-flip RouteDecision.SKIP records outcome, ends cycle, and lifts cleanly!
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=None,
+                                grasp_note="post-flip skipped",
+                                placed_ok=True,
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=True)
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped during post-flip skip wrap-up")
+                            return
+                        self._set_state(Stage.VERIFYING, f"Cycle {cycle}: post-flip skipped ({action.reason})", "")
+                        if not self._post_cycle_lift(self.fallback_runner, cycle, "post-flip skip lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped after post-flip skip lift")
+                            return
                         flip_aborted_cycle = True
                         break
 
@@ -2745,13 +2867,25 @@ class KittingOrchestrator:
                         self._ensure_stopped_state(f"Stopped ({s2.reason})")
                         return
                     if s2.error_kind in RECOVERABLE_STAGE2_ERRORS:
+                        is_hover_mismatch = s2.error_kind == "hover_target_mismatch"
+                        is_cam2_unavail = s2.error_kind == "cam2_unavailable"
+                        rec_action = (
+                            RouteAction(
+                                decision=RouteDecision.SKIP,
+                                prompt=None,
+                                reason=f"cam2_unavailable during hover acquire ({s2.reason})",
+                                color=action.color,
+                            )
+                            if is_cam2_unavail
+                            else action
+                        )
                         with self._lock:
                             ev = self.kit.record_outcome(
                                 verdict,
-                                action,
-                                grasp_ok=False,
+                                rec_action,
+                                grasp_ok=(None if (is_hover_mismatch or is_cam2_unavail) else False),
                                 grasp_note=s2.reason,
-                                placed_ok=False,
+                                placed_ok=bool(is_cam2_unavail),
                                 note=f"stage 2 recoverable failure ({s2.error_kind}); re-surveying",
                                 has_crop=bool(inspect_jpeg),
                                 faces_seen=sorted(block_state.faces_seen),
@@ -2764,17 +2898,48 @@ class KittingOrchestrator:
                         if self.recorder is not None:
                             self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
                             self.recorder.end_cycle(success=False)
-                        consecutive_misses += 1
-                        self._log_recovery(
-                            s2.error_kind,
-                            f"cycle {cycle} miss #{consecutive_misses}: {s2.reason}",
-                        )
+                        if is_hover_mismatch:
+                            consecutive_hover_mismatches += 1
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} hover mismatch #{consecutive_hover_mismatches}: {s2.reason}",
+                            )
+                        elif is_cam2_unavail:
+                            consecutive_cam2_unavail += 1
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} cam2_unavailable #{consecutive_cam2_unavail}: {s2.reason}",
+                            )
+                        else:
+                            consecutive_misses += 1
+                            consecutive_hover_mismatches = 0
+                            consecutive_cam2_unavail = 0
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} miss #{consecutive_misses}: {s2.reason}",
+                            )
                         if not self._post_cycle_lift(active_runner, cycle, f"post-{s2.error_kind} lift"):
                             return
                         if self._stop_event.is_set() or self._estop_latched.is_set():
                             self._ensure_stopped_state(f"Stopped after {s2.error_kind}")
                             return
-                        if consecutive_misses > self.max_grasp_retries:
+                        if is_hover_mismatch and consecutive_hover_mismatches > max_hover_mismatch_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_hover_mismatches} consecutive hover target mismatches ({s2.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        if is_cam2_unavail and consecutive_cam2_unavail > max_hover_mismatch_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_cam2_unavail} consecutive cam2_unavailable hover acquires ({s2.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        if not is_hover_mismatch and not is_cam2_unavail and consecutive_misses > self.max_grasp_retries:
                             self._set_state(
                                 Stage.ERROR,
                                 f"Aborted after {consecutive_misses} consecutive failed picks ({s2.error_kind}: {s2.reason})",
@@ -2843,6 +3008,8 @@ class KittingOrchestrator:
                         return
                 else:
                     consecutive_misses = 0
+                    consecutive_hover_mismatches = 0
+                    consecutive_cam2_unavail = 0
 
             with self._lock:
                 self.kit.clear_active_block()
