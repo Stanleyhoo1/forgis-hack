@@ -9001,6 +9001,65 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             self.assertAlmostEqual(blk_r.u, 294.0, delta=5.0)
             self.assertAlmostEqual(blk_r.v, 162.0, delta=5.0)
 
+    def test_221_yubo_8_shaded_blue_near_wall_and_robot_shadow(self) -> None:
+        """Yubo #8 (#221): shaded blue block (45% pixels S>=130, bulk S=105..125) recovered cleanly with 0 wall/glare FPs."""
+        def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            px = cv2.cvtColor(np.array([[[h, s, v]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+            return (int(px[0]), int(px[1]), int(px[2]))
+
+        floor = np.full((768, 1024, 3), (125, 125, 125), dtype=np.uint8)
+        cool_wall_bgr = _hsv_bgr(111, 58, 92)
+        glare_bgr = _hsv_bgr(112, 112, 115)
+        shaded_bulk_bgr = _hsv_bgr(113, 112, 54)
+        shaded_core_bgr = _hsv_bgr(113, 140, 62)
+
+        # 1. Shaded blue block in robot/wall shadow: 45% pixels S=140, 55% bulk S=112 (interleaved so S>=130 alone loses it!)
+        rng = np.random.default_rng(7)
+        img_shaded = floor.copy()
+        cv2.rectangle(img_shaded, (295, 160), (355, 340), cool_wall_bgr, -1)  # cool-grey shaded bin wall
+        patch = np.zeros((38, 48, 3), dtype=np.uint8)
+        hi_mask = rng.random((38, 48)) < 0.45
+        patch[hi_mask] = shaded_core_bgr
+        patch[~hi_mask] = shaded_bulk_bgr
+        img_shaded[220:258, 370:418] = patch  # center (394, 239)
+
+        # Confirm pure S>=130 primary mask loses this shaded block (OPEN(5x5) destroys the 45% sparse S>=130 pixels)
+        x0, y0, x1, y1 = int(0.16 * 1024), int(0.08 * 768), int(0.84 * 1024), int(0.60 * 768)
+        hsv_c = cv2.cvtColor(img_shaded[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        m130 = ((hsv_c[..., 0] >= 92) & (hsv_c[..., 0] <= 138) & (hsv_c[..., 1] >= 130) & (hsv_c[..., 2] >= 35)).astype(np.uint8) * 255
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.assertEqual(int(cv2.morphologyEx(m130, cv2.MORPH_OPEN, k5).sum()), 0)
+
+        # Stage-2 shaded-blue pass (BLUE_SHADED_MIN_SAT=100, p75(S)>=130) recovers it cleanly at 640/1024/2048!
+        for wh in ((640, 480), (1024, 768), (2048, 1536)):
+            im_r = img_shaded if wh == (1024, 768) else cv2.resize(
+                img_shaded, wh, interpolation=cv2.INTER_AREA if wh[0] < 1024 else cv2.INTER_NEAREST
+            )
+            dets = detect_blocks(im_r)
+            self.assertEqual([d.color for d in dets], ["blue"], f"shaded blue missed at {wh}: {dets}")
+            self.assertAlmostEqual(dets[0].u * 1024.0 / wh[0], 394.0, delta=4.0)
+            self.assertAlmostEqual(dets[0].v * 768.0 / wh[1], 239.0, delta=4.0)
+        self.assertEqual([d.color for d in detect_blocks(img_shaded, target_color="blue")], ["blue"])
+        self.assertEqual(detect_blocks(img_shaded, target_color="black"), [])
+
+        # 2. Standalone cool-grey wall (S=58) + standalone glossy wall glare (S=112, p75<130) -> ZERO FPs across 640/1024/2048!
+        img_glare = floor.copy()
+        cv2.rectangle(img_glare, (295, 160), (355, 340), cool_wall_bgr, -1)
+        cv2.rectangle(img_glare, (355, 210), (400, 260), glare_bgr, -1)
+        for wh in ((640, 480), (1024, 768), (2048, 1536)):
+            im_r = img_glare if wh == (1024, 768) else cv2.resize(
+                img_glare, wh, interpolation=cv2.INTER_AREA if wh[0] < 1024 else cv2.INTER_LINEAR
+            )
+            self.assertEqual(detect_blocks(im_r), [], f"wall/glare FP leaked at {wh}")
+
+        # 3. Wall-adjacent bright blue block with S=112 glare wing keeps exact unshifted S>=130 centroid (no duplication!)
+        img_bright = img_glare.copy()
+        cv2.rectangle(img_bright, (400, 212), (438, 246), _hsv_bgr(114, 210, 195), -1)  # true center (419, 229)
+        dets_b = detect_blocks(img_bright)
+        self.assertEqual([d.color for d in dets_b], ["blue"], f"bright wall-adjacent blue duplicated/missed: {dets_b}")
+        self.assertAlmostEqual(dets_b[0].u, 419.0, delta=3.0)
+        self.assertAlmostEqual(dets_b[0].v, 229.0, delta=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1719,7 +1719,9 @@ DEFAULT_MIN_BLOCK_AREA_FRAC: float = 0.00042  # ~330 px @ 1024x768; keeps survey
 MAX_BLOB_ASPECT: float = 2.2           # reject elongated bin-wall shadows (real blocks are <= 1.3:1)
 MIN_BLOB_SOLIDITY_SOLID: float = 0.75  # blue/black RS PRO (open-face survey >= 0.755); still rejects L-shaped merged pairs (0.743)
 MIN_BLOB_SOLIDITY_BEIGE: float = 0.45  # beige WTN 4 open/glared face (real 0.53..0.81)
-BLUE_MIN_SAT: int = 130                # real blue RS PRO S_med=181..225; rejects cool-grey bin walls (S=45..65) & blue wall glare (S<=124)
+BLUE_MIN_SAT: int = 130                # primary saturated blue (S_med=181..225); strips glossy wall glare (S<=124)
+BLUE_SHADED_MIN_SAT: int = 100         # stage-2 shaded-blue recovery near walls/robot shadow (Yubo #8; > grey wall S=45..65)
+BLUE_SHADED_MIN_P75_SAT: float = 130.0  # shaded blue blocks still have >=25% pixels S>=130 (Yubo #8: 44-56%); rejects pure glare
 BLACK_SHADOW_MAX_P20_V: float = 52.0   # real black blocks have dark core p20(V) <= 39; soft floor shadows > 52
 BLACK_MIN_EDGE_GRAD: float = 55.0      # real black blocks have crisp edges (80..93); soft/external shadows < 40
 BLACK_MIN_RING_CONTRAST_V: float = 35.0  # real black blocks contrast >= 51 V vs surrounding ring; shaded walls < 35
@@ -1804,10 +1806,11 @@ def detect_blocks(
 
     # Strong saturated blue (S >= 110; real blue S_med=181..225) excluded from black so shadowed blue sides
     # never register as black while preserving cool-LED black pixels (S=55..106) (#155/#156).
-    strong_blue = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 35) & ~glare & fg_mask
+    blue_base = (ch >= 92) & (ch <= 138) & (cv_ >= 35) & ~glare & fg_mask
+    strong_blue = blue_base & (cs >= 110)
     black_base = (cs <= 120) & ~strong_blue & ~glare & fg_mask
     masks = {
-        "blue": ((ch >= 92) & (ch <= 138) & (cs >= BLUE_MIN_SAT) & (cv_ >= 35) & ~glare & fg_mask),
+        "blue": (blue_base & (cs >= BLUE_MIN_SAT)),
         "black": ((cv_ <= 68) & black_base),
         "beige": ((ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 90) & (cv_ <= 250) & ~glare & fg_mask),
     }
@@ -1960,6 +1963,8 @@ def detect_blocks(
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         min_sol = MIN_BLOB_SOLIDITY_BEIGE if color == "beige" else MIN_BLOB_SOLIDITY_SOLID
         accepted_black: list[BlockDetection] = []
+        accepted_blue: list[BlockDetection] = []
+        prim_blue_mask: np.ndarray | None = np.zeros((crop_h, crop_w), dtype=np.uint8) if color == "blue" else None
         rejected_peel_parents: list[tuple[np.ndarray, float]] = []
         for cnt in contours:
             det = _eval_contour(color, cnt, min_sol=min_sol)
@@ -1967,12 +1972,43 @@ def detect_blocks(
                 detections.append(det)
                 if color == "black":
                     accepted_black.append(det)
+                elif color == "blue":
+                    accepted_blue.append(det)
+                    assert prim_blue_mask is not None
+                    cv2.drawContours(prim_blue_mask, [cnt], -1, 255, -1)
             elif color == "black":
                 area = float(cv2.contourArea(cnt))
                 bx, by, bw, bh = cv2.boundingRect(cnt)
                 touches_edge = bx <= 1 or by <= 1 or bx + bw >= crop_w - 1
                 if area >= peel_min_parent_area and not touches_edge:
                     rejected_peel_parents.append((cnt, area))
+
+        # Stage-2 shaded-blue recovery (Yubo #8 / #221): recover shaded blue blocks near walls/robot shadow
+        # (bulk S=105..125 with 44-56% pixels S>=130) missed by primary S>=130 without shifting centroids of
+        # wall-adjacent bright blues or admitting cool-grey walls (S=45..65) / standalone wall glare (p75<130).
+        if color == "blue" and BLUE_SHADED_MIN_SAT < BLUE_MIN_SAT:
+            assert prim_blue_mask is not None
+            shaded_bin = (blue_base & (cs >= BLUE_SHADED_MIN_SAT)).astype(np.uint8) * 255
+            shaded_bin = cv2.morphologyEx(shaded_bin, cv2.MORPH_OPEN, kernel_blue_open)
+            shaded_bin = cv2.morphologyEx(shaded_bin, cv2.MORPH_CLOSE, kernel_close3)
+            shaded_cnts, _ = cv2.findContours(shaded_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            blue_dedup_px = 25.0 * (float(w) / BLACK_SOBEL_CANONICAL_WIDTH_PX)
+            for sc in shaded_cnts:
+                det = _eval_contour("blue", sc, min_sol=min_sol)
+                if det is None:
+                    continue
+                if any(math.hypot(det.u - a.u, det.v - a.v) < blue_dedup_px for a in accepted_blue):
+                    continue
+                sc_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+                cv2.drawContours(sc_mask, [sc], -1, 255, -1)
+                if np.any((sc_mask > 0) & (prim_blue_mask > 0)):
+                    continue
+                s_vals = cs[sc_mask > 0]
+                if s_vals.size == 0 or float(np.percentile(s_vals, 75)) < BLUE_SHADED_MIN_P75_SAT:
+                    continue
+                detections.append(det)
+                accepted_blue.append(det)
+                cv2.drawContours(prim_blue_mask, [sc], -1, 255, -1)
 
         # Black wall-peel sub-pass: recover jet-black blocks swallowed by an internal shaded grey bin-wall
         # U-ring (V=41..64) without ever relaxing primary V<=68 rejection of standalone shadows/walls.
