@@ -10153,6 +10153,69 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertEqual(snap_corrupt["kit"]["rejected"], 0, "#258 corrupt cam2 MUST NEVER REJECT!")
         self.assertNotEqual(snap_corrupt["stage"], Stage.ERROR.value)
 
+        # ---- #267 R2 regression: _safe_wide_reopen_at_transit at preopen w=0.0605m & w=0.0782m ----
+        # Dark bin wall covering ~35% of SLOT_CORE (frac~0.35 < 0.45) with textured edge (g90 >= 25) PASSES & reopens
+        # wide (138 mm), while a wedged/held block (frac >= 0.45) OR hooked pink tip STILL refuses fail-closed!
+        img_wall35 = np.full((768, 1024, 3), 155, dtype=np.uint8)
+        # Preopen tips (gap ~ 0.12 < 0.19, matching real hover_* preopen frames!)
+        cv2.rectangle(img_wall35, (320, 405), (430, 565), (170, 90, 235), -1)
+        cv2.rectangle(img_wall35, (594, 405), (704, 565), (170, 90, 235), -1)
+        # Shadowed dark bin wall covering ~35% of SLOT_CORE (y=384..418 of 384..480 -> ~35% height)
+        cv2.rectangle(img_wall35, (460, 384), (560, 417), (22, 22, 24), -1)
+        wall35_jpg = cv2.imencode(".jpg", img_wall35, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tobytes()
+        s_w35 = assess_held_slot_cam2(wall35_jpg, "black", stage="before_release")
+        self.assertGreater(s_w35.frac, 0.25, f"test wall35 fixture frac too small: {s_w35}")
+        self.assertLess(s_w35.frac, 0.44, f"test wall35 fixture frac too big: {s_w35}")
+
+        class _ReopenTransitCell:
+            def __init__(self, width: float, jpg: bytes) -> None:
+                self.width = width
+                self.jpg = jpg
+                self.wide_opens = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": q_sa.tolist(), "tcp_pose": list(tcp_sa)}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.wide_opens += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        for pre_w in (0.0605, 0.0782):
+            with self.subTest(r2_reopen_preopen_w=pre_w):
+                c_ok_w35 = _ReopenTransitCell(pre_w, wall35_jpg)
+                fb_ok_w35 = FallbackPolicyRunner(cell=c_ok_w35, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_re, note_re = fb_ok_w35._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="descent_contact_reopen"
+                )
+                self.assertTrue(ok_re, f"#267 wall35 at w={pre_w} must pass & reopen wide: {note_re}")
+                self.assertEqual(c_ok_w35.wide_opens, 1)
+                self.assertGreaterEqual(c_ok_w35.width, 0.105)
+
+                # Wedged/held block (frac >= 0.45) at preopen width -> MUST REFUSE fail-closed (0 wide opens)!
+                c_wedged = _ReopenTransitCell(pre_w, full_blue_jpg)
+                fb_wedged = FallbackPolicyRunner(cell=c_wedged, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_wg, note_wg = fb_wedged._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="descent_contact_reopen"
+                )
+                self.assertFalse(ok_wg, f"#267 wedged block at w={pre_w} MUST refuse: {note_wg}")
+                self.assertEqual(c_wedged.wide_opens, 0)
+
+                # Hooked tip at preopen width -> MUST REFUSE fail-closed (0 wide opens)!
+                c_hook = _ReopenTransitCell(pre_w, img_wide_hooked)
+                fb_hook = FallbackPolicyRunner(cell=c_hook, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+                ok_hk, note_hk = fb_hook._safe_wide_reopen_at_transit(
+                    threading.Event(), 60.5, context="stuck_open_reopen"
+                )
+                self.assertFalse(ok_hk, f"#267 hooked tip at w={pre_w} MUST refuse: {note_hk}")
+                self.assertEqual(c_hook.wide_opens, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

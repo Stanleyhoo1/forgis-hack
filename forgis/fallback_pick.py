@@ -6141,7 +6141,11 @@ class FallbackPolicyRunner:
             return None
 
     def _check_jaws_empty_before_wide_open(
-        self, stop_event: threading.Event, *, context: str = "source_above"
+        self,
+        stop_event: threading.Event,
+        *,
+        context: str = "source_above",
+        assume_open_jaws: bool = False,
     ) -> tuple[bool, str]:
         """Verify jaws are empty BEFORE any Stage-1 / Stage-2 / restart jaw widening over the bin (M2/M3/#221).
 
@@ -6214,7 +6218,11 @@ class FallbackPolicyRunner:
                 return True, f"closed empty jaws (0 mm, width={w_s})"
 
             tip_gap = _pink_tip_gap_norm(bgr)
-            in_holding_geometry = (
+            # R2 (#267): When called from `_safe_wide_reopen_at_transit` (`assume_open_jaws=True`, ONLY after
+            # `descent_contact` where jaws never closed or `stuck_open` where jaws stayed open), bypass ONLY the
+            # closed-jaw `in_holding_geometry` branch (so preopen 60.5/78.2/84.0 mm over bin walls/blocks passes at
+            # ~99%!) while STILL enforcing unreadable/0mm checks + `_single_frame_slot_clearly_occupied` + `_check_pink_tip_contact`!
+            in_holding_geometry = (not assume_open_jaws) and (
                 w_m is None or w_m <= HOLDING_GEOMETRY_MAX_RAW_M or tip_gap is None or tip_gap < OPEN_PINK_TIP_GAP_MIN_NORM
             )
             if in_holding_geometry:
@@ -7862,7 +7870,9 @@ class FallbackPolicyRunner:
         cam2_cell = self.cam_cells.get("cam2", self.cell)
         has_cam2 = callable(getattr(cam2_cell, "image", None))
         if self.use_cam2_grasp_verify and has_cam2:
-            jaws_ok, jaws_note = self._check_jaws_empty_before_wide_open(stop_event, context=context)
+            jaws_ok, jaws_note = self._check_jaws_empty_before_wide_open(
+                stop_event, context=context, assume_open_jaws=True
+            )
             if not jaws_ok:
                 return False, jaws_note
             self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=True)
