@@ -620,6 +620,7 @@ def _bin_walls():
 
 
 WALL_LINES, DRAFT_TAN, BIN_DEPTH_M = _bin_walls()
+SOURCE_BIN_Y_MIN = float(json.loads((WT / "config" / "floor.json").read_text())["source_bin"]["y_min"])
 
 
 def wall_at(wall: str, s: float, h: float) -> float:
@@ -1125,6 +1126,54 @@ OUTER_REACH_M = 0.045  # --outer-reach: the widest part past the tips' gap. Stan
                        # (2026-12-13): 115 mm from the axis - 70 mm half gap = 45 mm (photos 54-60, Yubo's model 64)
 
 
+# cam1 and the loose stack it stands on (bucket, tray, crate) are next to the base: on low moves near the bin's near
+# (robot-side, y_min) wall the forearm reaches them (forgis.fk keep-out, PR #56: 340/480 grasp poses within 5 cm of
+# that wall inside the 3 cm margin box, 44/480 at 5-10 cm, none further; none in the west 5 cm, the box starts at
+# x 0.19). Until the bench checks its planned poses against fk's keep-out: no TCP xy within CAM1_WALL_M of the near
+# wall at x >= CAM1_X_MIN_M with the tips under the rim (grasps, nudge presses and drags, set-downs, and so their
+# descent columns). --cam1-wall 0 turns it off.
+CAM1_WALL_M = 0.07
+CAM1_X_MIN_M = 0.17
+CAM1_LEFT = 0  # blocks the last survey skipped for it
+CAM1_HOVER = False  # set by hover_over: inspection hovers are exempt (they clear cam1's real stack; raising gains nothing)
+
+
+def cam1_zone(runner, x: float, y: float) -> bool:
+    y_min = SOURCE_BIN_Y_MIN if runner is None else runner.floor.source_bin.y_min
+    return CAM1_WALL_M > 0 and x >= CAM1_X_MIN_M and y < y_min + CAM1_WALL_M
+
+
+def cam1_crosses(runner, a, b) -> bool:
+    """A low straight move from xy a to xy b passes through the zone (5 mm steps): the wall check sees its ends only."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    n = max(2, int(math.ceil(float(np.linalg.norm(b - a)) / 0.005)) + 1)
+    return any(cam1_zone(runner, *(a + t * (b - a))) for t in np.linspace(0.0, 1.0, n))
+
+
+def cam1_refusal(runner, x: float, y: float, z: float) -> str | None:
+    """Why a TCP at (x, y, z) is in cam1's keep-out zone, or None."""
+    from forgis import tool as T
+    sb = runner.floor.source_bin
+    if sb is None or not cam1_zone(runner, float(x), float(y)):
+        return None
+    if float(z) - T.FINGERTIP_BELOW_TCP_M >= float(sb.wall_top_z_m) + T.RIM_TIPS_CLEARANCE_M:
+        return None
+    return (f"cam1 keep-out: ({float(x):.3f}, {float(y):.3f}) is within {CAM1_WALL_M * 100:.0f} cm of the near wall "
+            f"at x >= {CAM1_X_MIN_M} with the tips under the rim (the forearm reaches cam1's stack there)")
+
+
+def add_cam1_keep_out(runner) -> None:
+    """Every wall check the bench and the runner make (grasps, nudges, set-downs, check_walls moves) also refuses
+    cam1's keep-out zone."""
+    inner = runner.check_bin_wall_clearance
+
+    def check(x, y, z, *a, **k):
+        why = None if CAM1_HOVER else cam1_refusal(runner, x, y, z)
+        return (False, why) if why else inner(x, y, z, *a, **k)
+
+    runner.check_bin_wall_clearance = check
+
+
 def height_aware_clearance(runner, x: float, y: float, z: float, opening_mm: float | None = None, quat=None, *,
                            color: str | None = None):
     """runner.check_bin_wall_clearance, but each gripper part (forgis.tool.TOOL_PARTS) is checked against the bin's
@@ -1293,6 +1342,11 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
             p["why"], p["by"] = "blocked", "walls"
             print(f"   {p['colour']} ({x:.3f}, {y:.3f}): ungrippable up close earlier this cycle")
             continue
+        if cam1_zone(runner, x, y):
+            p["why"], p["by"] = "blocked", "cam1"
+            print(f"   {p['colour']} ({x:.3f}, {y:.3f}): skipped - within {CAM1_WALL_M * 100:.0f} cm of the near wall, "
+                  "the forearm would reach cam1's stack (cam1 keep-out; a nudge from outside it may free it)")
+            continue
         if grip_fails_at((x, y)) >= 2:
             p["why"], p["by"] = "blocked", "grip"
             print(f"   {p['colour']} ({x:.3f}, {y:.3f}): failed to grip twice here: set aside (a nudge may move it)")
@@ -1324,8 +1378,9 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)"
               + {"open": ", looks OPEN side up", "closed": ", looks closed side up", "?": ""}[p["hint"]]
               + (" [inspected: closed side up, later]" if known_closed((x, y)) else ""))
-    global IN_BIN_COUNT
+    global IN_BIN_COUNT, CAM1_LEFT
     IN_BIN_COUNT = sum(1 for p in parts if p.get("why") != "outside")
+    CAM1_LEFT = sum(1 for p in parts if p.get("by") == "cam1")
     cands.sort(key=lambda c: c[:3])
     ranked = [c[3] for c in cands]
     annotate_survey(ref_jpeg, parts, ranked[0] if ranked else None)
@@ -1362,14 +1417,19 @@ def hover_over(cell, runner, stop, xy, colour: str, dz: float = 0.0) -> None:
     hz = fz + runner.inspect_height_m + dz
     # cam2 is 5.4 cm off the claw: over a block near a wall the claw sits nearer that wall, its tips below the rim at
     # the usual height (live 03:5x: refused). Rise until it clears (as #34's survey does); else skip this block.
-    while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
-        hz += 0.01
-        if hz > fz + runner.inspect_height_m + 0.10:
-            raise RuntimeError("no hover height over this block clears the walls")
-    if hz > fz + runner.inspect_height_m + 1e-6:
-        print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
-    open_gripper_mm(runner, pre, stop)
-    move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
+    global CAM1_HOVER
+    CAM1_HOVER = dz >= 0  # capture's lowered close-ups (dz < 0) still keep out
+    try:
+        while not runner.check_bin_wall_clearance(hx, hy, hz, opening_mm=pre, quat=qs, color=colour)[0]:
+            hz += 0.01
+            if hz > fz + runner.inspect_height_m + 0.10:
+                raise RuntimeError("no hover height over this block clears the walls")
+        if hz > fz + runner.inspect_height_m + 1e-6:
+            print(f"   hover raised {(hz - fz - runner.inspect_height_m) * 1000:.0f} mm to clear the wall")
+        open_gripper_mm(runner, pre, stop)
+        move_l(runner, [hx, hy, hz], qs, stop, check_walls=True, opening_mm=pre, label="hover")
+    finally:
+        CAM1_HOVER = False
     time.sleep(0.5)
     runner._target_xyz = [x, y, fz]
 
@@ -1743,6 +1803,9 @@ def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
     for along in ALONG[wall]:
         spot, _, inward = rim_spot(0.0, wall, along)
         land = spot + inward * LANDING_IN_M
+        if cam1_zone(None, *spot) or cam1_zone(None, *land):  # the release goes there without the wall check
+            print(f"   {wall} wall at {along:.2f}: in cam1's keep-out, skipped")
+            continue
         cnt = int((np.hypot(*(others - land).T) < LANDING_R_M).sum()) if len(others) else 0
         print(f"   landing area on the {wall} wall at {along:.2f} ({land[0]:.3f}, {land[1]:.3f}): "
               f"{cnt} block px {'-> FREE' if cnt < 15 else '(occupied)'}")
@@ -1750,6 +1813,8 @@ def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
             return along, True
         if best is None or cnt < best[0]:
             best = (cnt, along)
+    if best is None:
+        return ALONG[wall][0], False
     if not quiet_fallback:
         print(f"   !! no free landing area on the {wall} wall: the emptiest is at {best[1]:.2f}")
     return best[1], False
@@ -1765,7 +1830,10 @@ def landing_free(picked_xy) -> bool:
 def choose_rim(wall: str, picked_xy):
     """The asked wall if it has a free landing area, else the opposite side wall (east <-> west; near -> east, whose
     landing is also in the pick zone), else None: never onto another block (Yubo's run 06:24 dropped one on the
-    emptiest occupied spot)."""
+    emptiest occupied spot). Not the near wall while cam1's keep-out is on: its rim and landing are in it."""
+    if wall == "near" and CAM1_WALL_M > 0:
+        print("   the near wall's rim is in cam1's keep-out: the east wall")
+        wall = "east"
     along, ok = free_rim_along(wall, picked_xy)
     if ok:
         return wall, along
@@ -1790,7 +1858,7 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
     (Stanley: not toward the middle, just somewhere clear it can be picked)."""
     sb = runner.floor.source_bin
     grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
-            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
+            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015) if not cam1_zone(runner, float(x), float(y))]
     grid.sort(key=lambda d: math.dist(d, b["c"]))
     fallback = None
     for d in grid:
@@ -1852,6 +1920,8 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
                 # a press point at the limit was refused by the move itself and stopped the run (Yubo 07:24)
                 zs = [float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + tip + 0.032 for tip in (0.016, 0.008, 0.002)]
                 zs_end = [float(runner.floor.z_at(float(end[0]), float(end[1]))) + tip + 0.032 for tip in (0.008, 0.002)]
+                if cam1_crosses(runner, pt, end):
+                    continue
                 for t in yaws:
                     q = vertical_quat_tool_x(t)
                     if (all(runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]
@@ -1987,6 +2057,9 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     cell.gripper_open()
     time.sleep(0.8)
     side = jaws_stuck(cell, empty_ref, "after_release", runner, stop)
+    if side in (-1, 1) and CAM1_WALL_M > 0:
+        print("   knock-off is in cam1's keep-out (the forearm reaches cam1's stack at the near wall): not knocking")
+        return False
     for k, above in enumerate((0.012, 0.006)):
         if side == 0:
             return True
@@ -2301,7 +2374,7 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
         others = others[(np.abs(u) > L) | (np.abs(v) > W)]
     sb = runner.floor.source_bin
     grid = [(float(x), float(y)) for x in np.arange(sb.x_min + 0.03, sb.x_max - 0.029, 0.015)
-            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015)]
+            for y in np.arange(sb.y_min + 0.03, sb.y_max - 0.029, 0.015) if not cam1_zone(runner, float(x), float(y))]
     grid.sort(key=lambda d: math.dist(d, part["c"]))
     dest = None
     for d in grid:
@@ -2619,6 +2692,9 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             if IN_BIN_COUNT == 0:
                 print(f"   no {args.colour if args.colour != 'any' else ''} blocks left in the bin")
                 return "empty"
+            if CAM1_LEFT and CAM1_LEFT == IN_BIN_COUNT:
+                print(f"   only blocks in cam1's keep-out are left ({CAM1_LEFT}), and no nudge from outside it moved them")
+                return "cam1"
             print(f"   no pickable {args.colour} block")
             return False
         try:
@@ -2863,6 +2939,10 @@ def kit_until_empty(cell, runner, stop, args) -> int:
         if res == "empty":
             print("\nDONE: the bin is empty - every block classified")
             return 0
+        if res == "cam1":
+            print(f"\nDONE: {CAM1_LEFT} block(s) left within {CAM1_WALL_M * 100:.0f} cm of the near wall (cam1 "
+                  "keep-out): move them toward the middle by hand to go on")
+            return 1
         fails = 0 if res else fails + 1
         if fails >= 3:
             print(f"\nstopping: 3 cycles in a row failed ({IN_BIN_COUNT} block(s) still in the bin)")
@@ -2913,6 +2993,8 @@ def main() -> int:
     ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
                     help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
+    ap.add_argument("--cam1-wall", type=float, default=0.07,
+                    help="no low move within this many m of the bin's near wall at x >= 0.17 (cam1's stack; 0: off)")
     ap.add_argument("--nudges", type=int, default=3, help="press-and-drag nudges toward the middle when nothing is pickable")
     ap.add_argument("--wall-model", choices=("runner", "height"), default="runner",
                     help="runner: #34's check (Yubo's, floor-level bin box at every height); height: each gripper part "
@@ -2965,6 +3047,14 @@ def main() -> int:
         runner.check_bin_wall_clearance = lambda *a, **k: height_aware_clearance(runner, *a, **k)
         print(f"wall model: height-aware (bin wall at each part's height, outer fingers {OUTER_REACH_M * 1000:.0f} mm) "
               "- operator option")
+    global CAM1_WALL_M
+    CAM1_WALL_M = float(args.cam1_wall)
+    add_cam1_keep_out(runner)
+    print(f"cam1 keep-out: no low move within {CAM1_WALL_M * 100:.0f} cm of the near wall at x >= {CAM1_X_MIN_M}"
+          if CAM1_WALL_M > 0 else "cam1 keep-out: OFF (--cam1-wall 0)")
+    if CAM1_WALL_M > 0 and args.mode == "rim" and args.rim_wall == "near":
+        print("not moving: the near wall's rim is in cam1's keep-out; use --rim-wall east or west (or --cam1-wall 0)")
+        return 1
     if args.air_margin is not None:
         print(f"wall check air margin {runner.finger_pad_margin_m * 1000:.0f} -> {args.air_margin * 1000:.0f} mm (operator)")
         runner.finger_pad_margin_m = float(args.air_margin)
@@ -3002,6 +3092,10 @@ def main() -> int:
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
+            if ok == "cam1":
+                print(f"\nDONE: {CAM1_LEFT} block(s) left within {CAM1_WALL_M * 100:.0f} cm of the near wall (cam1 "
+                      "keep-out): move them toward the middle by hand to go on")
+                return 1
             if not ok or getattr(cell, "halted", None):
                 print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
                 return 1
