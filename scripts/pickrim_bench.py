@@ -582,7 +582,7 @@ def _kw_ok(fn, kw: dict) -> dict:
 
 
 FAST = {"on": False, "lin": 0.15, "clear_m": 0.03, "held_m": 0.008, "rim_ref_m": 0.125, "pre_tips_m": 0.045,
-        "descent": False, "log": None}
+        "descent": False, "log": None, "split_margin_m": 0.002}
 # --fast (Yubo's review 09:51: approach OK in principle, opt-in, every contact move unchanged): a move_l asked for at
 # the default speed runs at FAST["lin"] only when the fingertips - and a held block, held_m below them - stay at least
 # clear_m above max(the grey bin's rim, rim_ref_m: the boxes' rims) at BOTH ends: a straight line between two such
@@ -611,6 +611,10 @@ def _fast_split(runner, xyz):
         return None
     ref = max(float(runner.floor.source_bin.wall_top_z_m), FAST["rim_ref_m"])
     z_thr = ref + FAST["clear_m"] + FAST["held_m"] + _T.FINGERTIP_BELOW_TCP_M  # TCP z where the tips cross it
+    # split split_margin_m above it: the arm lands ~0.1 mm off a commanded point (staged run 1, 12-13: a lift's slow
+    # part ended 0.13 mm under the threshold, so its fast part started 29.87 mm over the rim); 2 mm keeps every fast
+    # part's start over the rule
+    z_thr += FAST["split_margin_m"]
     z0, z1 = cur[2], float(xyz[2])
     if (z0 - z_thr) * (z1 - z_thr) >= 0 or abs(z1 - z0) < 1e-6:
         return None

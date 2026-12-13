@@ -58,21 +58,33 @@ def _move(start, end, rim=SB.wall_top_z_m, **kw):
     (Z_THR + 1e-4, 0.30, True),
     (0.30, Z_THR + 1e-4, True),
     (0.30, 0.40, True),
-    (Z_THR - 0.001, 0.30, False),   # start just under (too close to the crossing to split)
+    (Z_THR - 0.001, 0.30, False),   # start just under
     (0.30, Z_THR - 0.001, False),
     (REF + 0.03 + TIPS + 0.004, 0.30, False),  # tips 3 cm over but the held block (8 mm under them) not
 ])
 def test_fast_only_above_the_threshold_at_both_ends(z0, z1, fast):
-    moves = _move([0.24, 0.60, z0], [0.20, 0.55, z1], check_walls=True)
-    assert len(moves) == 1
-    assert moves[0][1] == (pb.FAST["lin"] if fast else None)
+    """Fast with both ends over; with an end under, the part touching it is slow and any fast part (a split, made
+    split_margin_m above the threshold) has both ends over the threshold."""
+    a, b = [0.24, 0.60, z0], [0.20, 0.55, z1]
+    moves = _move(a, b, check_walls=True)
+    if fast:
+        assert len(moves) == 1 and moves[0][1] == pb.FAST["lin"]
+        return
+    low = moves[0] if z0 < z1 else moves[-1]
+    assert low[1] is None
+    starts = [a] + [m[0] for m in moves[:-1]]
+    for st, (end, speed, _) in zip(starts, moves):
+        if speed is not None:
+            assert min(st[2], end[2]) >= Z_THR - 1e-9
 
 
 def test_the_reference_is_the_higher_rim():
     """A bin rim above rim_ref_m raises the threshold: a move that's fast over the boxes' rims isn't over it."""
     z0 = Z_THR + 0.012  # fast with the default rim, 3 mm under the raised threshold (0.14 rim -> TCP 0.210)
     assert _move([0.24, 0.60, z0], [0.24, 0.60, 0.30])[0][1] == pb.FAST["lin"]
-    assert [m[1] for m in _move([0.24, 0.60, z0], [0.24, 0.60, 0.30], rim=0.14)] == [None]
+    raised = _move([0.24, 0.60, z0], [0.24, 0.60, 0.30], rim=0.14)
+    assert raised[0][1] is None  # the part from z0 (under the raised threshold) is slow
+    assert all(m[0][2] >= 0.14 + 0.03 + 0.008 + TIPS - 1e-9 for m in raised if m[1] is not None)
 
 
 def test_no_tcp_reading_no_fast():
@@ -101,8 +113,9 @@ def test_crossing_moves_split_at_the_threshold(descending):
     moves = _move(a, b, **kw)
     assert len(moves) == 2
     (mid, s1, k1), (end, s2, k2) = moves
-    assert end == b and mid[2] == pytest.approx(Z_THR)
-    t = (Z_THR - a[2]) / (b[2] - a[2])
+    z_split = Z_THR + pb.FAST["split_margin_m"]  # split a margin above the threshold (arm landing error)
+    assert end == b and mid[2] == pytest.approx(z_split) and pb.FAST["split_margin_m"] >= 0.002
+    t = (z_split - a[2]) / (b[2] - a[2])
     assert mid == pytest.approx([a[i] + t * (b[i] - a[i]) for i in range(3)])  # on the straight line
     assert (s1, s2) == ((pb.FAST["lin"], None) if descending else (None, pb.FAST["lin"]))
     for k in ("check_walls", "opening_mm", "monotonic_z_dir"):
@@ -240,3 +253,28 @@ def test_without_fast_nothing_changes(monkeypatch, tmp_path, capsys):
     for z0, z1 in ((0.30, 0.40), (0.30, 0.10)):
         moves = _move([0.24, 0.60, z0], [0.24, 0.60, z1], check_walls=True)
         assert [(m[1], m[2].get("check_walls")) for m in moves] == [(None, True)]
+
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_landing_error_at_the_split_keeps_the_fast_part_over_the_rule(descending):
+    """Staged run 1 (12-13): the arm landed 0.13 mm under a commanded split point, and the fast part starts wherever
+    the arm actually is. With the arm landing 1.5 mm under every commanded point, every fast part still starts and
+    ends with tips + held block >= the threshold."""
+    a, b = [0.30, 0.50, 0.32], [0.20, 0.60, 0.08]
+    if not descending:
+        a, b = b, a
+    r = _Runner(a)
+    seen = []
+
+    def land_low(xyz, q, stop, **kw):
+        seen.append((list(r.tcp), kw.get("speed")))
+        r.tcp = [float(xyz[0]), float(xyz[1]), float(xyz[2]) - 0.0015]
+        seen[-1] = seen[-1] + (list(r.tcp),)
+
+    r._safe_move_l = land_low
+    pb.move_l(r, b, Q, None, label="leg")
+    fast = [(s0, s1) for s0, sp, s1 in seen if sp == pb.FAST["lin"]]
+    assert len(seen) == 2 and len(fast) == 1
+    for s0, s1 in fast:
+        assert min(s0[2], s1[2]) >= Z_THR - 1e-9
