@@ -155,6 +155,49 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 
 ---
 
+## Kit bench demo
+
+### 1. Setup
+
+- Grey source bin loaded with all blocks.
+- Green kit box and blue reject box empty.
+- Arm in `'ready'` mode with jogging off.
+- Dedicated operator at the physical e-stop.
+- Cell monitor open (`http://127.0.0.1:8090`).
+
+### 2. Run command
+
+```bash
+cd /tmp/claude-1000/s/023399088655/scratchpad/wt_pick && FLIP_WT=$PWD /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/venv/bin/python -u ../flip_test.py --mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height --repeat 0 [--fast] [--detector .../data/detector/<model>.pt] [--cam1] 2>&1 | tee .../kit_run.log
+```
+
+*(The optional bracketed flags `[--fast]`, `[--detector .../data/detector/<model>.pt]`, and `[--cam1]` will be picked after the staged runs.)*
+
+### 3. What the log shows per cycle
+
+- Survey list
+- `INSPECTION` verdict
+- `KIT`/`REJECT` done
+- `cycle N took ...`
+- With `--fast`, the after-run `--fast check`
+
+### 4. Stopping & restart
+
+- Cell monitor **STOP**, `Ctrl-C`, and hardware **e-stop** all end the run (`#53`).
+- The arm stays put where it stopped.
+- To restart, first return home with `jog_home.py h`, then re-run the command above.
+
+### 5. Known limits to tell judges
+
+Four defect types are too subtle for optical inspection:
+
+- `black 1`: missing screw
+- `black 3`: hairline crack
+- `beige 1`: missing middle column
+- `blue 3`: closed-side scratches
+
+---
+
 ## 3. Fault & Recovery Playbook
 
 | Fault / Symptom | Immediate Action | Do NOT Do | Safe Recovery Sequence |
