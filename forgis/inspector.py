@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import inspect as py_inspect
 import json
+import math
 import os
 import re
 import time
@@ -976,6 +977,31 @@ class CompositeInspector:
                 if isinstance(raw, InspectionVerdict):
                     base = raw
                 elif isinstance(raw, dict):
+                    full_center_px: tuple[float, float] | None = None
+                    raw_center = raw.get("block_center_px")
+                    if isinstance(raw_center, (list, tuple)) and len(raw_center) >= 2:
+                        try:
+                            cu, cv = float(raw_center[0]), float(raw_center[1])
+                            if math.isfinite(cu) and math.isfinite(cv):
+                                if getattr(fn, "expects_full_frame", False) or not (0.1 <= self.crop_frac < 1.0):
+                                    full_center_px = (cu, cv)
+                                else:
+                                    full_shape_bgr = full_bgr
+                                    if full_shape_bgr is None and image_jpeg:
+                                        full_shape_bgr = cv2.imdecode(
+                                            np.frombuffer(image_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
+                                        )
+                                    if full_shape_bgr is not None and full_shape_bgr.size > 0:
+                                        fh, fw = full_shape_bgr.shape[:2]
+                                        cw = max(1, int(fw * self.crop_frac))
+                                        ch = max(1, int(fh * self.crop_frac))
+                                        x0 = (fw - cw) // 2
+                                        y0 = (fh - ch) // 2
+                                        full_center_px = (float(x0) + cu, float(y0) + cv)
+                                    else:
+                                        full_center_px = (cu, cv)
+                        except (TypeError, ValueError):
+                            full_center_px = None
                     raw_color = raw.get("color")
                     if raw_color is None and norm_expected is not None and "color" in raw:
                         resolved_color = None
@@ -993,6 +1019,7 @@ class CompositeInspector:
                         anomaly_threshold=raw.get("anomaly_threshold", raw.get("tau")),
                         outline_ok=bool(raw.get("outline_ok", True)),
                         explanation=str(raw.get("explanation") or ""),
+                        block_center_px=full_center_px,
                     )
                 else:
                     raise TypeError(f"Unexpected defect_fn return type: {type(raw).__name__}")

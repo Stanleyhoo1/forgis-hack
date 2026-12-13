@@ -115,7 +115,7 @@ def test_hover_handover_needs_the_tool_near_vertical(quat, ok):
 
 
 @pytest.mark.parametrize("z,misses,calls,why", [
-    (0.12, 2, 2, "settled at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
+    (0.12, 2, 2, "at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
     (0.12, 0, None, "stage 1 timeout reached"),    # 0: wait for the timeout
     (0.30, 2, 0, "stage 1 timeout reached"),       # pauses above the band don't count
 ])
@@ -300,3 +300,181 @@ def test_stop_and_go_hover_handover_judges_the_settled_pose():
     assert res.ok, res.reason
     obs_n, policy_n = n["at_check"]
     assert obs_n == policy_n + 1  # a fresh observation after the last chunk, not the one the chunk was planned from
+
+
+@pytest.mark.parametrize("floor,ok,sent", [
+    (0.085, False, 0),  # the chunk's FK puts the TCP at 0.058 m: not sent, scripted takes over
+    (0.05, True, None),
+    (0.0, True, None),  # off
+])
+def test_stage1_never_sends_a_chunk_under_its_tcp_floor(floor, ok, sent):
+    n = {"servo": 0}
+
+    class Counting(_Cell):
+        def servo(self, _t, _p):
+            n["servo"] += 1
+            return "ok"
+
+    runner = LiveCellPolicyRunner(
+        cell=Counting(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_min_tcp_z_m=floor)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.ok == ok, res.reason
+    assert ok or (res.error_kind == "timeout" and "floor" in res.reason)
+    assert sent is None or n["servo"] == sent
+
+
+def _quat_xyzw(R):
+    w = np.sqrt(max(1e-12, 1.0 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    if w > 1e-3:
+        return [(R[2, 1] - R[1, 2]) / (4 * w), (R[0, 2] - R[2, 0]) / (4 * w), (R[1, 0] - R[0, 1]) / (4 * w), w]
+    x = np.sqrt(max(0.0, 1.0 + R[0, 0] - R[1, 1] - R[2, 2])) / 2
+    return [x, (R[0, 1] + R[1, 0]) / (4 * x), (R[0, 2] + R[2, 0]) / (4 * x), (R[2, 1] - R[1, 2]) / (4 * x)]
+
+
+def _descend(q, dz):
+    """Joints moving the TCP dz straight down, orientation kept (damped least squares on the numerical Jacobian)."""
+    from forgis.fk import fk
+
+    T0, J = fk(q), np.zeros((6, 6))
+    for j in range(6):
+        dq = np.zeros(6)
+        dq[j] = 1e-6
+        T = fk(q + dq)
+        dR = T[:3, :3] @ T0[:3, :3].T
+        J[:, j] = np.r_[T[:3, 3] - T0[:3, 3], (dR[2, 1] - dR[1, 2]) / 2, (dR[0, 2] - dR[2, 0]) / 2,
+                        (dR[1, 0] - dR[0, 1]) / 2] / 1e-6
+    return q + J.T @ np.linalg.solve(J @ J.T + 1e-9 * np.eye(6), np.r_[0, 0, dz, 0, 0, 0])
+
+
+class _DescendingCell(_Cell):
+    """Runs each servo batch at once to its last target; the TCP pose is forgis.fk's."""
+
+    def __init__(self, q):
+        super().__init__(0.0)
+        self.q, self.estops, self.lowest = np.asarray(q, float), 0, 9.0
+
+    def state(self):
+        from forgis.fk import fk
+
+        T = fk(self.q)
+        self.lowest = min(self.lowest, float(T[2, 3]))
+        return {"position": self.q.tolist(), "tcp_pose": [*T[:3, 3], *_quat_xyzw(T[:3, :3])], "mode": "ready",
+                "stamp": 1.0, "moving": False}
+
+    def servo(self, _t, p):
+        self.q = np.asarray(p[-1], float)
+        return "ok"
+
+    def stop(self):
+        self.estops += 1
+        return "ok"
+
+
+@pytest.mark.parametrize("stop_and_go", [True, False])
+@pytest.mark.parametrize("misses,why", [(2, "at hover height 2x"), (0, "floor")])
+def test_a_policy_that_keeps_descending_hands_to_scripted(stop_and_go, misses, why):
+    """15 mm down per chunk, never pausing (sim run v5's failure): scripted takes over at rest, no fence, no E-STOP."""
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])  # config/poses.json home, TCP z 0.445
+    for _ in range(15):
+        q = _descend(q, -0.015)  # start at TCP z 0.22
+    cell = _DescendingCell(q)
+    checks = []
+
+    def wrong_block(_f, _p):
+        checks.append(cell.state()["tcp_pose"][2])
+        return False, "no blue block centred in cam2"
+
+    def descends(obs, _p):
+        end = _descend(np.asarray(obs["position"], float), -0.015)
+        return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=wrong_block,
+        hover_max_misses=misses, stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
+    assert cell.estops == 0 and cell.lowest >= 0.085
+    assert all(0.08 <= z <= 0.16 for z in checks) and len(checks) == (misses or len(checks))
+
+
+def test_stage1_floor_hands_over_before_the_fk_fence_estops():
+    runner = LiveCellPolicyRunner(
+        cell=_Cell(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (False, "fingertips under the floor"), camera_views={}, every_s=0.0,
+        stage1_timeout_s=0.6, stage1_min_tcp_z_m=0.085)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
+    assert not runner._estop_latched.is_set()
+
+
+def test_stage1_floor_checks_every_waypoint_not_just_the_last():
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
+    for _ in range(23):
+        q = _descend(q, -0.015)  # TCP z 0.10
+    low = _descend(q, -0.025)    # 0.075, under the floor
+    cell = _DescendingCell(q)
+    sent = []
+    cell.servo = lambda t, p: sent.append(p) or "ok"
+    v = np.r_[np.linspace(0, 1, 9)[1:], np.linspace(1, 0, 9)[1:]][:, None]  # down to `low` and back up
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=lambda obs, task: (q + v * (low - q), None), fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, stage1_timeout_s=0.6, stage1_min_tcp_z_m=0.085)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
+    assert not sent
+
+
+def test_streaming_resume_after_a_hover_check_retries_a_not_servoing_refusal():
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
+    for _ in range(18):
+        q = _descend(q, -0.015)  # TCP z 0.175: the first chunks reach the band
+
+    class SlowWifi(_DescendingCell):
+        stopped, refused = False, 0
+
+        def servo_stop(self):
+            self.stopped = True
+            return "ok"
+
+        def servo(self, t, p):
+            if self.stopped and not self.refused:
+                self.refused += 1
+                raise RuntimeError("not servoing (no batch within 1 s of servo_start)")
+            return super().servo(t, p)
+
+    cell = SlowWifi(q)
+
+    def descends(obs, _p):
+        end = _descend(np.asarray(obs["position"], float), -0.015)
+        return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=lambda f, p: (False, "no block"),
+        hover_max_misses=2, stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "at hover height 2x" in res.reason, res.reason
+    assert cell.refused == 1 and cell.estops == 0 and not runner._estop_latched.is_set()
+
+
+def test_stage1_never_moves_the_gripper():
+    moves = []
+
+    class GripCell(_Cell):
+        def gripper_state(self):
+            return {"width": 0.049}
+
+        def gripper_move(self, width, *_a, **_kw):
+            moves.append(width)
+            return "ok"
+
+    runner = LiveCellPolicyRunner(
+        cell=GripCell(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), 0.0),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_handover="hover", hover_check=lambda f, p: (False, "no"))
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout", res.reason
+    assert moves == []

@@ -28,6 +28,10 @@ from forgis.inspector import (  # noqa: E402
     MockInspector,
 )
 from forgis.orchestrator import (  # noqa: E402
+    DEFAULT_FLIP_MODE,
+    DEFAULT_RIM_WALL,
+    VALID_FLIP_MODES,
+    VALID_RIM_WALLS,
     VALID_STAGE_MODES,
     DataEngineRecorder,
     DryRunPolicyRunner,
@@ -46,12 +50,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     ap.add_argument("--stage1", choices=VALID_STAGE_MODES, default="scripted", help="stage 1 mode (learned|scripted)")
     ap.add_argument("--stage2", choices=VALID_STAGE_MODES, default="scripted", help="stage 2 mode (learned|scripted)")
+    ap.add_argument(
+        "--flip-mode",
+        choices=VALID_FLIP_MODES,
+        default=DEFAULT_FLIP_MODE,
+        help="flip method for closed-face blocks: rim (near-rim ledge flip back into bin, default) or tilt (staging pad)",
+    )
+    ap.add_argument(
+        "--rim-wall",
+        choices=VALID_RIM_WALLS,
+        default=DEFAULT_RIM_WALL,
+        help="source bin wall used when --flip-mode rim (near|east|west, default near)",
+    )
     ap.add_argument("--color-agnostic-stage1", action="store_true", help="use colour-agnostic Stage-1 prompt")
     ap.add_argument("--stage1-timeout", type=float, default=90.0,
                     help="learned stage 1 time limit, s (default 90; wall time, or policy seconds with --stop-and-go; run 2's demos take 14-88 s, median 36)")
-    ap.add_argument("--stage1-hover-misses", type=int, default=2,
-                    help="hand learned stage 1 to scripted after this many settled hovers at hover height without the "
-                         "named block under cam2 (0: wait for --stage1-timeout)")
+    ap.add_argument("--stage1-hover-misses", type=int, default=3,
+                    help="hand learned stage 1 to scripted after this many checks at rest at hover height without the "
+                         "named block under cam2: after each stop-and-go chunk in the band, or a streaming stop there "
+                         "(streaming resumes ~0.2 s between checks, so 3 give it ~0.6 s in the band; 0: wait for "
+                         "--stage1-timeout)")
+    ap.add_argument("--stage1-min-tcp-z", type=float, default=0.085,
+                    help="learned stage 1 hands to scripted instead of sending a chunk whose FK takes the TCP under "
+                         "this z, m (default 0.085: run 2's hovers end at 0.08-0.16; 0: off)")
     ap.add_argument("--stage1-handover", choices=("hover", "pause"), default="hover",
                     help="learned stage 1 ends at a pause only at hover height with the named block centred in cam2 "
                          "(hover, default), or at its first pause (pause)")
@@ -90,12 +111,58 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "http://192.168.252.41:5570; token: CELL_TOKEN) instead of cell.image()",
     )
     ap.add_argument("--dry-run-motions", action="store_true", help="log planned fallback motions without moving arm")
+    ap.add_argument(
+        "--staging-pad-height-m",
+        type=float,
+        default=None,
+        help="staging flip pad height above table in m (default 0.0 flat orange pad; opt-in 0.22-0.24 for raised platform; overrides floor.json)",
+    )
+    ap.add_argument(
+        "--pad-overhang-clear",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable/disable overhang edge release past a raised staging platform far edge (default False for flat pad)",
+    )
+    ap.add_argument(
+        "--flip-tilt-deg",
+        type=float,
+        default=None,
+        help="staging-pad flip tilt angle in deg [85..125] (default 105.0 flat pad, or floor.json staging_platform)",
+    )
+    ap.add_argument(
+        "--staging-pad-xy",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        default=None,
+        help="staging flip platform centre XY in UR12e base frame (m), e.g. --staging-pad-xy 0.561 0.343",
+    )
+    ap.add_argument(
+        "--hover-only",
+        action="store_true",
+        help="run Stage 1 hover + inspection + image logging only (skip Stage 2 grasp/place)",
+    )
     ap.add_argument("--record", action="store_true", help="enable data-engine per-cycle recording + skills.jsonl")
     ap.add_argument("--skill-log-dir", default="data/skill_logs", help="folder for <episode_id>.skills.jsonl")
     ap.add_argument("--skills-gcs", default="", help="optional gs:// destination to auto-upload skill logs (or SKILLS_SRC)")
     ap.add_argument("--pipeline-status", default="", help="path to scripts/pipeline.sh pipeline_status.json")
     ap.add_argument("--step-delay", type=float, default=0.4, help="dry-run simulated step duration (s)")
     return ap
+
+
+_build_arg_parser = build_arg_parser
+
+
+def _fallback_platform_kwargs(args: argparse.Namespace) -> dict[str, object]:
+    """Extract flip-mode, rim-wall, and optional raised-platform Flip Plan kwargs from parsed CLI args."""
+    return {
+        "flip_mode": args.flip_mode,
+        "rim_wall": args.rim_wall,
+        "staging_pad_height_m": args.staging_pad_height_m,
+        "pad_overhang_clear": args.pad_overhang_clear,
+        "flip_tilt_deg": args.flip_tilt_deg,
+        "staging_pad_xy": tuple(args.staging_pad_xy) if args.staging_pad_xy is not None else None,
+    }
 
 
 def build_inspector(args: argparse.Namespace, *, live: bool) -> Inspector:
@@ -194,9 +261,14 @@ def main(argv: list[str] | None = None) -> int:
             stage1_timeout_s=args.stage1_timeout,
             stage1_handover=args.stage1_handover,
             hover_max_misses=args.stage1_hover_misses,
+            stage1_min_tcp_z_m=args.stage1_min_tcp_z,
         )
         fallback_runner = FallbackPolicyRunner(
-            cell=move_cell, estop_cell=estop_cell, cam_cells=cam_cells, dry_run_motions=args.dry_run_motions
+            cell=move_cell,
+            estop_cell=estop_cell,
+            cam_cells=cam_cells,
+            dry_run_motions=args.dry_run_motions,
+            **_fallback_platform_kwargs(args),
         )
         inspector = build_inspector(args, live=True)
         if args.record:
@@ -205,7 +277,9 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode})"
+        label = f"LIVE UR12e_2 (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})" + (
+            ", HOVER-ONLY" if args.hover_only else ""
+        )
     else:
         learned_runner = DryRunPolicyRunner(step_delay_s=args.step_delay)
         fallback_runner = learned_runner
@@ -216,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
                 skill_log_dir=args.skill_log_dir,
                 gcs_skills_dest=args.skills_gcs or None,
             )
-        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode})"
+        label = f"DRY-RUN (S1={stage1_mode}, S2={stage2_mode}, flip={args.flip_mode}:{args.rim_wall})" + (
+            ", HOVER-ONLY" if args.hover_only else ""
+        )
 
     orch = KittingOrchestrator(
         runner=learned_runner,
@@ -224,12 +300,15 @@ def main(argv: list[str] | None = None) -> int:
         inspector=inspector,
         stage1_mode=stage1_mode,
         stage2_mode=stage2_mode,
+        flip_mode=args.flip_mode,
+        rim_wall=args.rim_wall,
         color_conditioned_stage1=not args.color_agnostic_stage1,
         instruction=args.instruction,
         min_confidence=args.min_confidence,
         recorder=recorder,
         data_engine_mode=args.record,
         pipeline_status_path=args.pipeline_status or None,
+        hover_only=args.hover_only,
     )
     server, _ = start_server(orch, host=args.host, port=args.port)
     actual_port = server.server_address[1]

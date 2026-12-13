@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import threading
 import time
+import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
@@ -33,6 +34,7 @@ from forgis import tool as _tool
 from forgis.inspector import Inspector, MockInspector
 from forgis.kit_state import (
     STAGE1_PROMPT,
+    BlockInspectionState,
     InspectionVerdict,
     KitStateManager,
     RouteAction,
@@ -46,6 +48,30 @@ DEFAULT_EPISODE_OPEN_M = 0.140
 DEFAULT_EPISODE_CLOSED_M = 0.0
 DEFAULT_DEMO_DURATION_S = 600.0  # 10-minute live demo clock
 VALID_STAGE_MODES = ("learned", "scripted")
+VALID_FLIP_MODES = ("rim", "tilt")
+DEFAULT_FLIP_MODE = "rim"
+VALID_RIM_WALLS = ("near", "east", "west")
+DEFAULT_RIM_WALL = "near"
+# Offline simulated telemetry default home pose (matches config/poses.json "home").
+DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
+DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
+CORRUPT_FLOOR_FALLBACK_Z_M = 0.35
+# Recoverable per-block Stage-2 outcomes where the arm is healthy and safe to lift & re-survey on the next cycle.
+# Fatal kinds (gripper_preopen_failed, cam2_verify_failed, block_stuck_on_tip, jaws_occupied_at_start,
+# dropped_in_transit, gripper_fault, estopped, uncalibrated, not_ready, wrist3_cable_wrap, fk_violation,
+# fk_missing, unconfigured, timeout, no_target, unhandled "") still halt in Stage.ERROR.
+RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
+    {
+        "missed_grasp",
+        "dropped_on_lift",
+        "descent_contact",
+        "wall_clearance",
+        "tilted_hover",
+        "hover_target_mismatch",
+        "inspected_target_unpickable",
+        "cam2_unavailable",
+    }
+)
 
 
 class Stage(str, Enum):
@@ -71,14 +97,15 @@ class StageResult:
     steps: int = 0
     elapsed_s: float = 0.0
     error_kind: str = ""  # "", "timeout", "protective_stop", "gripper_fault", "empty_survey", "fk_violation", "stopped"
+    verified_by_camera: bool = False
 
 
 @dataclass
 class RobotTelemetry:
     connected: bool = False
     mode: str = "dry-run"
-    joints_deg: list[float] = field(default_factory=lambda: [-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
-    tcp_pose: list[float] = field(default_factory=lambda: [-0.19, 0.68, 0.46, 0.0, 0.0, 0.0, 1.0])
+    joints_deg: list[float] = field(default_factory=lambda: list(DEFAULT_HOME_JOINTS_DEG))
+    tcp_pose: list[float] = field(default_factory=lambda: list(DEFAULT_HOME_TCP_POSE))
     gripper_width_mm: float | None = 138.4
     updated_at: float = field(default_factory=time.time)
 
@@ -176,6 +203,7 @@ class DryRunPolicyRunner:
         self._subtitle = "idle at home"
         self._color_hint: str | None = None
         self._telemetry = RobotTelemetry(connected=False, mode="dry-run")
+        self.stage2_calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
 
     def _sleep_interruptible(self, seconds: float, stop_event: threading.Event) -> bool:
@@ -198,8 +226,8 @@ class DryRunPolicyRunner:
 
     def go_home(self) -> str:
         with self._lock:
-            self._telemetry.joints_deg = [-90.0, -90.0, 90.0, -90.0, -90.0, 0.0]
-            self._telemetry.tcp_pose = [-0.19, 0.68, 0.46, 0.0, 0.0, 0.0, 1.0]
+            self._telemetry.joints_deg = list(DEFAULT_HOME_JOINTS_DEG)
+            self._telemetry.tcp_pose = list(DEFAULT_HOME_TCP_POSE)
             self._telemetry.gripper_width_mm = 138.4
             self._telemetry.mode = "dry-run (home)"
             self._subtitle = "at home pose"
@@ -237,13 +265,30 @@ class DryRunPolicyRunner:
         frame = self.capture_frame("cam2") or frame
         return verdict, frame
 
-    def run_stage2(self, prompt: str, decision: RouteDecision, stop_event: threading.Event) -> StageResult:
+    def run_stage2(
+        self,
+        prompt: str,
+        decision: RouteDecision,
+        stop_event: threading.Event,
+        *,
+        expected_color: str | None = None,
+        from_staging: bool = False,
+    ) -> StageResult:
         t0 = time.monotonic()
         idx = self._pick_count
         self._pick_count += 1
+        where = " (from staging)" if from_staging else ""
         with self._lock:
-            self._subtitle = f"stage 2 ({decision.value}): {prompt}"
-            self._telemetry.mode = f"dry-run (stage 2 -> {decision.value})"
+            self.stage2_calls.append(
+                {
+                    "decision": decision,
+                    "from_staging": bool(from_staging),
+                    "expected_color": expected_color,
+                    "prompt": prompt,
+                }
+            )
+            self._subtitle = f"stage 2 ({decision.value}{where}): {prompt}"
+            self._telemetry.mode = f"dry-run (stage 2 -> {decision.value}{where})"
         if not self._sleep_interruptible(self.step_delay_s, stop_event):
             return StageResult(ok=False, reason="stopped during stage 2", error_kind="stopped",
                                elapsed_s=time.monotonic() - t0)
@@ -261,7 +306,7 @@ class DryRunPolicyRunner:
             self._telemetry.gripper_width_mm = 138.4
         return StageResult(
             ok=True,
-            reason="simulated place complete",
+            reason=f"simulated {decision.value}{where} complete",
             min_gripper_width_m=held_width_m,
             last_gripper_width_m=0.1384,
             steps=24,
@@ -378,11 +423,50 @@ def _builtin_fk_checker(
     return _check
 
 
-def transit_tcp_z_from_floor_json(min_z_m: float = 0.25, path: Path | None = None) -> float:
+def transit_tcp_z_from_floor_json(
+    min_z_m: float = 0.25,
+    path: Path | None = None,
+    *,
+    corrupt_fallback_z_m: float | None = None,
+    raise_on_corrupt: bool = False,
+) -> float:
     """TCP z for lifting / moving sideways from config/floor.json (heights of the surfaces): the pink fingertips (32 mm
     under the TCP) 0.25 m over the table and 0.12 m over the source bin's rim (forgis.tool.transit_tcp_z_m), never
-    under min_z_m. An unreadable file gives min_z_m."""
-    return _tool.transit_tcp_z_from_floor_json(float(min_z_m), path)
+    under min_z_m.
+
+    If the file exists on disk but is corrupt/unparseable JSON (or has non-numeric/non-finite heights), emits a
+    RuntimeWarning instead of failing silently: raises ValueError when raise_on_corrupt=True, returns
+    max(min_z_m, corrupt_fallback_z_m) when corrupt_fallback_z_m is set (used by LiveCellPolicyRunner so live lifts
+    never silently fall back to a low 0.25 m), or returns float(min_z_m) otherwise."""
+    p = Path(path) if path is not None else _tool.FLOOR_JSON
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
+            if data.get("table_z_m") is not None:
+                tz = float(data["table_z_m"])
+                if not math.isfinite(tz):
+                    raise ValueError("table_z_m is not finite")
+            sb = data.get("source_bin")
+            if sb is not None and not isinstance(sb, dict):
+                raise ValueError(f"source_bin must be a JSON object, got {type(sb).__name__}")
+            if isinstance(sb, dict) and sb.get("wall_top_z_m") is not None:
+                wt = float(sb["wall_top_z_m"])
+                if not math.isfinite(wt):
+                    raise ValueError("source_bin.wall_top_z_m is not finite")
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.warn(
+                f"corrupt/unreadable floor config {p}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if raise_on_corrupt:
+                raise ValueError(f"corrupt floor config {p}: {exc}") from exc
+            if corrupt_fallback_z_m is not None:
+                return max(float(min_z_m), float(corrupt_fallback_z_m))
+            return float(min_z_m)
+    return _tool.transit_tcp_z_from_floor_json(float(min_z_m), p)
 
 
 def _load_forgis_fk_checker() -> Callable[..., tuple[bool, str]] | None:
@@ -538,10 +622,12 @@ class LiveCellPolicyRunner:
         gripper_force_n: float = 18.0,
         policy_image_size: tuple[int, int] = (640, 480),
         camera_views: dict[str, Any] | None = None,
+        floor_path: Path | str | None = None,
         stage1_handover: str = "pause",
         hover_tcp_z_m: tuple[float, float] = HOVER_TCP_Z_M,
         hover_max_tilt_deg: float = HOVER_MAX_TILT_DEG,
         hover_max_misses: int = 2,
+        stage1_min_tcp_z_m: float = 0.0,
         hover_check: Callable[[np.ndarray, str], tuple[bool, str]] | None = None,
         stop_and_go: bool = False,
         stop_and_go_steps: int = 16,
@@ -560,6 +646,9 @@ class LiveCellPolicyRunner:
         # settled hovers at hover height without the named block under cam2 before handing to scripted stage 1
         # (0: wait for the timeout). Live, run 2 settles over remembered spots, not the named block.
         self.hover_max_misses = int(hover_max_misses)
+        # learned stage 1 never sends a chunk whose FK takes the TCP under this z (0: off); it hands to scripted
+        # instead. A policy that keeps descending past the hover meets this before the tips' floor fence E-stops.
+        self.stage1_min_tcp_z_m = float(stage1_min_tcp_z_m)
         self.hover_check = hover_check or hover_target_centred
         self.cell = cell
         self.estop_cell = estop_cell if estop_cell is not None else cell
@@ -606,6 +695,7 @@ class LiveCellPolicyRunner:
 
             camera_views = load_views()
         self.camera_views: dict[str, Any] = dict(camera_views)
+        self.floor_path: Path | None = Path(floor_path) if floor_path is not None else None
         self._caps: dict[str, Any] | None = None
         self._last_telemetry = RobotTelemetry(connected=True, mode="connecting")
         self._cell_lock = threading.Lock()
@@ -708,16 +798,24 @@ class LiveCellPolicyRunner:
 
         self._check_not_stopped(stop_event)
         guarded = _StopGuardedCell(self.cell, lambda: self._check_not_stopped(stop_event))
-        target_z = transit_tcp_z_from_floor_json(0.25)
+        target_z = transit_tcp_z_from_floor_json(
+            0.25,
+            path=self.floor_path,
+            corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
+        )
+        # Lift cleanly above the bin rim via move_l_with_ik_fallback + FK fence BEFORE safe_go_home so UR's
+        # deprecated move_l safety-limit refusal can never strand the tips under the rim or abort go_home!
+        self.lift_straight_up(target_z, stop_event=stop_event, raise_on_error=True)
+        self._check_not_stopped(stop_event)
         # Never hold _cell_lock across blocking move_j; both _StopGuardedCell AND go_home(..., should_stop=...)
-        # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or between lift and move_j!
+        # abort immediately if E-STOP or Soft Stop lands during capabilities()/state() or before move_j!
         stop_pred = lambda: (
             self._estop_latched.is_set()
             or self._soft_stopped.is_set()
             or (stop_event is not None and stop_event.is_set())
         )
         try:
-            res = safe_go_home(guarded, safe_z_m=target_z, verbose=False, should_stop=stop_pred)
+            res = safe_go_home(guarded, safe_z_m=target_z, lift=False, verbose=False, should_stop=stop_pred)
         except TypeError:
             res = safe_go_home(guarded, safe_z_m=target_z, verbose=False)
         return f"moved to home ({[round(v, 1) for v in res.get('final_deg') or []]} deg)"
@@ -731,12 +829,12 @@ class LiveCellPolicyRunner:
 
         return apply_view(recorded, view)
 
-    def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
+    def _observe_for_policy(self, at_rest: bool = False) -> tuple[dict[str, Any], float | None, str]:
         import cv2
 
         at = time.monotonic()
         if self.frame_source is not None:
-            if self.stop_and_go:
+            if self.stop_and_go or at_rest:
                 # The state first, then both cameras in one request for frames that reached the Jetson after the
                 # request did: they show the arm where it stands still, and the loop refuses the chunk if the arm
                 # moved after this state was read.
@@ -812,30 +910,95 @@ class LiveCellPolicyRunner:
     def clear_estop_latch(self) -> None:
         self._estop_latched.clear()
 
-    def lift_straight_up(self, min_z_m: float = 0.25) -> str:
+    def lift_straight_up(
+        self,
+        min_z_m: float = 0.25,
+        *,
+        stop_event: threading.Event | None = None,
+        raise_on_error: bool = False,
+    ) -> str:
         """Lift TCP straight up to z >= max(min_z_m, the fingertips 0.25 over the table / 0.12 over the source bin's
-        rim) (never moves sideways) after servo stops."""
-        if self._estop_latched.is_set() or self._soft_stopped.is_set() or self.cell is None:
+        rim) (never moves sideways) using `move_l_with_ik_fallback` + `fk.check_batch`."""
+        from forgis.cell import MoveRefused
+        from forgis.ik_move import move_l_with_ik_fallback
+
+        if (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        ):
+            if raise_on_error:
+                self._check_not_stopped(stop_event)
             return "skipped lift: stopped / E-STOP latched"
-        target_z = transit_tcp_z_from_floor_json(min_z_m)
+        if self.cell is None:
+            return "skipped lift: stopped / E-STOP latched"
+        target_z = transit_tcp_z_from_floor_json(
+            min_z_m,
+            path=self.floor_path,
+            corrupt_fallback_z_m=CORRUPT_FLOOR_FALLBACK_Z_M,
+        )
+        stop_pred = lambda: (
+            self._estop_latched.is_set()
+            or self._soft_stopped.is_set()
+            or (stop_event is not None and stop_event.is_set())
+        )
         try:
+            # Unconditionally end any active servo stream before reading state / issuing move_l or IK move_j:
+            # the real UR cell can report mode == "ready" even while servoing (Yubo 01:09 #162).
+            self._safe_servo_stop()
+            if stop_pred():
+                if raise_on_error:
+                    self._check_not_stopped(stop_event)
+                return "skipped lift: stopped / E-STOP latched"
             st = self.cell.state()
-            if self._estop_latched.is_set() or self._soft_stopped.is_set():
+            if stop_pred():
+                if raise_on_error:
+                    self._check_not_stopped(stop_event)
                 return "skipped lift: stopped / E-STOP latched"
             if st.get("mode") != "ready":
+                if raise_on_error:
+                    raise MoveRefused(f"arm mode is {st.get('mode')!r}, not 'ready'")
                 return f"skipped lift: arm mode is {st.get('mode')}"
             tcp = list(st["tcp_pose"])
-            if tcp[2] >= target_z:
+            if tcp[2] >= target_z - 0.002:
                 return f"already at safe z={tcp[2]:.3f} m"
-            return str(self.cell.move_l([tcp[0], tcp[1], target_z, *tcp[3:]], speed=0.05, acceleration=0.5))
+            res = move_l_with_ik_fallback(
+                self.cell,
+                [tcp[0], tcp[1], target_z, *tcp[3:]],
+                speed=0.05,
+                acceleration=0.5,
+                floor=self.floor_path,
+                should_stop=stop_pred,
+                monotonic_z_dir="up",
+                ik_speed=0.15,
+                dry_run=False,
+                workspace_x_m=(-0.80, 0.70),
+            )
+            msgs = res.get("messages") or []
+            return str(msgs[-1]) if msgs else f"lifted via {res.get('method', 'move_l')}"
         except Exception as exc:
+            if raise_on_error:
+                raise
             return f"lift error: {exc}"
 
     def _safe_servo_stop(self) -> None:
-        try:
-            self.estop_cell.servo_stop()
-        except Exception:
-            pass
+        for target in (self.estop_cell, self.cell):
+            if target is None:
+                continue
+            fn = getattr(target, "servo_stop", None)
+            if not callable(fn):
+                continue
+            try:
+                fn()
+                return
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(tok in msg for tok in ("not servoing", "no servo", "already stopped", "not active")):
+                    return
+                # Try fallback cell handle if distinct; otherwise swallow safely so recovery lift still runs.
+                if target is self.estop_cell and self.cell is not None and self.cell is not self.estop_cell:
+                    continue
+                return
 
     def _send_chunk_from_rest(self, times: list[float], positions: list[list[float]], q_send: np.ndarray,
                               stop_event: threading.Event) -> bool:
@@ -913,6 +1076,7 @@ class LiveCellPolicyRunner:
                 self.cell.servo_start()
                 servo_started = True
             hover_misses = 0
+            streaming_from_rest = False  # streaming restarts after a hover check: time the batch like stop-and-go
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
@@ -932,6 +1096,62 @@ class LiveCellPolicyRunner:
                         reopened_after_grasp = True
                 if start_pos is None:
                     start_pos = obs["position"].copy()
+                if stop_on_pause and self.stage1_handover == "hover" and self._hover_gates(obs) is None:
+                    # In the hover band, tool near vertical: check at rest now, not only after a pause (a policy that
+                    # keeps descending never pauses). Stop-and-go stands still between chunks; streaming stops here.
+                    if servo_started and not self.stop_and_go:
+                        try:
+                            self.cell.servo_stop()
+                        except Exception as first:
+                            try:
+                                self.estop_cell.servo_stop()
+                            except Exception as second:
+                                self.emergency_stop()
+                                return StageResult(
+                                    ok=False,
+                                    reason=f"servo_stop before the hover check failed: {first}; retry: {second}",
+                                    error_kind="error",
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                        servo_started = False
+                        streaming_from_rest = True
+                        settle_end = time.monotonic() + self.stop_and_go_settle_s
+                        while time.monotonic() < settle_end and not (
+                            stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                        ):
+                            time.sleep(0.02)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        obs, width_m, mode = self._observe_for_policy(at_rest=True)  # frames from after the stop
+                        if "protective" in mode.lower():
+                            return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
+                                               steps=steps, elapsed_s=time.monotonic() - t0)
+                    done, why = self._stage1_done(obs, prompt)
+                    if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                        break
+                    if done:
+                        keep_servo_alive = servo_started
+                        return StageResult(
+                            ok=True,
+                            reason=f"hover reached ({why})",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    hover_misses += 1
+                    if self.hover_max_misses and hover_misses >= self.hover_max_misses:
+                        # a clean end at rest like the timeout's: the orchestrator lifts and runs scripted stage 1
+                        return StageResult(
+                            ok=False,
+                            reason=f"checked at rest at hover height {hover_misses}x without the named block ({why})",
+                            error_kind="timeout",
+                            min_gripper_width_m=min_width,
+                            last_gripper_width_m=last_width,
+                            steps=steps,
+                            elapsed_s=time.monotonic() - t0,
+                        )
 
                 targets, grip_act = self.policy_fn(obs, prompt)
                 if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
@@ -957,6 +1177,7 @@ class LiveCellPolicyRunner:
                         elapsed_s=time.monotonic() - t0,
                     )
                 elapsed = time.monotonic() - obs["at"]
+                from_rest = self.stop_and_go or streaming_from_rest
 
                 times, positions = [], []
                 for idx, row in enumerate(targets_arr):
@@ -967,8 +1188,8 @@ class LiveCellPolicyRunner:
                             break
                         t_rel = (idx + 1) * self.step_s
                     else:
-                        t_rel = (idx + 1) * self.step_s - elapsed
-                    if (t_rel <= 0.02 and not self.stop_and_go) or t_rel > 2.95:
+                        t_rel = (idx + 1) * self.step_s - (0.0 if from_rest else elapsed)
+                    if (t_rel <= 0.02 and not from_rest) or t_rel > 2.95:
                         continue
                     clamped = np.clip(row, low, high)
                     times.append(round(t_rel, 4))
@@ -1004,7 +1225,7 @@ class LiveCellPolicyRunner:
                         times,
                         max_speed_rad_s=self.max_servo_speed_rad_s,
                         max_first_jump_rad=self.max_servo_jump_rad,
-                        obs_latency_s=0.0 if self.stop_and_go else elapsed,
+                        obs_latency_s=0.0 if from_rest else elapsed,
                         q_send=q_send,
                     )
                     if not spd_ok:
@@ -1016,13 +1237,31 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
+                    if stop_on_pause and self.stage1_min_tcp_z_m > 0.0:
+                        from forgis.fk import fk as _tcp_fk
+
+                        low_z = min(float(_tcp_fk(q)[2, 3]) for q in positions)
+                        if low_z < self.stage1_min_tcp_z_m:
+                            # before the fences that E-STOP (the tips' floor): not sent, a clean end like the timeout's;
+                            # the orchestrator lifts and runs scripted
+                            return StageResult(
+                                ok=False,
+                                reason=f"next chunk would take the TCP to z {low_z:.3f} m, under learned stage 1's "
+                                       f"{self.stage1_min_tcp_z_m:g} m floor",
+                                error_kind="timeout",
+                                min_gripper_width_m=min_width,
+                                last_gripper_width_m=last_width,
+                                steps=steps,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+
                     active_fk = self.fk_checker if self.fk_checker is not None else self._builtin_fk
                     # Per forgis/fk.py check_batch docstring: when passing `current`, `times` must count from when
                     # `current` was measured (if arm moved during inference, use live q_send + times; otherwise use
                     # obs["position"] + [t + elapsed for t in times] so inference latency doesn't cause false refusals).
                     arm_moved = float(np.max(np.abs(q_send - obs["position"]))) > 1e-4
-                    fk_current = q_send if (arm_moved or self.stop_and_go) else obs["position"]
-                    fk_times = times if (arm_moved or self.stop_and_go) else [round(t + max(0.0, elapsed), 4) for t in times]
+                    fk_current = q_send if (arm_moved or from_rest) else obs["position"]
+                    fk_times = times if (arm_moved or from_rest) else [round(t + max(0.0, elapsed), 4) for t in times]
                     try:
                         fk_ok, fk_reason = active_fk(positions, current=fk_current, times=fk_times)
                     except TypeError:
@@ -1036,7 +1275,6 @@ class LiveCellPolicyRunner:
                             steps=steps,
                             elapsed_s=time.monotonic() - t0,
                         )
-
                 if times:
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
@@ -1045,9 +1283,19 @@ class LiveCellPolicyRunner:
                             break  # stopped before the chunk was sent
                         servo_started = True
                         policy_s += float(times[-1])
+                    elif not servo_started:
+                        # resuming after a hover check at rest: servo_start, stop re-check and the 'not servoing' retry
+                        if not time_left():
+                            break  # the deadline passed during inference: no new motion from rest
+                        if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
+                            break
+                        servo_started = True
+                        streaming_from_rest = False
                     else:
                         self.cell.servo(times, positions)
-                if grip_act is not None and not (
+                # stage 1 only approaches and hovers: hold the jaws as they are, so a policy's gripper output can't
+                # open or close them over the bin (scripted stage 1 / the grasp set the width they need)
+                if grip_act is not None and not stop_on_pause and not (
                     stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
                 ):
                     gripper.ask(self._width_from_action(grip_act))
@@ -1092,48 +1340,25 @@ class LiveCellPolicyRunner:
                 disp = float(np.max(np.abs(obs["position"] - start_pos)))
                 cmd_speed = float(np.max(np.abs(targets_arr[0] - obs["position"]))) / self.step_s
                 if stop_on_pause:
-                    # the whole chunk, not just its first step: stop-and-go has already run it from this obs
-                    sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
-                    steps_s = self.step_s * np.arange(1, len(sent) + 1)
-                    chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
-                    if disp >= 0.05 and chunk_speed < self.still_rad_s:
-                        still_since = still_since or time.monotonic()
-                        if time.monotonic() - still_since >= self.still_hold_s:
-                            # stop-and-go has run and settled the chunk since obs: judge the pose the grasp starts from
-                            settled = self.stop_and_go and self.stage1_handover == "hover"
-                            chk = self._observe_for_policy()[0] if settled else obs
-                            done, why = self._stage1_done(chk, prompt)
-                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                                break
-                            if not done and self.stage1_handover == "hover" and self._hover_gates(chk) is None:
-                                hover_misses += 1
-                                if self.hover_max_misses and hover_misses >= self.hover_max_misses:
-                                    # a clean, settled end like the timeout's: the orchestrator lifts and runs scripted
-                                    return StageResult(
-                                        ok=False,
-                                        reason=f"settled at hover height {hover_misses}x without the named block "
-                                               f"({why})",
-                                        error_kind="timeout",
-                                        min_gripper_width_m=min_width,
-                                        last_gripper_width_m=last_width,
-                                        steps=steps,
-                                        elapsed_s=time.monotonic() - t0,
-                                    )
-                            if not done:
-                                still_since = None  # a pause on the way: keep servoing
-                                time.sleep(max(0.0, self.every_s - (time.monotonic() - obs["at"])))
-                                continue
-                            keep_servo_alive = True
-                            return StageResult(
-                                ok=True,
-                                reason=f"inspection pause reached ({why})",
-                                min_gripper_width_m=min_width,
-                                last_gripper_width_m=last_width,
-                                steps=steps,
-                                elapsed_s=time.monotonic() - t0,
-                            )
-                    else:
-                        still_since = None
+                    if self.stage1_handover == "pause":
+                        # the whole chunk, not just its first step: stop-and-go has already run it from this obs
+                        sent = targets_arr[: self.stop_and_go_steps] if self.stop_and_go else targets_arr
+                        steps_s = self.step_s * np.arange(1, len(sent) + 1)
+                        chunk_speed = float(np.max(np.max(np.abs(sent - obs["position"]), axis=1) / steps_s))
+                        if disp >= 0.05 and chunk_speed < self.still_rad_s:
+                            still_since = still_since or time.monotonic()
+                            if time.monotonic() - still_since >= self.still_hold_s:
+                                keep_servo_alive = True
+                                return StageResult(
+                                    ok=True,
+                                    reason="inspection pause reached (pause)",
+                                    min_gripper_width_m=min_width,
+                                    last_gripper_width_m=last_width,
+                                    steps=steps,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                        else:
+                            still_since = None
                 else:
                     # Stage 2 succeeds ONLY once gripper grasped AND reopened AND arm settled (Item 3).
                     if reopened_after_grasp and cmd_speed < self.still_rad_s:
@@ -1216,10 +1441,56 @@ class LiveCellPolicyRunner:
     def hold_and_inspect(
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
-        """Capture full-res cam2 and run inspection asynchronously while sending stationary hold batches."""
-        frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
+        """Capture full-res cam2 (retrying transient RPC drops & corrupt/empty JPEGs, #221 #6 / #258) and inspect while holding."""
+        frame = b""
+        for attempt in range(3):
+            if stop_event.is_set():
+                self._safe_servo_stop()
+                return (
+                    InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
+                    None,
+                )
+            cand_frame = self.capture_frame("cam2", flip_180=False, force_fresh=True) or b""
+            if cand_frame:
+                valid_img = True
+                try:
+                    import cv2
+
+                    arr = np.frombuffer(cand_frame, dtype=np.uint8)
+                    dec = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size > 0 else None
+                    valid_img = dec is not None and dec.size > 0
+                except ImportError:
+                    valid_img = True
+                except Exception:  # noqa: BLE001
+                    valid_img = False
+                if valid_img:
+                    frame = cand_frame
+                    break
+            if attempt + 1 < 3:
+                time.sleep(0.05)
+        if not frame:
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason="cam2_unavailable: empty or corrupt cam2 frame after retries",
+                    source="cam2_unavailable",
+                    latency_s=0.0,
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
         with self._cell_lock:
-            hold_pos = list(self.cell.state()["position"])
+            st_hold = self.cell.state()
+            hold_pos = list(st_hold["position"])
+            tcp_hold = st_hold.get("tcp_pose")
+            self._last_inspect_tcp_pose = (
+                [float(v) for v in tcp_hold]
+                if isinstance(tcp_hold, (list, tuple, np.ndarray)) and len(tcp_hold) >= 7
+                else None
+            )
         self._servoing = True
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1395,6 +1666,8 @@ class KittingOrchestrator:
         instruction: str = "2 blue, 2 black, 1 beige",
         min_confidence: float = 0.85,
         require_open_face: bool = True,
+        require_both_faces: bool = False,
+        max_flip_attempts: int = 3,
         max_cycles: int = 30,
         max_grasp_retries: int = 2,
         demo_duration_s: float = DEFAULT_DEMO_DURATION_S,
@@ -1406,19 +1679,31 @@ class KittingOrchestrator:
         protective_wait_s: float = 5.6,
         auto_recover_protective_stop: bool = False,
         inspect_log_dir: Path | str | None = "data/inspect",
+        hover_only: bool = False,
+        flip_mode: str = DEFAULT_FLIP_MODE,
+        rim_wall: str = DEFAULT_RIM_WALL,
     ) -> None:
         if stage1_mode not in VALID_STAGE_MODES or stage2_mode not in VALID_STAGE_MODES:
             raise ValueError(f"stage modes must be in {VALID_STAGE_MODES}")
+        if flip_mode not in VALID_FLIP_MODES:
+            raise ValueError(f"flip_mode must be in {VALID_FLIP_MODES}, got {flip_mode!r}")
+        if rim_wall not in VALID_RIM_WALLS:
+            raise ValueError(f"rim_wall must be in {VALID_RIM_WALLS}, got {rim_wall!r}")
         self.runner = runner  # primary runner (learned when LiveCellPolicyRunner, or dry-run)
         self.fallback_runner: PolicyRunner = fallback_runner or runner
         self.stage1_mode = stage1_mode
         self.stage2_mode = stage2_mode
+        self._learned_stage1_disabled_for_run: bool = False
+        self.flip_mode = str(flip_mode)
+        self.rim_wall = str(rim_wall)
         self.color_conditioned_stage1 = bool(color_conditioned_stage1)
         self.inspector: Inspector = inspector or MockInspector()
         self.kit = KitStateManager(
             instruction=instruction,
             min_confidence=min_confidence,
             require_open_face=require_open_face,
+            require_both_faces=require_both_faces,
+            max_flip_attempts=max_flip_attempts,
         )
         self.max_cycles = int(max_cycles)
         self.max_grasp_retries = int(max_grasp_retries)
@@ -1431,6 +1716,7 @@ class KittingOrchestrator:
         self.protective_wait_s = float(protective_wait_s)
         self.auto_recover_protective_stop = bool(auto_recover_protective_stop)
         self.inspect_log_dir = Path(inspect_log_dir) if inspect_log_dir else None
+        self.hover_only = bool(hover_only)
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1453,10 +1739,18 @@ class KittingOrchestrator:
         self._recovery_log: list[dict[str, Any]] = []
 
     def _save_inspect_image(
-        self, runner: Any, jpeg: bytes | None, verdict: Any, cand: Any, cycle: int, attempt: int
+        self,
+        runner: Any,
+        jpeg: bytes | None,
+        verdict: Any,
+        cand: Any,
+        cycle: int,
+        attempt: int,
+        *,
+        pass_tag: str = "",
     ) -> Path | None:
         """Keep each hover close-up for the inspector (WS C): <inspect_log_dir>/<YYYYMMDD>/<time>_c<cycle>a<attempt>_
-        <target colour>.jpg plus a line in index.jsonl beside it. The label is read live from
+        [<pass_tag>_]<target colour>.jpg plus a line in index.jsonl beside it. The label is read live from
         <inspect_log_dir>/label.txt ("good", "defect", ...), so an operator can mark a window in which only known
         good or only known defective blocks are in the bin. Dry runs save nothing. Never raises into the cycle."""
         if not jpeg or self.inspect_log_dir is None:
@@ -1468,9 +1762,17 @@ class KittingOrchestrator:
             local = time.localtime(now)
             day = self.inspect_log_dir / time.strftime("%Y%m%d", local)
             day.mkdir(parents=True, exist_ok=True)
-            target = str(getattr(cand, "color", None) or "unknown")
-            name = f"{time.strftime('%H%M%S', local)}_{int(now * 1000) % 1000:03d}_c{cycle}a{attempt}_{target}.jpg"
+            verdict_color = verdict.normalized_color() if hasattr(verdict, "normalized_color") else None
+            target = str(getattr(cand, "color", None) or verdict_color or "unknown")
+            tag_part = f"_{pass_tag}" if pass_tag else ""
+            stem = f"{time.strftime('%H%M%S', local)}_{int(now * 1000) % 1000:03d}_c{cycle}a{attempt}{tag_part}_{target}"
+            name = f"{stem}.jpg"
             path = day / name
+            suffix = 2
+            while path.exists():
+                name = f"{stem}_{suffix}.jpg"
+                path = day / name
+                suffix += 1
             path.write_bytes(jpeg)
             label_p = self.inspect_log_dir / "label.txt"
             label = label_p.read_text(encoding="utf-8").strip() if label_p.is_file() else ""
@@ -1480,6 +1782,7 @@ class KittingOrchestrator:
                 "time": time.strftime("%Y-%m-%dT%H:%M:%S", local),
                 "cycle": cycle,
                 "attempt": attempt,
+                "pass": pass_tag or "initial",
                 "target_color": target,
                 "target_uv": uv,
                 "label": label or "unlabelled",
@@ -1540,7 +1843,7 @@ class KittingOrchestrator:
         self._estop_latched.clear()
         self._recovery_confirmed.clear()
         for r in (self.runner, self.fallback_runner):
-            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target"):
+            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target", "reset_drop_counts", "reset_flip_state"):
                 fn = getattr(r, fn_name, None)
                 if callable(fn):
                     fn()
@@ -1611,9 +1914,13 @@ class KittingOrchestrator:
             if self.kit.is_complete():
                 self.kit.reset_run()
                 self._block_crops.clear()
+                for r in (self.runner, self.fallback_runner):
+                    fn = getattr(r, "reset_drop_counts", None)
+                    if callable(fn):
+                        fn()
             self._stop_event.clear()
             for r in (self.runner, self.fallback_runner):
-                for fn_name in ("clear_soft_stop", "clear_target"):
+                for fn_name in ("clear_soft_stop", "clear_target", "reset_flip_state"):
                     fn = getattr(r, fn_name, None)
                     if callable(fn):
                         fn()
@@ -1675,12 +1982,65 @@ class KittingOrchestrator:
 
     def _set_state(self, stage: Stage, message: str, prompt: str | None = None, source: str | None = None) -> None:
         with self._lock:
+            # Never let a late wrap-up transition (e.g. VERIFYING) overwrite STOPPED once Stop / E-STOP fired.
+            if (self._stop_event.is_set() or self._estop_latched.is_set()) and stage not in (
+                Stage.STOPPED,
+                Stage.ERROR,
+            ):
+                return
             self._stage = stage
             self._status_message = message
             if prompt is not None:
                 self._active_prompt = prompt
             if source is not None:
                 self._active_stage_source = source
+
+    def _ensure_stopped_state(self, message: str) -> None:
+        with self._lock:
+            if self._stage != Stage.STOPPED:
+                self._stage = Stage.STOPPED
+                self._status_message = message
+                self._active_prompt = ""
+                self._active_stage_source = ""
+
+    def _invoke_lift_fail_closed(self, lift_fn: Callable[..., Any], min_z_m: float) -> Any:
+        import inspect
+
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(lift_fn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_varkw or "stop_event" in params:
+                kwargs["stop_event"] = self._stop_event
+            if has_varkw or "raise_on_error" in params:
+                kwargs["raise_on_error"] = True
+        except (TypeError, ValueError):
+            pass
+        return lift_fn(min_z_m, **kwargs)
+
+    def _post_cycle_lift(self, active_runner: PolicyRunner, cycle: int, label: str) -> bool:
+        """Fail-closed straight-up lift after hover_only / SKIP / recoverable Stage 2 before the next cycle."""
+        if self._stop_event.is_set() or self._estop_latched.is_set():
+            self._ensure_stopped_state(f"Stopped before {label}")
+            return False
+        lift_fn = getattr(active_runner, "lift_straight_up", None)
+        if not callable(lift_fn):
+            for r in (self.fallback_runner, self.runner):
+                cand = getattr(r, "lift_straight_up", None)
+                if callable(cand):
+                    lift_fn = cand
+                    break
+        if not callable(lift_fn):
+            return True
+        try:
+            self._invoke_lift_fail_closed(lift_fn, 0.25)
+            return True
+        except Exception as exc:
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                self._set_state(Stage.STOPPED, f"Stopped during {label} ({exc})", "", "")
+            else:
+                self._set_state(Stage.ERROR, f"Cycle {cycle}: {label} failed: {exc}", "", "")
+            return False
 
     def _lift_straight_up(self, min_z_m: float = 0.25) -> None:
         for r in (self.fallback_runner, self.runner):
@@ -1752,9 +2112,9 @@ class KittingOrchestrator:
             pass
 
     def _run_stage1_with_fallback(self, prompt: str, cycle: int, needed: Sequence[str]) -> tuple[StageResult, PolicyRunner]:
-        use_learned = self.stage1_mode == "learned"
+        use_learned = self.stage1_mode == "learned" and not self._learned_stage1_disabled_for_run
         primary = self.runner if use_learned else self.fallback_runner
-        src = "learned" if use_learned else "scripted"
+        src = "learned" if use_learned else ("scripted (fallback)" if self.stage1_mode == "learned" else "scripted")
         self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
 
         def _invoke(r: PolicyRunner) -> StageResult:
@@ -1774,7 +2134,15 @@ class KittingOrchestrator:
                 self._lift_straight_up(0.25)
                 if self._stop_event.is_set() or self._estop_latched.is_set():
                     return res, primary
+                # M4 (#367): Disable learned Stage 1 for the rest of the run after a timeout / hover-miss handover
+                # so we don't repeatedly burn 30s+ hovering an empty region on every remaining cycle!
+                self._learned_stage1_disabled_for_run = True
                 self._log_recovery("stage1_fallback", f"learned stage 1 timeout ({res.reason}) -> lifted & scripted fallback")
+                self._log_recovery(
+                    "stage1_scripted_fallback",
+                    f"cycle {cycle}: learned Stage 1 disabled for rest of run after timeout/hover-miss ({res.reason}); "
+                    "switching to scripted Stage 1",
+                )
                 self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [scripted fallback]: {prompt}", prompt, "scripted (fallback)")
                 fb_res = _invoke(self.fallback_runner)
                 return fb_res, self.fallback_runner
@@ -1787,18 +2155,32 @@ class KittingOrchestrator:
         return res, primary
 
     def _run_stage2_with_fallback(
-        self, prompt: str, decision: RouteDecision, cycle: int, expected_color: str | None = None
+        self,
+        prompt: str,
+        decision: RouteDecision,
+        cycle: int,
+        expected_color: str | None = None,
+        from_staging: bool = False,
     ) -> StageResult:
-        # FLIP is always scripted (PLAN.md §2.1).
-        use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP
+        # FLIP and staging-pad re-picks are always scripted (PLAN.md §2.1 & §5.3).
+        use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP and not from_staging
         primary = self.runner if use_learned else self.fallback_runner
         src = "learned" if use_learned else "scripted"
+        if not use_learned and self.stage1_mode == "learned":
+            safe_stop = getattr(self.runner, "_safe_servo_stop", None)
+            if callable(safe_stop):
+                safe_stop()
         stage_enum = Stage.FLIPPING if decision == RouteDecision.FLIP else Stage.STAGE2_PLACE
         self._set_state(stage_enum, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
         try:
-            res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
+            res = primary.run_stage2(
+                prompt, decision, self._stop_event, expected_color=expected_color, from_staging=from_staging
+            )  # type: ignore[call-arg]
         except TypeError:
-            res = primary.run_stage2(prompt, decision, self._stop_event)
+            try:
+                res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
+            except TypeError:
+                res = primary.run_stage2(prompt, decision, self._stop_event)
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":
@@ -1813,15 +2195,191 @@ class KittingOrchestrator:
             self._lift_straight_up(0.25)
         return res
 
+    def _check_stage2_grasp_width(self, width_m: float | None, color: str | None) -> tuple[bool, str]:
+        """Verify held gripper width using calibrated GripperCalibration width_map when loaded, else legacy bands."""
+        grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
+        if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
+            from forgis.fallback_pick import check_grasp_width as _cal_check_grasp_width
+
+            return _cal_check_grasp_width(width_m, gripper_calib=grip_cal, color=color)
+        return check_grasp_width(width_m)
+
+    def _is_stage2_reopened_ok(self, last_width_m: float | None, color: str | None) -> bool:
+        """Verify post-release gripper opening (calibrated min(0.08, reading(flat_w+4mm)) so beige 54.9mm passes)."""
+        if last_width_m is None:
+            return True
+        thresh_fn = getattr(self.fallback_runner, "_reopen_threshold_m", None)
+        if callable(thresh_fn):
+            thresh = float(thresh_fn(color))
+            return float(last_width_m) >= thresh - 1e-6
+        grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
+        if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
+            from forgis.fallback_pick import flat_grasp_width_mm
+
+            flat_w = flat_grasp_width_mm(color)
+            thresh = min(0.08, float(grip_cal.reading_m_for_actual_mm(flat_w + 4.0)))
+            return float(last_width_m) >= thresh - 1e-6
+        return float(last_width_m) >= 0.08
+
+    def _inspect_and_decide(
+        self,
+        inspect_runner: PolicyRunner,
+        cycle: int,
+        block_state: BlockInspectionState,
+        *,
+        label: str = "cam2 close-up",
+        pass_tag: str = "",
+        judge_dropped_override: bool | None = None,
+    ) -> tuple[InspectionVerdict | None, bytes | None, RouteAction | None, bool]:
+        """Run hold_and_inspect() (with optional SECOND_LOOK for scarce uncertain blocks), log hover close-up, and route."""
+        attempt = 1
+        verdict: InspectionVerdict | None = None
+        inspect_jpeg: bytes | None = None
+        action: RouteAction | None = None
+        judge_dropped = bool(judge_dropped_override) if judge_dropped_override is not None else False
+        while attempt <= 2:
+            self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting {label} (attempt {attempt})...")
+            cand_pre = getattr(inspect_runner, "_target_candidate", None)
+            expected_col = getattr(cand_pre, "color", None)
+            accepts_expected_color = False
+            if expected_col:
+                import inspect as _inspect
+
+                try:
+                    _params = _inspect.signature(self.inspector.inspect).parameters
+                    accepts_expected_color = (
+                        "expected_color" in _params
+                        or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values())
+                    )
+                except (TypeError, ValueError):
+                    accepts_expected_color = False
+            if expected_col and accepts_expected_color:
+                def _inspect_with_color(img_bytes: bytes, _col: str = str(expected_col)) -> InspectionVerdict:
+                    return self.inspector.inspect(img_bytes, expected_color=_col)
+
+                inspect_fn = _inspect_with_color
+            else:
+                inspect_fn = self.inspector.inspect
+            verdict, inspect_jpeg = inspect_runner.hold_and_inspect(self._stop_event, inspect_fn)
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                return None, inspect_jpeg, None, judge_dropped
+            cand = getattr(inspect_runner, "_target_candidate", None)
+            self._save_inspect_image(inspect_runner, inspect_jpeg, verdict, cand, cycle, attempt, pass_tag=pass_tag)
+            if judge_dropped_override is None:
+                judge_dropped = bool(getattr(cand, "newly_appeared", False))
+            short_clock = self.demo_remaining_s() < self.short_clock_s
+            reason_lo = (verdict.defect_reason or "").lower()
+            cam2_unavail = (
+                verdict.source in ("cam2_unavailable", "camera")
+                or "corrupt jpeg" in reason_lo
+                or "empty jpeg" in reason_lo
+                or (
+                    not inspect_jpeg
+                    and ("inspector not available" in reason_lo or verdict.source in ("defect-unconfigured", "anomaly-error"))
+                )
+            )
+            with self._lock:
+                if cam2_unavail:
+                    # #221 #6: Transient cam2 RPC failure during hold_and_inspect -> SKIP & re-survey, NEVER REJECT!
+                    action = RouteAction(
+                        decision=RouteDecision.SKIP,
+                        prompt=None,
+                        reason=f"cam2_unavailable ({verdict.defect_reason or 'capture failed'}); skipping without reject",
+                        color=None,
+                    )
+                else:
+                    action = self.kit.decide_route(
+                        verdict,
+                        attempt=attempt,
+                        faces_seen=block_state,
+                        short_clock=short_clock,
+                        judge_dropped=judge_dropped,
+                    )
+                self._last_verdict = verdict.to_dict()
+                self._last_action = action.to_dict()
+                if inspect_jpeg:
+                    self._last_inspect_jpeg = inspect_jpeg
+            if cam2_unavail:
+                self._log_recovery("cam2_unavailable", verdict.defect_reason or "cam2 capture failed")
+                break
+            if action.decision == RouteDecision.SKIP and (action.reason or "").startswith("hover_no_block"):
+                self._log_recovery("hover_no_block", verdict.defect_reason or "no block centred")
+                break
+            if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
+                self._log_recovery("second_look", action.reason)
+                attempt += 1
+                continue
+            # R3: Record inspected block's projected base XY & colour on fallback_runner so Stage-2
+            # _acquire_hover_target matches the inspected block (even 76-107 mm off image centre!)
+            # and refuses neighbour swaps or colour mismatches.
+            rec_hover_fn = getattr(self.fallback_runner, "record_inspected_hover_target", None)
+            if callable(rec_hover_fn) and action.decision != RouteDecision.SKIP:
+                inspect_tcp = getattr(inspect_runner, "_last_inspect_tcp_pose", None)
+                if inspect_tcp is None:
+                    for _cand_runner in (inspect_runner, self.fallback_runner):
+                        _c = getattr(_cand_runner, "cell", None)
+                        _st_fn = getattr(_c, "state", None)
+                        if callable(_st_fn):
+                            try:
+                                _st = _st_fn()
+                                _tp = _st.get("tcp_pose") if isinstance(_st, dict) else None
+                                if isinstance(_tp, (list, tuple, np.ndarray)) and len(_tp) >= 7:
+                                    inspect_tcp = [float(v) for v in _tp]
+                                    break
+                            except Exception:  # noqa: BLE001
+                                pass
+                try:
+                    rec_hover_fn(verdict, inspect_jpeg, inspect_tcp)
+                except Exception:  # noqa: BLE001
+                    pass
+            break
+        return verdict, inspect_jpeg, action, judge_dropped
+
+    def _handle_stage2_failure(self, s2: StageResult) -> str:
+        """Handle a non-ok Stage-2 result; returns 'continue' (auto-recovered protective stop) or 'return'."""
+        if self.recorder is not None:
+            self.recorder.end_cycle(success=False)
+        with self._lock:
+            self.kit.clear_active_block()
+        if self._stop_event.is_set() or self._estop_latched.is_set():
+            self._ensure_stopped_state(f"Stopped ({s2.reason})")
+            return "return"
+        if s2.error_kind == "protective_stop":
+            if self._recover_protective_stop(s2.reason):
+                if self.auto_recover_protective_stop:
+                    return "continue"
+                self._set_state(
+                    Stage.STOPPED,
+                    "Recovered & homed after protective stop — click Start to resume",
+                    "",
+                    "",
+                )
+                return "return"
+        if s2.error_kind == "gripper_fault":
+            self._set_state(Stage.ERROR, f"Stage 2 gripper fault (moved to safe pose): {s2.reason}", "", "")
+            return "return"
+        self._set_state(Stage.ERROR, f"Stage 2 failed: {s2.reason}", "", "")
+        return "return"
+
     def _run_loop(self) -> None:
         try:
             if self.auto_home_on_start:
                 self._set_state(Stage.HOMING, "Homing before run...", "", "")
                 self._call_go_home(self.fallback_runner)
+                if self.stage1_mode == "learned":
+                    reopen_fn = getattr(self.fallback_runner, "reopen_wide_at_safe_pose", None)
+                    if callable(reopen_fn):
+                        r_ok, r_note = reopen_fn(self._stop_event, context="home")
+                        if not r_ok:
+                            self._set_state(Stage.ERROR, f"Refused wide reopen at home before run: {r_note}", "", "")
+                            return
 
+            self._learned_stage1_disabled_for_run = False
             consecutive_misses = 0
+            consecutive_hover_mismatches = 0
+            consecutive_cam2_unavail = 0
+            max_hover_mismatch_retries = max(self.max_grasp_retries, 3)
             empty_surveys = 0
-            flip_counts: dict[str, int] = {}
 
             for cycle in range(1, self.max_cycles + 1):
                 if self._stop_event.is_set() or self._estop_latched.is_set():
@@ -1831,6 +2389,7 @@ class KittingOrchestrator:
                     break
                 if (
                     self.stage1_mode == "learned"
+                    and not self._learned_stage1_disabled_for_run
                     and (cycle > 1 or not self.auto_home_on_start)
                     and getattr(self.runner, "policy_fn", True) is not None  # no policy: stage 1 refuses, don't move
                 ):
@@ -1841,6 +2400,13 @@ class KittingOrchestrator:
                         servo_stop()  # a skipped block leaves stage 1's hover servo running; go_home needs 'ready'
                     try:
                         self._call_go_home(self.fallback_runner)
+                        # #306 #1: After a post-box-shake cycle leaves jaws at 90.6 mm, reopen wide (138 mm) cleanly at home!
+                        reopen_fn = getattr(self.fallback_runner, "reopen_wide_at_safe_pose", None)
+                        if callable(reopen_fn):
+                            r_ok, r_note = reopen_fn(self._stop_event, context="home")
+                            if not r_ok:
+                                self._set_state(Stage.ERROR, f"Refused wide reopen at home before learned stage 1: {r_note}", "", "")
+                                return
                     except Exception as exc:
                         if self._stop_event.is_set() or self._estop_latched.is_set():
                             self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
@@ -1866,6 +2432,9 @@ class KittingOrchestrator:
                     clear_t()
 
                 needed = self.kit.needed_colors()
+                if self.hover_only and len(needed) > 1:
+                    shift = (cycle - 1) % len(needed)
+                    needed = needed[shift:] + needed[:shift]
                 target_color = needed[0] if needed else None
                 s1_prompt = stage1_prompt(target_color, color_conditioned=self.color_conditioned_stage1)
 
@@ -1891,6 +2460,29 @@ class KittingOrchestrator:
                             self._set_state(Stage.STOPPED, "Ended try: 2 consecutive surveys with no candidate.", "", "")
                             return
                         continue
+                    if s1.error_kind == "wall_clearance":
+                        consecutive_misses += 1
+                        self._log_recovery("wall_clearance", f"cycle {cycle} stage 1 miss #{consecutive_misses}: {s1.reason}")
+                        if not self._post_cycle_lift(active_runner, cycle, "post-wall_clearance lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state(f"Stopped ({s1.reason})")
+                            return
+                        if consecutive_misses > self.max_grasp_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_misses} consecutive failed picks ({s1.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        self._set_state(
+                            Stage.RECOVERING,
+                            f"Cycle {cycle}: {s1.reason} — re-surveying next cycle",
+                            "",
+                            "",
+                        )
+                        continue
                     if s1.error_kind == "protective_stop":
                         if self._recover_protective_stop(s1.reason):
                             if self.auto_recover_protective_stop:
@@ -1906,99 +2498,549 @@ class KittingOrchestrator:
                     return
                 empty_surveys = 0
 
-                # Inspection (with optional SECOND_LOOK for uncertain scarce blocks per §5.3)
-                attempt = 1
-                verdict: InspectionVerdict | None = None
-                inspect_jpeg: bytes | None = None
-                action: RouteAction | None = None
-                while attempt <= 2:
-                    self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting cam2 close-up (attempt {attempt})...")
-                    verdict, inspect_jpeg = active_runner.hold_and_inspect(self._stop_event, self.inspector.inspect)
-                    if self._stop_event.is_set():
-                        if self.recorder is not None:
-                            self.recorder.end_cycle(success=False)
-                        self._set_state(Stage.STOPPED, "Stopped during inspection", "", "")
-                        return
-                    cand = getattr(active_runner, "_target_candidate", None)
-                    self._save_inspect_image(active_runner, inspect_jpeg, verdict, cand, cycle, attempt)
-                    judge_dropped = bool(getattr(cand, "newly_appeared", False))
-                    color_key = verdict.normalized_color() or "unknown"
-                    short_clock = self.demo_remaining_s() < self.short_clock_s
-                    with self._lock:
-                        action = self.kit.decide(
-                            verdict,
-                            attempt=attempt,
-                            flip_count=flip_counts.get(color_key, 0),
-                            short_clock=short_clock,
-                            judge_dropped=judge_dropped,
-                        )
-                        self._last_verdict = verdict.to_dict()
-                        self._last_action = action.to_dict()
-                        if inspect_jpeg:
-                            self._last_inspect_jpeg = inspect_jpeg
-                    if action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
-                        self._log_recovery("second_look", action.reason)
-                        attempt += 1
-                        continue
-                    break
+                with self._lock:
+                    block_state = self.kit.begin_block()
 
-                assert verdict is not None and action is not None
+                # Pass 1 inspection (with optional SECOND_LOOK for uncertain scarce blocks per §5.3)
+                verdict, inspect_jpeg, action, judge_dropped = self._inspect_and_decide(
+                    active_runner, cycle, block_state, label="cam2 close-up"
+                )
+                if verdict is None or action is None:
+                    if self.recorder is not None:
+                        self.recorder.end_cycle(success=False)
+                    with self._lock:
+                        self.kit.clear_active_block()
+                    self._ensure_stopped_state("Stopped during inspection")
+                    return
+
                 if self.recorder is not None:
                     self.recorder.log_skill("approach_inspect", stage=1, start_s=s1_start, prompt=s1_prompt)
 
-                if action.decision == RouteDecision.SKIP:
+                if self.hover_only:
+                    hover_action = RouteAction(
+                        decision=RouteDecision.SKIP,
+                        reason="hover_only",
+                        prompt=None,
+                        color=verdict.normalized_color(),
+                    )
                     with self._lock:
+                        self._last_action = hover_action.to_dict()
                         ev = self.kit.record_outcome(
-                            verdict, action, grasp_ok=None, grasp_note="skipped", placed_ok=True,
+                            verdict,
+                            hover_action,
+                            grasp_ok=None,
+                            grasp_note="hover_only (stage 2 skipped)",
+                            placed_ok=True,
                             has_crop=bool(inspect_jpeg),
+                            faces_seen=sorted(block_state.faces_seen),
+                            flipped=False,
+                            flip_attempts=0,
                         )
+                        self.kit.clear_active_block()
                         if inspect_jpeg:
                             self._block_crops[ev.seq] = inspect_jpeg
                     if self.recorder is not None:
                         self.recorder.end_cycle(success=True)
-                    self._set_state(Stage.VERIFYING, f"Cycle {cycle}: skipped ({action.reason})", "")
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped during hover wrap-up")
+                        return
+                    self._set_state(
+                        Stage.VERIFYING,
+                        f"Cycle {cycle}/{self.max_cycles}: hover_only saved close-up (stage 2 skipped)",
+                        "",
+                    )
+                    if not self._post_cycle_lift(active_runner, cycle, "post-hover lift"):
+                        return
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped after post-hover lift")
+                        return
                     continue
 
-                # Stage 2: KIT / REJECT / FLIP
+                if action.decision == RouteDecision.SKIP:
+                    if (
+                        (action.reason or "").startswith("hover_no_block")
+                        and self.stage1_mode == "learned"
+                        and active_runner is self.runner
+                        and not self._learned_stage1_disabled_for_run
+                    ):
+                        # M4 (#367): Learned Stage 1 hovered over empty/uncentred area (no_block) -> switch to scripted Stage 1 for rest of run!
+                        self._learned_stage1_disabled_for_run = True
+                        self._log_recovery(
+                            "stage1_scripted_fallback",
+                            f"cycle {cycle}: learned Stage 1 disabled for rest of run after hover_no_block "
+                            f"({action.reason}); switching to scripted Stage 1",
+                        )
+                    with self._lock:
+                        ev = self.kit.record_outcome(
+                            verdict, action, grasp_ok=None, grasp_note="skipped", placed_ok=True,
+                            has_crop=bool(inspect_jpeg),
+                            faces_seen=sorted(block_state.faces_seen),
+                            flipped=False,
+                            flip_attempts=0,
+                        )
+                        self.kit.clear_active_block()
+                        if inspect_jpeg:
+                            self._block_crops[ev.seq] = inspect_jpeg
+                    if self.recorder is not None:
+                        self.recorder.end_cycle(success=True)
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped during skip wrap-up")
+                        return
+                    self._set_state(Stage.VERIFYING, f"Cycle {cycle}: skipped ({action.reason})", "")
+                    if not self._post_cycle_lift(active_runner, cycle, "post-skip lift"):
+                        return
+                    if self._stop_event.is_set() or self._estop_latched.is_set():
+                        self._ensure_stopped_state("Stopped after post-skip lift")
+                        return
+                    continue
+
+                if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
+                    block_state.record_clean_face(verdict.normalized_face())
+                    if block_state.initial_color is None:
+                        block_state.initial_color = verdict.normalized_color()
+
+                # PLAN.md §5.3 flip handling:
+                #   - flip_mode == "rim" (default): pure-vertical rim ledge flip back into source bin -> end cycle
+                #     cleanly and re-survey bin next cycle (no staging-pad re-inspect).
+                #   - flip_mode == "tilt" (opt-in): staging-pad tilt-release + post-flip staging re-inspect loop.
+                on_staging = False
+                flip_aborted_cycle = False
+                flip_completed_cycle = False
+                while action.decision == RouteDecision.FLIP:
+                    assert action.prompt is not None
+                    s2_flip_start = self.recorder.mark_skill_start() if self.recorder else 0.0
+                    s2_flip = self._run_stage2_with_fallback(
+                        action.prompt,
+                        RouteDecision.FLIP,
+                        cycle,
+                        expected_color=verdict.normalized_color(),
+                        from_staging=on_staging,
+                    )
+                    if not s2_flip.ok:
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            self._ensure_stopped_state(f"Stopped ({s2_flip.reason})")
+                            return
+                        if s2_flip.error_kind in (RECOVERABLE_STAGE2_ERRORS | {"dropped_before_flip"}):
+                            is_hover_mismatch = s2_flip.error_kind in ("hover_target_mismatch", "inspected_target_unpickable")
+                            is_cam2_unavail = s2_flip.error_kind == "cam2_unavailable"
+                            if (
+                                is_hover_mismatch
+                                and self.stage1_mode == "learned"
+                                and active_runner is self.runner
+                                and not self._learned_stage1_disabled_for_run
+                            ):
+                                # #306 #5 + #307: Per-RUN scripted Stage 1 fallback after first learned hover mismatch/unpickable!
+                                self._learned_stage1_disabled_for_run = True
+                                self._log_recovery(
+                                    "stage1_scripted_fallback",
+                                    f"cycle {cycle}: learned Stage 1 disabled for rest of run after flip {s2_flip.error_kind} "
+                                    f"({s2_flip.reason}); switching to scripted Stage 1",
+                                )
+                            rec_action = (
+                                RouteAction(
+                                    decision=RouteDecision.SKIP,
+                                    prompt=None,
+                                    reason=f"cam2_unavailable during flip hover acquire ({s2_flip.reason})",
+                                    color=action.color,
+                                )
+                                if is_cam2_unavail
+                                else action
+                            )
+                            with self._lock:
+                                ev = self.kit.record_outcome(
+                                    verdict,
+                                    rec_action,
+                                    grasp_ok=(None if (is_hover_mismatch or is_cam2_unavail) else False),
+                                    grasp_note=s2_flip.reason,
+                                    placed_ok=bool(is_cam2_unavail),
+                                    note=f"flip aborted ({s2_flip.error_kind}); re-surveying",
+                                    has_crop=bool(inspect_jpeg),
+                                    faces_seen=sorted(block_state.faces_seen),
+                                    flipped=(block_state.flip_attempts > 0),
+                                    flip_attempts=block_state.flip_attempts,
+                                )
+                                self.kit.clear_active_block()
+                                if inspect_jpeg:
+                                    self._block_crops[ev.seq] = inspect_jpeg
+                            if self.recorder is not None:
+                                self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
+                                self.recorder.end_cycle(success=False)
+                            if is_hover_mismatch:
+                                consecutive_hover_mismatches += 1
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip hover mismatch #{consecutive_hover_mismatches}: {s2_flip.reason}",
+                                )
+                            elif is_cam2_unavail:
+                                consecutive_cam2_unavail += 1
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip cam2_unavailable #{consecutive_cam2_unavail}: {s2_flip.reason}",
+                                )
+                            else:
+                                consecutive_misses += 1
+                                consecutive_hover_mismatches = 0
+                                consecutive_cam2_unavail = 0
+                                self._log_recovery(
+                                    s2_flip.error_kind,
+                                    f"cycle {cycle} flip miss #{consecutive_misses}: {s2_flip.reason}",
+                                )
+                            if not self._post_cycle_lift(active_runner, cycle, f"post-{s2_flip.error_kind} lift"):
+                                return
+                            if self._stop_event.is_set() or self._estop_latched.is_set():
+                                self._ensure_stopped_state(f"Stopped after {s2_flip.error_kind}")
+                                return
+                            if is_hover_mismatch and consecutive_hover_mismatches > max_hover_mismatch_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_hover_mismatches} consecutive hover target mismatches ({s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            if is_cam2_unavail and consecutive_cam2_unavail > max_hover_mismatch_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_cam2_unavail} consecutive cam2_unavailable hover acquires ({s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            if not is_hover_mismatch and not is_cam2_unavail and consecutive_misses > self.max_grasp_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_misses} consecutive failed picks ({s2_flip.error_kind}: {s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            self._set_state(
+                                Stage.RECOVERING,
+                                f"Cycle {cycle}: flip {s2_flip.error_kind} ({s2_flip.reason}) — re-surveying next cycle",
+                                "",
+                                "",
+                            )
+                            flip_aborted_cycle = True
+                            break
+                        outcome_ctrl = self._handle_stage2_failure(s2_flip)
+                        if outcome_ctrl == "continue":
+                            flip_aborted_cycle = True
+                            break
+                        return
+
+                    self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking flip grasp & release...")
+                    if s2_flip.verified_by_camera:
+                        flip_grasp_ok = True
+                        flip_grasp_note = f"verified by cam2 ({s2_flip.reason})"
+                    else:
+                        flip_grasp_ok, flip_grasp_note = self._check_stage2_grasp_width(
+                            s2_flip.min_gripper_width_m, verdict.normalized_color()
+                        )
+                    flip_reopened_ok = self._is_stage2_reopened_ok(
+                        s2_flip.last_gripper_width_m, verdict.normalized_color()
+                    )
+                    flip_placed_ok = bool(flip_grasp_ok and flip_reopened_ok)
+                    if flip_grasp_ok and not flip_reopened_ok:
+                        flip_grasp_note = (
+                            f"{flip_grasp_note}; gripper did not reopen ({s2_flip.last_gripper_width_m * 1000:.1f} mm)"
+                        )
+                    if self.recorder is not None:
+                        self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
+
+                    if not flip_placed_ok:
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=flip_grasp_ok,
+                                grasp_note=flip_grasp_note,
+                                placed_ok=False,
+                                note="flip grasp/release check failed",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        if not flip_grasp_ok:
+                            consecutive_misses += 1
+                            self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {flip_grasp_note}")
+                            if consecutive_misses > self.max_grasp_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_misses} consecutive missed grasps ({flip_grasp_note})",
+                                    "",
+                                    "",
+                                )
+                                return
+                        flip_aborted_cycle = True
+                        break
+
+                    block_state.flip_attempts += 1
+                    block_state.picked = True
+                    consecutive_misses = 0
+                    consecutive_hover_mismatches = 0
+                    consecutive_cam2_unavail = 0
+
+                    if self.flip_mode == "rim":
+                        # Rim ledge flip drops the flipped block back into the source bin: record flip outcome
+                        # (which increments kit.flipped += 1), end cycle cleanly, and re-survey bin next cycle!
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=flip_grasp_ok,
+                                grasp_note=flip_grasp_note,
+                                placed_ok=True,
+                                note=f"rim ledge flipped ({self.rim_wall} wall); re-surveying bin",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=True,
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=True)
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped during rim-flip wrap-up")
+                            return
+                        self._set_state(
+                            Stage.VERIFYING,
+                            f"Cycle {cycle}: flipped block over source bin rim ({self.rim_wall}); re-surveying next cycle",
+                            "",
+                        )
+                        flip_completed_cycle = True
+                        break
+
+                    on_staging = True
+                    with self._lock:
+                        self.kit.flipped += 1
+
+                    # Position cam2 at exact post-flip inspection hover over platform top plane (z = pad_top_z)
+                    # and re-survey/re-centre on the tumbled block before re-inspection (PLAN.md §5.3).
+                    prep_fn = getattr(self.fallback_runner, "prepare_post_flip_inspection", None)
+                    if callable(prep_fn):
+                        try:
+                            prep_fn(self._stop_event, expected_color=verdict.normalized_color())
+                        except Exception as exc:
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            if self._stop_event.is_set() or self._estop_latched.is_set():
+                                self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            else:
+                                self.emergency_stop()
+                                self._set_state(Stage.ERROR, f"Post-flip hover failed: {exc}", "", "")
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            return
+
+                    # Re-inspect opposite face at staging_above using hold_and_inspect() (saves post-flip close-up too)
+                    verdict, inspect_jpeg, action, _ = self._inspect_and_decide(
+                        self.fallback_runner,
+                        cycle,
+                        block_state,
+                        label=f"post-flip #{block_state.flip_attempts} at staging_above",
+                        pass_tag=f"flip{block_state.flip_attempts}",
+                        judge_dropped_override=judge_dropped,
+                    )
+                    if verdict is None or action is None:
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        with self._lock:
+                            self.kit.clear_active_block()
+                        self._ensure_stopped_state("Stopped during post-flip inspection")
+                        return
+                    if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
+                        block_state.record_clean_face(verdict.normalized_face())
+                    if action.decision == RouteDecision.SKIP:
+                        # L2: Ensure post-flip RouteDecision.SKIP records outcome, ends cycle, and lifts cleanly!
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=None,
+                                grasp_note="post-flip skipped",
+                                placed_ok=True,
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=True)
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped during post-flip skip wrap-up")
+                            return
+                        self._set_state(Stage.VERIFYING, f"Cycle {cycle}: post-flip skipped ({action.reason})", "")
+                        if not self._post_cycle_lift(self.fallback_runner, cycle, "post-flip skip lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state("Stopped after post-flip skip lift")
+                            return
+                        flip_aborted_cycle = True
+                        break
+
+                if flip_aborted_cycle or flip_completed_cycle:
+                    continue
+
+                # Stage 2: KIT / REJECT (either directly from source on immediate defect, or from staging pad post-flip)
                 assert action.prompt is not None
                 s2_start = self.recorder.mark_skill_start() if self.recorder else 0.0
                 s2 = self._run_stage2_with_fallback(
-                    action.prompt, action.decision, cycle, expected_color=verdict.normalized_color()
+                    action.prompt,
+                    action.decision,
+                    cycle,
+                    expected_color=verdict.normalized_color(),
+                    from_staging=on_staging,
                 )
-                if not s2.ok:
-                    if self.recorder is not None:
-                        self.recorder.end_cycle(success=False)
+                if not s2.ok or s2.error_kind == "block_stuck_on_tip":
                     if self._stop_event.is_set() or self._estop_latched.is_set():
-                        self._set_state(Stage.STOPPED, f"Stopped ({s2.reason})", "", "")
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        with self._lock:
+                            self.kit.clear_active_block()
+                        self._ensure_stopped_state(f"Stopped ({s2.reason})")
                         return
-                    if s2.error_kind == "protective_stop":
-                        if self._recover_protective_stop(s2.reason):
-                            if self.auto_recover_protective_stop:
-                                continue
+                    if s2.error_kind in RECOVERABLE_STAGE2_ERRORS:
+                        is_hover_mismatch = s2.error_kind in ("hover_target_mismatch", "inspected_target_unpickable")
+                        is_cam2_unavail = s2.error_kind == "cam2_unavailable"
+                        if (
+                            is_hover_mismatch
+                            and self.stage1_mode == "learned"
+                            and active_runner is self.runner
+                            and not self._learned_stage1_disabled_for_run
+                        ):
+                            # #306 #5 + #307: Per-RUN scripted Stage 1 fallback after first learned hover mismatch/unpickable!
+                            self._learned_stage1_disabled_for_run = True
+                            self._log_recovery(
+                                "stage1_scripted_fallback",
+                                f"cycle {cycle}: learned Stage 1 disabled for rest of run after {s2.error_kind} "
+                                f"({s2.reason}); switching to scripted Stage 1",
+                            )
+                        rec_action = (
+                            RouteAction(
+                                decision=RouteDecision.SKIP,
+                                prompt=None,
+                                reason=f"cam2_unavailable during hover acquire ({s2.reason})",
+                                color=action.color,
+                            )
+                            if is_cam2_unavail
+                            else action
+                        )
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                rec_action,
+                                grasp_ok=(None if (is_hover_mismatch or is_cam2_unavail) else False),
+                                grasp_note=s2.reason,
+                                placed_ok=bool(is_cam2_unavail),
+                                note=f"stage 2 recoverable failure ({s2.error_kind}); re-surveying",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
+                            self.recorder.end_cycle(success=False)
+                        if is_hover_mismatch:
+                            consecutive_hover_mismatches += 1
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} hover mismatch #{consecutive_hover_mismatches}: {s2.reason}",
+                            )
+                        elif is_cam2_unavail:
+                            consecutive_cam2_unavail += 1
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} cam2_unavailable #{consecutive_cam2_unavail}: {s2.reason}",
+                            )
+                        else:
+                            consecutive_misses += 1
+                            consecutive_hover_mismatches = 0
+                            consecutive_cam2_unavail = 0
+                            self._log_recovery(
+                                s2.error_kind,
+                                f"cycle {cycle} miss #{consecutive_misses}: {s2.reason}",
+                            )
+                        if not self._post_cycle_lift(active_runner, cycle, f"post-{s2.error_kind} lift"):
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            self._ensure_stopped_state(f"Stopped after {s2.error_kind}")
+                            return
+                        if is_hover_mismatch and consecutive_hover_mismatches > max_hover_mismatch_retries:
                             self._set_state(
-                                Stage.STOPPED,
-                                "Recovered & homed after protective stop — click Start to resume",
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_hover_mismatches} consecutive hover target mismatches ({s2.reason})",
                                 "",
                                 "",
                             )
                             return
-                    if s2.error_kind == "gripper_fault":
-                        self._set_state(Stage.ERROR, f"Stage 2 gripper fault (moved to safe pose): {s2.reason}", "", "")
-                        return
-                    self._set_state(Stage.ERROR, f"Stage 2 failed: {s2.reason}", "", "")
+                        if is_cam2_unavail and consecutive_cam2_unavail > max_hover_mismatch_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_cam2_unavail} consecutive cam2_unavailable hover acquires ({s2.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        if not is_hover_mismatch and not is_cam2_unavail and consecutive_misses > self.max_grasp_retries:
+                            self._set_state(
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_misses} consecutive failed picks ({s2.error_kind}: {s2.reason})",
+                                "",
+                                "",
+                            )
+                            return
+                        self._set_state(
+                            Stage.RECOVERING,
+                            f"Cycle {cycle}: {s2.error_kind} ({s2.reason}) — re-surveying next cycle",
+                            "",
+                            "",
+                        )
+                        continue
+                    outcome_ctrl = self._handle_stage2_failure(s2)
+                    if outcome_ctrl == "continue":
+                        continue
                     return
 
                 self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking grasp & gripper release...")
-                grasp_ok, grasp_note = check_grasp_width(s2.min_gripper_width_m)
-                reopened_ok = s2.last_gripper_width_m is None or s2.last_gripper_width_m >= 0.08
+                if s2.verified_by_camera:
+                    grasp_ok = True
+                    grasp_note = f"verified by cam2 ({s2.reason})"
+                else:
+                    grasp_ok, grasp_note = self._check_stage2_grasp_width(
+                        s2.min_gripper_width_m, verdict.normalized_color()
+                    )
+                reopened_ok = self._is_stage2_reopened_ok(
+                    s2.last_gripper_width_m, verdict.normalized_color()
+                )
                 placed_ok = bool(grasp_ok and reopened_ok)
                 if grasp_ok and not reopened_ok:
                     grasp_note = f"{grasp_note}; gripper did not reopen ({s2.last_gripper_width_m * 1000:.1f} mm)"
-                if action.decision == RouteDecision.FLIP:
-                    color_key = verdict.normalized_color() or "unknown"
-                    flip_counts[color_key] = flip_counts.get(color_key, 0) + 1
-                else:
-                    flip_counts.clear()
 
                 with self._lock:
                     ev = self.kit.record_outcome(
@@ -2009,13 +3051,16 @@ class KittingOrchestrator:
                         placed_ok=placed_ok,
                         note="" if placed_ok else "not counted as placed (grasp/release check failed)",
                         has_crop=bool(inspect_jpeg),
+                        faces_seen=sorted(block_state.faces_seen),
+                        flipped=(block_state.flip_attempts > 0),
+                        flip_attempts=block_state.flip_attempts,
                     )
+                    self.kit.clear_active_block()
                     if inspect_jpeg:
                         self._block_crops[ev.seq] = inspect_jpeg
 
                 if self.recorder is not None:
-                    skill_name = "flip" if action.decision == RouteDecision.FLIP else "pick_place"
-                    self.recorder.log_skill(skill_name, stage=2, start_s=s2_start, prompt=action.prompt)
+                    self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
                     self.recorder.end_cycle(success=grasp_ok)
 
                 if not grasp_ok:
@@ -2031,8 +3076,11 @@ class KittingOrchestrator:
                         return
                 else:
                     consecutive_misses = 0
+                    consecutive_hover_mismatches = 0
+                    consecutive_cam2_unavail = 0
 
             with self._lock:
+                self.kit.clear_active_block()
                 if self.kit.is_complete():
                     self.kit.mark_try_succeeded()
                     self._stage = Stage.COMPLETE
@@ -2041,12 +3089,20 @@ class KittingOrchestrator:
                         f"KIT COMPLETE ({self.kit.placed_total()}/{self.kit.instruction.total})! "
                         f"Rejected {self.kit.rejected}, skipped {self.kit.skipped}, recoveries {self._recoveries}."
                     )
+                elif self.hover_only:
+                    self._stage = Stage.STOPPED
+                    self._active_prompt = ""
+                    self._status_message = (
+                        f"Hover-only capture complete ({self.max_cycles} cycles; stage 2 skipped)."
+                    )
                 else:
                     self._stage = Stage.STOPPED
                     self._active_prompt = ""
                     self._status_message = f"Reached cycle limit ({self.max_cycles}) before completing kit."
         except Exception as exc:
             self.emergency_stop()
+            with self._lock:
+                self.kit.clear_active_block()
             self._set_state(Stage.ERROR, f"Unhandled orchestrator error: {exc}", "", "")
 
     def wait(self, timeout: float | None = None) -> None:
@@ -2105,6 +3161,9 @@ class KittingOrchestrator:
                 "stage": self._stage.value,
                 "stage1_mode": self.stage1_mode,
                 "stage2_mode": self.stage2_mode,
+                "flip_mode": self.flip_mode,
+                "rim_wall": self.rim_wall,
+                "hover_only": self.hover_only,
                 "active_stage_source": self._active_stage_source,
                 "color_conditioned_stage1": self.color_conditioned_stage1,
                 "running": self.is_running(),
