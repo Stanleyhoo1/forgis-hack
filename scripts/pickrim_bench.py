@@ -5,7 +5,8 @@
     FORGIS_REPO=~/forgis-hack python scripts/pickrim_bench.py --mode pickrim --colour blue --rim-wall east --auto \
         --air-margin 0.010
 
-pickrim: survey (#34 run_stage1) -> hover -> measure the block from the close-up (corners deprojected) -> grip across
+pickrim: our own survey from a bin-wide photo (touching blocks split apart by block size; pickable = a grip whose
+fingertips clear the walls AND the neighbours) -> hover -> measure the block from the close-up (corners deprojected) -> grip across
 its short side (or its long side; --grip auto tries short first, long on the retry), the claw up to 30 deg off the block
 when the exact angle clips a wall (pre-open widened; closing squares it up) -> close 20 mm INSIDE the block's width at
 40 N (our soft pink tips absorb a 7 mm close-stop and hold nothing) -> cam2 checks it is held (blob area + patch NCC
@@ -559,39 +560,213 @@ def find_colour_block(bgr, colour: str):
         mod.colour_masks = orig
 
 
-def block_at_hover(cell, runner, colour: str, hit) -> tuple[np.ndarray, list[float], float]:
-    """From the hover close-up (cam2 centred over the target): the block's min-area-rect corners deprojected onto the
-    block-top plane. Returns its centre (base xy) and the tool_x angles that close ACROSS its short side (both
-    directions; a near-square WTN 4 also gets the two 90-degree turns)."""
+def block_at_hover(cell, runner, colour: str, hit) -> dict:
+    """From the hover close-up: the <colour> block nearest the target, touching neighbours split off (find_block
+    alone drops a blob of two touching blocks and took a block 74 mm away, live 02:4x)."""
     import cv2
     st = cell.state()
-    img = cv2.imdecode(np.frombuffer(cell.image("cam2"), np.uint8), cv2.IMREAD_COLOR)
-    b = find_colour_block(img, colour)
+    jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(OUT / f"hover_{time.strftime('%H%M%S')}.jpg"), img)
-    if b is None:
-        raise RuntimeError(f"no {colour} block near the middle of the hover photo")
-    h, w = img.shape[:2]
-    top_z = float(runner.floor.z_at(float(hit[0]), float(hit[1]))) + 0.005
-    corners = [runner.calib.pixel_to_plane_base(float(u), float(v), w, h, st["tcp_pose"], plane_z_m=top_z)
-               for u, v in cv2.boxPoints(b.rect)]
-    if any(c is None for c in corners):
-        raise RuntimeError("could not deproject the block's corners")
-    c = np.array([np.asarray(p, float)[:2] for p in corners])
-    centre = c.mean(axis=0)
+    (OUT / f"hover_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
+    parts = colour_parts(jpeg, runner, st["tcp_pose"], colour, min_px=3000, pts_step=4, max_px=150000)
+    if not parts:
+        raise RuntimeError(f"no {colour} block in the hover photo")
+    p = min(parts, key=lambda q: math.dist(q["c"], hit[:2]))
+    off = math.dist(p["c"], hit[:2])
+    print(f"   block {colour}: {p['long']:.0f} x {p['short']:.0f} mm, centre ({p['c'][0]:.4f}, {p['c'][1]:.4f}), "
+          f"{off * 1000:.0f} mm from the target; long axis at {math.degrees(p['long_yaw']):.0f} deg"
+          f"{' (split from a touching block)' if p['split'] else ''}")
+    if off > 0.025:
+        raise RuntimeError(f"the nearest {colour} block in the close-up is {off * 1000:.0f} mm from the target")
+    if not p["single"]:
+        raise RuntimeError("the block under the camera isn't one block's size (lying on another?)")
+    return p
+
+
+SINGLE_MAX_MM = (75.0, 58.0)  # a blob longer/wider than this is several blocks touching: split it
+
+
+def _rect_on_plane(runner, rect, w, h, tcp_pose, top_z):
+    import cv2
+    cs = [runner.calib.pixel_to_plane_base(float(u), float(v), w, h, tcp_pose, plane_z_m=top_z)
+          for u, v in cv2.boxPoints(rect)]
+    if any(c is None for c in cs):
+        return None
+    c = np.array([np.asarray(p, float)[:2] for p in cs])
     sides = [c[(i + 1) % 4] - c[i] for i in range(4)]
     lens = [float(np.linalg.norm(v)) for v in sides]
-    long_v = sides[int(np.argmax(lens))]
-    across = math.atan2(long_v[1], long_v[0]) + math.pi / 2
-    square = max(lens) < 1.15 * min(lens)
-    off = float(np.linalg.norm(centre - np.asarray(hit[:2], float)))
-    print(f"   block {b.color}: {max(lens) * 1000:.0f} x {min(lens) * 1000:.0f} mm, centre "
-          f"({centre[0]:.4f}, {centre[1]:.4f}), {off * 1000:.0f} mm from the stage-1 target; long axis at "
-          f"{math.degrees(math.atan2(long_v[1], long_v[0])):.0f} deg{' (square-ish: 4 turns)' if square else ''}")
-    if off > 0.02:
-        raise RuntimeError(f"hover block is {off * 1000:.0f} mm from the stage-1 target: not sure it's the same block")
-    turns = (0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi)
-    return centre, [across + t for t in turns], max(lens) * 1000.0
+    lv = sides[int(np.argmax(lens))]
+    return c.mean(axis=0), max(lens) * 1000.0, min(lens) * 1000.0, math.atan2(lv[1], lv[0])
+
+
+def _part_info(runner, mask, w, h, tcp_pose):
+    import cv2
+    cnts = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    if not cnts:
+        return None
+    rect = cv2.minAreaRect(max(cnts, key=cv2.contourArea))
+    g = runner.calib.pixel_to_plane_base(float(rect[0][0]), float(rect[0][1]), w, h, tcp_pose, floor=runner.floor,
+                                         z_offset_m=runner.h_c_m)
+    if g is None:
+        return None
+    return _rect_on_plane(runner, rect, w, h, tcp_pose, float(runner.floor.z_at(float(g[0]), float(g[1]))) + 0.005)
+
+
+def _split(mask):
+    """Blocks touching: erode until the blob falls apart into >= 2 big pieces, then hand every pixel back to its
+    nearest piece. Blocks lying ON each other don't fall apart: the blob stays whole (too big = nudge it)."""
+    import cv2
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    m, total = mask.copy(), int(mask.sum())
+    for _ in range(30):
+        m = cv2.erode(m, k)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+        if n <= 1:
+            break
+        big = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= 0.06 * total]
+        if len(big) >= 2:
+            d = np.stack([cv2.distanceTransform((lab != i).astype(np.uint8), cv2.DIST_L2, 3) for i in big])
+            owner = np.argmin(d, axis=0)
+            return [((owner == j) & (mask > 0)).astype(np.uint8) for j in range(len(big))]
+    return [mask]
+
+
+def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, pts_step: int = 3,
+                 max_px: int = 15000) -> list[dict]:
+    """Every <colour> block in a photo, blocks that touch split apart by block size. Each part: centre (base xy, on
+    the block-top plane), long/short side (mm), long axis yaw, its floor points, single (one block's size)."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    mm = _main_defect().colour_masks(img)
+    m = ((mm[colour] & ~mm["blue"]) if colour == "black" else mm[colour]).astype(np.uint8) * gripper_free_mask(h, w)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_CLOSE, k5), cv2.MORPH_OPEN, k5)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    parts = []
+    for i in range(1, n):
+        if not min_px <= st[i, cv2.CC_STAT_AREA] <= max_px:
+            continue
+        comp = (lab == i).astype(np.uint8)
+        info = _part_info(runner, comp, w, h, tcp_pose)
+        if info is None:
+            continue
+        pieces = _split(comp) if (info[1] > SINGLE_MAX_MM[0] or info[2] > SINGLE_MAX_MM[1]) else [comp]
+        for pc in pieces:
+            if pc.sum() < 0.5 * min_px:
+                continue
+            inf = info if len(pieces) == 1 else _part_info(runner, pc, w, h, tcp_pose)
+            if inf is None:
+                continue
+            vs, us = np.nonzero(pc)
+            parts.append({"c": inf[0], "long": inf[1], "short": inf[2], "long_yaw": inf[3],
+                          "single": 40.0 <= inf[1] <= 80.0 and 30.0 <= inf[2] <= 62.0, "split": len(pieces) > 1,
+                          "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
+    return parts
+
+
+def others_than(own_pts, r: float = 0.008) -> np.ndarray:
+    """BIN_POINTS (every block's floor pixels) without the ones of this block."""
+    if len(BIN_POINTS) == 0 or own_pts is None or len(own_pts) == 0:
+        return BIN_POINTS
+    o = np.asarray(own_pts)[::3]
+    d = np.min(np.hypot(BIN_POINTS[:, None, 0] - o[None, :, 0], BIN_POINTS[:, None, 1] - o[None, :, 1]), axis=1)
+    return BIN_POINTS[d > r]
+
+
+def fingers_clear(x: float, y: float, th: float, open_mm: float, obstacles) -> bool:
+    """The two open fingertips' footprints (each ~11 mm along the closing axis beyond the opening, 20 mm pink depth
+    across, +3 mm) hold no other block: the fingers come down to 2.5 mm over the floor, below a neighbour's top."""
+    if obstacles is None or len(obstacles) == 0:
+        return True
+    u = np.array([math.cos(th), math.sin(th)])
+    v = np.array([-math.sin(th), math.cos(th)])
+    rel = np.asarray(obstacles) - np.array([x, y])
+    a, b = rel @ u, rel @ v
+    for sgn in (1.0, -1.0):
+        ac = sgn * (open_mm / 2000.0 + 0.0035)
+        if int(((np.abs(a - ac) <= 0.0085) & (np.abs(b) <= 0.013)).sum()) >= 3:
+            return False
+    return True
+
+
+def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstacles, verbose: bool = False):
+    """The grip for this block: short side first (live: it held every time), then the long side; each up to
+    ALIGN_MAX_DEG off with the pre-open widened; walls (runner's check) and neighbours (finger footprints) clear.
+    (side, grip width mm, aligning_grasp tuple) or None."""
+    x, y = float(part["c"][0]), float(part["c"][1])
+    short_w = runner.grasp_width_mm_for_color(colour)
+    long_nom = BLOCK_LONG_MM.get(colour, 60.0)
+    across = part["long_yaw"] + math.pi / 2
+    square = part["long"] < 1.15 * part["short"]
+    yaws = [across + t for t in ((0.0, math.pi, math.pi / 2, -math.pi / 2) if square else (0.0, math.pi))]
+    long_mm = min(max(part["long"], long_nom), long_nom + 8.0)
+    options = []
+    if GRIP in ("short", "auto"):
+        options.append(("short", short_w, yaws, {}))
+    if GRIP in ("long", "auto") and long_nom > short_w + 5:
+        options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
+                        {"grip_mm": long_nom, "other_mm": short_w}))
+    best = None
+    for name, w_mm, bases, kw in options:
+        gz = runner.safe_grasp_z_m(x, y, width_mm=w_mm) - GRASP_LOWER_M
+        b = aligning_grasp(runner, x, y, gz, bases, long_mm, colour, w3, yaw, obstacles=obstacles, **kw)
+        if verbose:
+            print(f"   {name} grip (across {w_mm:.1f} mm): "
+                  + (f"claw {b[5]:+d} deg off, pre-open {b[4]:.0f} mm" if b else "no angle clears the walls/neighbours"))
+        if b is not None and (best is None or b[0] < best[2][0]):
+            best = (name, w_mm, b)
+    return best
+
+
+def survey2(cell, runner, colour: str, ref_jpeg: bytes):
+    """Our own survey from the bin-wide photo (check_pose): every <colour> block, touching ones split apart; pickable =
+    one block's size and a grip whose fingers clear the walls and the neighbours. (the best part or None, all parts)."""
+    pose, qv = check_pose()
+    parts = colour_parts(ref_jpeg, runner, [*pose, *qv], colour, min_px=300, pts_step=3)
+    st = cell.state()
+    R = rot(st["tcp_pose"][3:7])
+    yaw, w3 = math.atan2(R[1, 0], R[0, 0]), float(st["position"][5])
+    sb = runner.floor.source_bin
+    cands = []
+    for p in parts:
+        x, y = float(p["c"][0]), float(p["c"][1])
+        if not (sb.x_min < x < sb.x_max and sb.y_min < y < sb.y_max):
+            p["why"] = "outside"
+            continue
+        tag = f"({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
+        if not p["single"]:
+            p["why"] = "merged"
+            print(f"   {colour} {tag}: not one block's size (lying on/in another?)")
+            continue
+        ev = evaluate_part(runner, p, colour, w3, yaw, others_than(p["pts"]))
+        if ev is None:
+            p["why"] = "blocked"
+            print(f"   {colour} {tag}: no grip clears the walls and neighbours")
+            continue
+        p["why"] = ""
+        cands.append((ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
+        print(f"   {colour} {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)")
+    if not cands:
+        return None, parts
+    cands.sort(key=lambda c: (c[0], c[1]))
+    return cands[0][2], parts
+
+
+def hover_over(cell, runner, stop, xy, colour: str) -> None:
+    """cam2 straight over the block at the inspection height (source_above's orientation), gripper pre-opened."""
+    from forgis import fk
+    T = fk.fk(np.radians(json.loads((WT / "config" / "poses.json").read_text())["source_above"]["joints_deg"]))
+    qs = quat_from_R(T[:3, :3])
+    cam = T[:3, :3] @ runner.calib.tcp_T_camera[:3, 3]
+    x, y = float(xy[0]), float(xy[1])
+    fz = float(runner.floor.z_at(x, y))
+    pre = runner.preopen_actual_mm(colour)
+    runner._command_gripper_mm(pre, stop_event=stop)
+    move_l(runner, [x - float(cam[0]), y - float(cam[1]), fz + runner.inspect_height_m], qs, stop, check_walls=True,
+           opening_mm=pre, label="hover")
+    time.sleep(0.5)
+    runner._target_xyz = [x, y, fz]
 
 
 ALIGN_MAX_DEG = 30  # jaws this far off a flat block's short axis still turn it square onto that side (< 45)
@@ -603,7 +778,8 @@ def _wrap(a: float) -> float:
 
 
 def aligning_grasp(runner, x: float, y: float, grasp_z: float, bases: list[float], long_mm: float, colour: str,
-                   w3_now: float, yaw_now: float, grip_mm: float | None = None, other_mm: float | None = None):
+                   w3_now: float, yaw_now: float, grip_mm: float | None = None, other_mm: float | None = None,
+                   obstacles=None):
     """Closing directions from the block's short axis out to +-ALIGN_MAX_DEG (each base: the short axis, both ways
     round; 4 for a square block). The pre-open is widened to the block's width along that direction (+ the usual
     margin) so the jaws clear its corners; closing then turns the block square onto its short side. Returns the
@@ -623,6 +799,8 @@ def aligning_grasp(runner, x: float, y: float, grasp_z: float, bases: list[float
             th = base + a
             q = vertical_quat_tool_x(th)
             ok, _ = runner.check_bin_wall_clearance(x, y, grasp_z, opening_mm=open_mm, quat=q, color=colour)
+            if ok and obstacles is not None:
+                ok = fingers_clear(x, y, th, open_mm, obstacles)
             w3_dist = abs(w3_now - _wrap(th - yaw_now) - home_w3)
             if ok and w3_dist <= math.radians(170):
                 cand = (abs(a_deg), w3_dist, th, q, open_mm, a_deg)
@@ -844,8 +1022,18 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     h, w = img.shape[:2]
     m = _main_defect().colour_masks(img)
-    blk = (m["blue"] | m["black"] | m["beige"]).astype(np.uint8) * gripper_free_mask(h, w)
-    blk = cv2.morphologyEx(blk, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    keep = gripper_free_mask(h, w)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    blk = np.zeros((h, w), np.uint8)
+    for col in ("blue", "black", "beige"):
+        mc = ((m[col] & ~m["blue"]) if col == "black" else m[col]).astype(np.uint8) * keep
+        mc = cv2.morphologyEx(mc, cv2.MORPH_OPEN, k5)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(mc)
+        for i in range(1, n):
+            # block-sized only: the bin's shaded walls pass the black mask as huge regions (seen 02:39), and the
+            # far wall's shade leaves blue speckle; a block is ~1.5-3k px from check_pose, touching ones <~15k
+            if 250 <= st[i, cv2.CC_STAT_AREA] <= 15000:
+                blk[lab == i] = 1
     vs, us = np.nonzero(blk[::4, ::4])
     pts = []
     for u, v in zip(us * 4, vs * 4):
@@ -901,7 +1089,7 @@ PRESS_M = 0.0015      # pressed this much further after contact
 MAX_PRESS_N = 20.0
 
 
-def plan_nudge(runner, blobs: list[dict], picked_none=True):
+def plan_nudge(runner, blobs: list[dict], prefer=None):
     """For each blob: a free destination in the middle, the press point on the blob (from its centroid toward the
     destination until the CLOSED claw clears the walls, narrow side leading), the drag vector. The shortest drag wins.
     Returns (blob, press_xy, theta, end_xy, dest) or None."""
@@ -937,8 +1125,9 @@ def plan_nudge(runner, blobs: list[dict], picked_none=True):
         z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
         if not runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0, quat=q)[0]:
             continue
-        if best is None or dist < best[0]:
-            best = (dist, b, press, th, end, dest)
+        key = math.dist(b["c"], prefer) if prefer is not None else dist  # keep at the block nudged last
+        if best is None or key < best[0]:
+            best = (key, b, press, th, end, dest)
     return None if best is None else best[1:]
 
 
@@ -947,17 +1136,10 @@ def _force(cell) -> np.ndarray:
     return w
 
 
-def nudge(cell, runner, stop, colour: str, ref_jpeg: bytes) -> bool:
+def nudge(cell, runner, stop, plan) -> bool:
     """Press-and-drag one <colour> block toward the free middle of the bin with the CLOSED gripper (it fits within
     ~3 cm of a wall; the open one needs ~10 cm). Contact is felt through the wrench, so a block lying on another one
     (5 mm higher) is pressed the same 1.5 mm. False if there was nothing to nudge or nothing was felt."""
-    pose, qv = check_pose()
-    blobs = colour_blobs_on_floor(ref_jpeg, runner, [*pose, *qv], colour)
-    print(f"   nudge: {len(blobs)} {colour} blob(s) in the bin: " + ", ".join(f"({b['c'][0]:.3f}, {b['c'][1]:.3f})" for b in blobs))
-    plan = plan_nudge(runner, blobs)
-    if plan is None:
-        print("   nudge: no blob with a press point the closed claw can reach")
-        return False
     b, press, th, end, dest = plan
     q = vertical_quat_tool_x(rim_yaw_like(cell, th))
     fz = float(runner.floor.z_at(float(press[0]), float(press[1])))
@@ -1091,38 +1273,20 @@ def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float,
     hit = runner._target_xyz
     if hit is None:
         raise RuntimeError("no target from stage 1")
-    centre, yaws, long_meas_mm = block_at_hover(cell, runner, colour, hit)
-    x, y = float(centre[0]), float(centre[1])
-    short_w = runner.grasp_width_mm_for_color(colour)
-    long_nom = BLOCK_LONG_MM.get(colour, 60.0)
+    part = block_at_hover(cell, runner, colour, hit)
+    x, y = float(part["c"][0]), float(part["c"][1])
     st = cell.state()
     q_now = np.asarray(st["position"], float)
     R_now = rot(st["tcp_pose"][3:7])
     yaw_now = math.atan2(R_now[1, 0], R_now[0, 0])
-    long_mm = min(max(long_meas_mm, long_nom), long_nom + 8.0)
-    options = []
-    if GRIP in ("short", "auto"):
-        options.append(("short", short_w, yaws, {}))
-    if GRIP in ("long", "auto") and long_nom > short_w + 5:
-        options.append(("long", long_nom, [t + math.pi / 2 for t in yaws[:2]] + [t - math.pi / 2 for t in yaws[:2]],
-                        {"grip_mm": long_nom, "other_mm": short_w}))
-    best, grasp_w, side = None, short_w, ""
-    for name, w_mm, bases, kw in options:
-        gz = runner.safe_grasp_z_m(x, y, width_mm=w_mm) - GRASP_LOWER_M
-        b = aligning_grasp(runner, x, y, gz, bases, long_mm, colour, float(q_now[5]), yaw_now, **kw)
-        print(f"   {name} grip (across {w_mm:.1f} mm): "
-              + (f"claw {b[5]:+d} deg off, pre-open {b[4]:.0f} mm" if b else "no angle clears the walls"))
-        # the short grip first (live: it held every time; the long one slipped out on the lift once, 02:21):
-        # the long grip only when the short one has no clear angle, or needs a bigger one
-        if b is not None and (best is None or b[0] < best[0]):
-            best, grasp_w, side = b, w_mm, name
+    ev = evaluate_part(runner, part, colour, float(q_now[5]), yaw_now, others_than(part["pts"]), verbose=True)
+    best, grasp_w, side = (ev[2], ev[1], ev[0]) if ev else (None, runner.grasp_width_mm_for_color(colour), "")
     preopen = runner.preopen_actual_mm(colour)
     grasp_z = runner.safe_grasp_z_m(x, y, width_mm=grasp_w) - GRASP_LOWER_M
     transit = runner._effective_transit_z_m()
     above = [x, y, max(grasp_z + runner.approach_height_m, transit)]
     if best is None:
-        raise RuntimeError(f"no claw angle within {ALIGN_MAX_DEG} deg of the block's short axis clears the walls "
-                           f"here (the 2F-140's outer fingers): skip this block")
+        raise RuntimeError(f"no claw angle within {ALIGN_MAX_DEG} deg clears the walls and the neighbours: skip this block")
     _, _, th, q, preopen, a_deg = best
     global LAST_SIDE
     LAST_SIDE = side
@@ -1207,6 +1371,29 @@ def photo_landing(cell, runner, stop, tag: str) -> str:
     return res
 
 
+def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
+    """Our survey; when nothing is pickable, nudge (press-and-drag) and look again from the bin-wide view only -
+    no full survey/hover in between - staying at the same block until something is pickable. (part, ref)."""
+    prefer = None
+    for k in range(max_nudges + 1):
+        cand, parts = survey2(cell, runner, colour, ref)
+        if cand is not None:
+            return cand, ref
+        if k == max_nudges:
+            break
+        todo = [p for p in parts if p.get("why") in ("blocked", "merged")]
+        plan = plan_nudge(runner, todo, prefer)
+        if plan is None:
+            print(f"   no {colour} block the closed claw can nudge")
+            break
+        print(f"   nothing pickable: nudge {k + 1}/{max_nudges}")
+        if not nudge(cell, runner, stop, plan):
+            break
+        prefer = plan[4]
+        ref = empty_reference(cell, runner, stop)
+    return None, ref
+
+
 def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     """Survey -> hover over a <colour> block -> grasp across its short side (checked) -> rim-ledge flip on the near
     wall -> photo of the landing spot. With --auto nothing waits for Enter."""
@@ -1217,19 +1404,12 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     empty_ref = empty_reference(cell, runner, stop)
     tcp_over_underside = None
     for attempt in (1, 2):
-        r1 = survey(runner, stop, args.colour)
-        print(f"   stage 1 (try {attempt}): ok={r1.ok} {r1.reason}")
-        nudges = 0
-        while not r1.ok and "empty_survey" in str(r1.reason) and nudges < args.nudges:
-            nudges += 1
-            print(f"   nothing pickable: nudging a {args.colour} block toward the middle ({nudges}/{args.nudges})")
-            if not nudge(cell, runner, stop, args.colour, empty_ref):
-                break
-            empty_ref = empty_reference(cell, runner, stop)  # blocks moved: new reference + occupancy
-            r1 = survey(runner, stop, args.colour)
-            print(f"   stage 1 after the nudge: ok={r1.ok} {r1.reason}")
-        if not r1.ok:
+        cand, empty_ref = find_pickable(cell, runner, stop, args.colour, empty_ref, args.nudges)
+        if cand is None:
+            print(f"   no pickable {args.colour} block (try {attempt})")
             return False
+        print(f"   target: {args.colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover")
+        hover_over(cell, runner, stop, cand["c"], args.colour)
         try:
             _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, args.colour)
             break
@@ -1239,9 +1419,10 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
                 return False
             if args.grip == "auto" and LAST_SIDE:
                 GRIP = "long" if LAST_SIDE == "short" else "short"
-                print(f"   re-surveying for a second try, gripping the other way ({GRIP} grip)")
+                print(f"   looking again for a second try, gripping the other way ({GRIP} grip)")
             else:
-                print("   re-surveying for a second try")
+                print("   looking again for a second try")
+            empty_ref = empty_reference(cell, runner, stop)
     global LAST_ALONG, LAST_WALL
     wall, along = choose_rim(RIM_WALL, runner._target_xyz)
     LAST_WALL, LAST_ALONG = wall, along
