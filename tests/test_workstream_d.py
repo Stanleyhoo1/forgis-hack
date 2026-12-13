@@ -3617,7 +3617,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             def __init__(self) -> None:
                 self.mode = "ready"
                 self.q = q_sa.copy()
-                self.tcp = [p_sa[0], p_sa[1], 0.14] + list(p_sa[3:7])
+                self.tcp = list(p_sa)
                 self.servo_starts = 0
                 self.servo_stops = 0
                 self.move_l_zs: list[float] = []
@@ -3626,6 +3626,14 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 return {
                     "has_gripper": True,
                     "cameras": ["cam1", "cam2"],
+                    "joint_names": [
+                        "shoulder_pan_joint",
+                        "shoulder_lift_joint",
+                        "elbow_joint",
+                        "wrist_1_joint",
+                        "wrist_2_joint",
+                        "wrist_3_joint",
+                    ],
                     "joint_min": [-6.283] * 6,
                     "joint_max": [6.283] * 6,
                 }
@@ -3670,6 +3678,13 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                     raise CellError(f"cannot move_l in mode={self.mode!r}")
                 self.tcp = list(pose)
                 self.move_l_zs.append(float(pose[2]))
+                return "ok"
+
+            def move_j(self, joints, speed=0.0, acceleration=0.0) -> str:
+                if self.mode != "ready":
+                    raise CellError(f"cannot move_j in mode={self.mode!r}")
+                self.q = np.asarray(joints, dtype=float).copy()
+                self.tcp = TestFallbackPickReadyUnified._pose_from_q(self.q)
                 return "ok"
 
             def stop(self) -> str:

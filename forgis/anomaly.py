@@ -16,14 +16,43 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-import cv2
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None  # type: ignore[assignment]
 import numpy as np
 
 VALID_COLORS = ("blue", "black", "beige")
 
-_LABEL_RE = re.compile(
-    r"^(?P<color>blue|black|beige)_(?P<status>good|defect)(?:_(?P<id>[a-z0-9]+))?(?:_(?P<face>open|closed|top|bottom|side|front|back))?(?:_(?P<detail>.+))?$"
-)
+COLOR_ALIASES: dict[str, str] = {
+    "blue": "blue",
+    "blues": "blue",
+    "black": "black",
+    "blacks": "black",
+    "beige": "beige",
+    "beiges": "beige",
+    "tan": "beige",
+    "grey": "beige",
+    "gray": "beige",
+    "cream": "beige",
+    "white": "beige",
+    "ivory": "beige",
+    "light": "beige",
+}
+
+KNOWN_FACES: tuple[str, ...] = ("open", "closed", "top", "bottom", "side", "front", "back")
+_KNOWN_FACES_SET = frozenset(KNOWN_FACES)
+_GOOD_STATUS_TOKENS = frozenset({"good", "intact", "ok"})
+_DEFECT_STATUS_TOKENS = frozenset({"defect", "defective", "bad"})
+_ID_TOKEN_RE = re.compile(r"^(?:[a-z]{0,5}\d+[a-z0-9]*|\d+[a-z0-9]*)$")
+_ID_PREFIX_TOKENS = frozenset({"b", "blk", "block", "id", "rs", "wtn"})
+
+
+def normalize_block_color(raw: str | None) -> str | None:
+    """Normalize a colour name or light-colour alias (grey/gray/tan/cream/white/ivory) to VALID_COLORS."""
+    if not raw:
+        return None
+    return COLOR_ALIASES.get(raw.strip().lower())
 
 
 @dataclass(frozen=True)
@@ -38,38 +67,181 @@ class BlockSample:
 
 
 def parse_capture_label(label: str) -> tuple[str, bool, str, str, str] | None:
-    """Parse scripts/capture_blocks.py label format: <colour>_<good|defect>_<id>_<face>[_<what>]."""
-    m = _LABEL_RE.match(label.strip().lower())
-    if not m:
+    """Parse scripts/capture_blocks.py label format: <colour>_<good|defect>[_<id>][_<face>][_<what>].
+
+    Also handles hyphens (preserved by capture_blocks.py), light-colour aliases (grey/gray/tan/cream/white/ivory),
+    status aliases (intact/ok, bad/defective), omitted <id> (e.g. blue_good_open), and blocks.csv-style
+    <colour>_<id>_<good|defect>[_<face>][_<what>] (e.g. blue_01_good_open).
+    """
+    cleaned = (label or "").strip().lower()
+    if not cleaned:
         return None
-    return (
-        m.group("color"),
-        m.group("status") == "good",
-        m.group("id") or "",
-        m.group("face") or "unknown",
-        m.group("detail") or "",
-    )
+    tokens = [t for t in re.split(r"[_-]+", cleaned) if t]
+    if len(tokens) < 2:
+        return None
+
+    color = normalize_block_color(tokens[0])
+    if color is None:
+        return None
+
+    prefix_id = ""
+    if tokens[1] in _GOOD_STATUS_TOKENS or tokens[1] in _DEFECT_STATUS_TOKENS:
+        intact = tokens[1] in _GOOD_STATUS_TOKENS
+        rest = tokens[2:]
+    elif (
+        len(tokens) >= 3
+        and _ID_TOKEN_RE.match(tokens[1])
+        and (tokens[2] in _GOOD_STATUS_TOKENS or tokens[2] in _DEFECT_STATUS_TOKENS)
+    ):
+        prefix_id = tokens[1]
+        intact = tokens[2] in _GOOD_STATUS_TOKENS
+        rest = tokens[3:]
+    else:
+        return None
+
+    face_idx = next((i for i, tok in enumerate(rest) if tok in _KNOWN_FACES_SET), None)
+    if face_idx is not None:
+        face = rest[face_idx]
+        pre = rest[:face_idx]
+        post = rest[face_idx + 1 :]
+        if prefix_id:
+            block_id = prefix_id
+            detail_tokens = pre + post
+        elif not pre:
+            block_id = ""
+            detail_tokens = post
+        elif len(pre) == 1:
+            block_id = pre[0]
+            detail_tokens = post
+        elif len(pre) == 2 and (
+            ((pre[0] in COLOR_ALIASES or pre[0] in _ID_PREFIX_TOKENS) and _ID_TOKEN_RE.match(pre[1]))
+            or (_ID_TOKEN_RE.match(pre[0]) and len(pre[1]) <= 2)
+        ):
+            block_id = "_".join(pre)
+            detail_tokens = post
+        else:
+            block_id = ""
+            detail_tokens = pre + post
+        detail = "_".join(detail_tokens)
+    else:
+        face = "unknown"
+        if prefix_id:
+            block_id = prefix_id
+            detail = "_".join(rest)
+        elif not rest:
+            block_id = ""
+            detail = ""
+        elif (
+            len(rest) >= 2
+            and (rest[0] in COLOR_ALIASES or rest[0] in _ID_PREFIX_TOKENS)
+            and _ID_TOKEN_RE.match(rest[1])
+        ):
+            block_id = f"{rest[0]}_{rest[1]}"
+            detail = "_".join(rest[2:])
+        elif _ID_TOKEN_RE.match(rest[0]):
+            block_id = rest[0]
+            detail = "_".join(rest[1:])
+        else:
+            block_id = ""
+            detail = "_".join(rest)
+
+    return color, intact, block_id, face, detail
 
 
-def load_capture_dataset(folder: Path | str) -> list[BlockSample]:
-    """Load labelled images captured by scripts/capture_blocks.py (labels.jsonl in folder)."""
-    root = Path(folder)
-    index = root / "labels.jsonl"
+def _parse_capture_record(rec: dict[str, Any], root: Path) -> BlockSample | None:
+    """Parse one labels.jsonl / manifest JSONL record into a BlockSample (None if unparseable or missing file)."""
+    raw_file = rec.get("file") or rec.get("path") or rec.get("image")
+    if not raw_file:
+        return None
+    img_path = Path(str(raw_file))
+    if not img_path.is_absolute():
+        img_path = root / img_path
+    if not img_path.is_file():
+        return None
+
+    raw_label = str(rec.get("label") or "").strip()
+    parsed = parse_capture_label(raw_label) if raw_label else None
+    if parsed is not None:
+        color, intact, bid, face, detail = parsed
+        if not bid and rec.get("block_id"):
+            bid = str(rec["block_id"]).strip()
+        if face == "unknown" and rec.get("face"):
+            cand_face = str(rec["face"]).strip().lower()
+            if cand_face in _KNOWN_FACES_SET:
+                face = cand_face
+        if not detail and (rec.get("defect_type") or rec.get("detail")):
+            detail = str(rec.get("defect_type") or rec.get("detail") or "").strip()
+        return BlockSample(img_path, raw_label, color, intact, bid, face, detail)
+
+    # Fallback for explicit manifest records (eval_cosmos_gate.py schema: color/colour + intact/status/label)
+    color = normalize_block_color(str(rec.get("color") or rec.get("colour") or ""))
+    if color is None:
+        return None
+    if "intact" in rec and rec["intact"] is not None:
+        intact = bool(rec["intact"])
+    else:
+        status_tok = (raw_label or str(rec.get("status") or rec.get("ground_truth") or "")).strip().lower()
+        if status_tok in _GOOD_STATUS_TOKENS:
+            intact = True
+        elif status_tok in _DEFECT_STATUS_TOKENS:
+            intact = False
+        else:
+            return None
+    bid = str(rec.get("block_id") or "").strip()
+    face_raw = str(rec.get("face") or "").strip().lower()
+    face = face_raw if face_raw in _KNOWN_FACES_SET else "unknown"
+    detail = str(rec.get("defect_type") or rec.get("detail") or "").strip()
+    label = raw_label or f"{color}_{'good' if intact else 'defect'}"
+    return BlockSample(img_path, label, color, intact, bid, face, detail)
+
+
+def load_capture_dataset_with_stats(folder: Path | str) -> tuple[list[BlockSample], dict[str, int]]:
+    """Load labelled images from labels.jsonl (or a direct .jsonl manifest path) plus skip counters."""
+    p = Path(folder)
+    if p.is_file():
+        index = p
+        root = p.parent
+    else:
+        root = p
+        index = root / "labels.jsonl"
     if not index.is_file():
         raise FileNotFoundError(f"No labels.jsonl found in {root}")
+
     samples: list[BlockSample] = []
+    stats = {"total_lines": 0, "loaded": 0, "skipped_unparseable": 0, "skipped_missing_file": 0}
     for line in index.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
-        rec = json.loads(line)
-        parsed = parse_capture_label(rec.get("label", ""))
-        if parsed is None:
+        stats["total_lines"] += 1
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            stats["skipped_unparseable"] += 1
             continue
-        color, intact, bid, face, detail = parsed
-        img_path = root / rec["file"]
-        if img_path.is_file():
-            samples.append(BlockSample(img_path, rec["label"], color, intact, bid, face, detail))
+        if not isinstance(rec, dict):
+            stats["skipped_unparseable"] += 1
+            continue
+        raw_file = rec.get("file") or rec.get("path") or rec.get("image")
+        if raw_file:
+            img_path = Path(str(raw_file))
+            if not img_path.is_absolute():
+                img_path = root / img_path
+            if not img_path.is_file():
+                stats["skipped_missing_file"] += 1
+                continue
+        sample = _parse_capture_record(rec, root)
+        if sample is None:
+            stats["skipped_unparseable"] += 1
+            continue
+        samples.append(sample)
+        stats["loaded"] += 1
+    return samples, stats
+
+
+def load_capture_dataset(folder: Path | str) -> list[BlockSample]:
+    """Load labelled images captured by scripts/capture_blocks.py (labels.jsonl in folder)."""
+    samples, _ = load_capture_dataset_with_stats(folder)
     return samples
 
 
@@ -84,6 +256,8 @@ def extract_block_features(
     otherwise falls back to a centered `crop_frac` crop (assuming the wrist camera centred the block).
     Feature layout: [0:48] LAB histograms, [48:144] 16 spatial cells x 6 gradient features, [144:208] 8x8 luminance.
     """
+    if cv2 is None:
+        raise ImportError("OpenCV (cv2) is required for extract_block_features")
     if bgr is None or bgr.size == 0:
         raise ValueError("Empty image")
     h, w = bgr.shape[:2]
@@ -149,12 +323,13 @@ class BlockAnomalyScorer:
         self.models: dict[str, dict[str, np.ndarray]] = {}
 
     def fit_features(self, color: str, features: Sequence[np.ndarray]) -> None:
+        norm_color = normalize_block_color(color) or color
         if not features:
             return
         mat = np.vstack([np.asarray(f, dtype=np.float32) for f in features])
         mean = mat.mean(axis=0)
         std = np.maximum(mat.std(axis=0), self.floor_std)
-        self.models[color] = {"mean": mean, "std": std, "count": np.array([len(mat)], dtype=np.int32)}
+        self.models[norm_color] = {"mean": mean, "std": std, "count": np.array([len(mat)], dtype=np.int32)}
 
     def fit_images(self, color: str, images_bgr: Sequence[np.ndarray]) -> None:
         feats = [extract_block_features(img, crop_frac=self.crop_frac) for img in images_bgr]
@@ -166,10 +341,17 @@ class BlockAnomalyScorer:
         Combining local cell peak with global RMS prevents small localized defects (e.g., 1 missing M3 screw
         affecting 1-2 of the 16 4x4 grid cells) from being diluted across all 208 features.
         """
-        if color not in self.models:
+        norm_color = normalize_block_color(color) or color
+        if norm_color not in self.models:
             return float("inf")
-        ref = self.models[color]
-        z = (np.asarray(feat, dtype=np.float32) - ref["mean"]) / ref["std"]
+        ref = self.models[norm_color]
+        arr = np.asarray(feat, dtype=np.float32)
+        if arr.shape != ref["mean"].shape or ref["std"].shape != ref["mean"].shape:
+            return float("inf")
+        std = np.maximum(ref["std"], 1e-6)
+        z = (arr - ref["mean"]) / std
+        if not np.all(np.isfinite(z)):
+            return float("inf")
         global_rms = float(np.sqrt(np.mean(z * z)))
         # Indices [48:144] are 16 spatial cells x 6 gradient features each
         if z.size >= 144:
@@ -182,10 +364,11 @@ class BlockAnomalyScorer:
     def score_image(
         self, color: str, bgr: np.ndarray, bbox: tuple[int, int, int, int] | None = None
     ) -> tuple[float, bool]:
-        """Return (anomaly_score, is_intact) where is_intact=True iff score <= z_threshold."""
+        """Return (anomaly_score, is_intact) where is_intact=True iff finite score < z_threshold (PLAN.md §5.3)."""
         feat = extract_block_features(bgr, crop_frac=self.crop_frac, bbox=bbox)
         score = self.score_features(color, feat)
-        return round(score, 4), bool(score <= self.z_threshold)
+        is_intact = bool(np.isfinite(score) and score < self.z_threshold)
+        return (round(score, 4) if np.isfinite(score) else float("inf")), is_intact
 
     def save(self, path: Path | str) -> None:
         payload: dict[str, Any] = {
@@ -214,9 +397,10 @@ class BlockAnomalyScorer:
             floor_std=data.get("floor_std", 0.08),
         )
         for c, m in data.get("models", {}).items():
-            scorer.models[c] = {
+            norm_c = normalize_block_color(c) or c
+            scorer.models[norm_c] = {
                 "mean": np.asarray(m["mean"], dtype=np.float32),
-                "std": np.asarray(m["std"], dtype=np.float32),
+                "std": np.maximum(np.asarray(m["std"], dtype=np.float32), 1e-6),
                 "count": np.array([m.get("count", 1)], dtype=np.int32),
             }
         return scorer

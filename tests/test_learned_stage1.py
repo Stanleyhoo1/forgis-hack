@@ -1,0 +1,302 @@
+"""Learned stage 1 handover (LiveCellPolicyRunner stage1_handover) and homing before each learned stage 1."""
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from forgis.inspector import InspectionVerdict, MockInspector  # noqa: E402
+from forgis.orchestrator import (  # noqa: E402
+    DryRunPolicyRunner,
+    KittingOrchestrator,
+    LiveCellPolicyRunner,
+    hover_target_centred,
+)
+
+PROMPT = "approach and inspect the blue terminal block"
+
+
+def frame(cx=320, cy=240, bgr=(200, 90, 20)):
+    img = np.full((480, 640, 3), 170, np.uint8)
+    cv2.rectangle(img, (cx - 40, cy - 25), (cx + 40, cy + 25), bgr, -1)
+    return img
+
+
+def test_hover_target_centred():
+    assert hover_target_centred(frame(), PROMPT)[0]
+    assert not hover_target_centred(frame(), "approach and inspect the black terminal block")[0]
+    assert not hover_target_centred(frame(cx=560), PROMPT)[0]
+    assert hover_target_centred(frame(), "approach and inspect the terminal block")[0]
+
+
+
+def test_hover_target_centred_finds_a_small_block_like_the_inspector():
+    # 26x24 px is 0.2 % of 640x480 (under find_block's 0.3 %) but 0.48 % of the inspector's CROP_FRAC centre crop
+    img = np.full((480, 640, 3), 170, np.uint8)
+    cv2.rectangle(img, (307, 228), (332, 251), (200, 90, 20), -1)
+    assert hover_target_centred(img, "approach and inspect the Blue terminal block")[0]
+
+
+class _Cell:
+    """Moves 0.1 rad on joint 0 over its first states, then holds still at TCP z `z`."""
+
+    def __init__(self, z, quat=(1, 0, 0, 0)):
+        self.z, self.quat, self.n = z, list(quat), 0
+
+    def capabilities(self):
+        return {"joint_min": [-3.14] * 6, "joint_max": [3.14] * 6}
+
+    def state(self):
+        self.n += 1
+        q = [min(0.1, 0.02 * self.n), 0, 0, 0, 0, 0]
+        return {"position": q, "tcp_pose": [0.3, 0.5, self.z, *self.quat], "mode": "ready", "stamp": 1.0}
+
+    def gripper_state(self):
+        return {"width": 0.138}
+
+    def image(self, _cam):
+        return cv2.imencode(".jpg", frame())[1].tobytes()
+
+    def servo_start(self):
+        return "ok"
+
+    def servo(self, _t, _p):
+        return "ok"
+
+    def servo_stop(self):
+        return "ok"
+
+    def stop(self):
+        return "ok"
+
+
+def run(z, handover, check=None, quat=(1, 0, 0, 0), **kw):
+    runner = LiveCellPolicyRunner(
+        cell=_Cell(z, quat), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0, still_hold_s=0.02,
+        stage1_timeout_s=0.6, stage1_handover=handover, hover_check=check, **kw)
+    return runner.run_stage1(PROMPT, threading.Event())
+
+
+@pytest.mark.parametrize("z,handover,check,ok", [
+    (0.30, "pause", None, True),                         # pause: the first still pause ends stage 1
+    (0.30, "hover", lambda f, p: (True, "c"), False),    # still, but above the hover band: runs to the timeout
+    (0.12, "hover", lambda f, p: (False, "no"), False),  # at hover height, block not centred: timeout
+    (0.12, "hover", lambda f, p: (True, "c"), True),
+    (0.12, "hover", None, True),                         # the default check on cam2's centred blue block
+])
+def test_stage1_handover(z, handover, check, ok):
+    res = run(z, handover, check)
+    assert res.ok == ok, res.reason
+    assert ok or res.error_kind == "timeout"
+
+
+def _tilted(deg):
+    """Tool straight down (180 deg about x), then tilted `deg` back about x."""
+    half = np.radians(180 - deg) / 2
+    return (float(np.sin(half)), 0.0, 0.0, float(np.cos(half)))
+
+
+@pytest.mark.parametrize("quat,ok", [
+    (_tilted(5), True),
+    (_tilted(15), False),   # past fallback_pick's 10 deg wall-tilt limit: the grasp would refuse, so no handover
+    ((), False),            # no orientation in the TCP pose
+])
+def test_hover_handover_needs_the_tool_near_vertical(quat, ok):
+    res = run(0.12, "hover", lambda f, p: (True, "c"), quat=quat)
+    assert res.ok == ok, res.reason
+    assert ok or res.error_kind == "timeout"
+
+
+@pytest.mark.parametrize("z,misses,calls,why", [
+    (0.12, 2, 2, "settled at hover height 2x"),   # settled over the wrong / no block: scripted takes over early
+    (0.12, 0, None, "stage 1 timeout reached"),    # 0: wait for the timeout
+    (0.30, 2, 0, "stage 1 timeout reached"),       # pauses above the band don't count
+])
+def test_settled_hover_misses_hand_to_scripted(z, misses, calls, why):
+    n = {"k": 0}
+
+    def wrong_block(_f, _p):
+        n["k"] += 1
+        return False, "beige block centred in cam2, want blue"
+
+    res = run(z, "hover", wrong_block, hover_max_misses=misses)
+    assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
+    assert calls is None or n["k"] == calls
+
+
+def test_rejects_unknown_handover():
+    with pytest.raises(ValueError):
+        LiveCellPolicyRunner(cell=_Cell(0.1), stage1_handover="hold", camera_views={})
+
+
+def test_homes_before_every_learned_stage1():
+    class Homing(DryRunPolicyRunner):
+        homes = 0
+
+        def go_home(self, *a, **k):
+            Homing.homes += 1
+            return super().go_home()
+
+    script = [InspectionVerdict(c, True, 0.96, face="open") for c in ("blue", "blue", "black", "black", "beige")]
+    for mode, homes in (("learned", 5), ("scripted", 0)):
+        Homing.homes = 0
+        orch = KittingOrchestrator(runner=DryRunPolicyRunner(step_delay_s=0.0), fallback_runner=Homing(step_delay_s=0.0),
+                                   inspector=MockInspector(script=list(script), delay_s=0.0), stage1_mode=mode,
+                                   stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
+        assert orch.start()
+        orch.wait(timeout=5.0)
+        assert orch.snapshot()["kit"]["placed"] == {"blue": 2, "black": 2, "beige": 1}
+        assert Homing.homes == homes
+
+
+def _orch(fallback, runner=None):
+    script = [InspectionVerdict("blue", True, 0.96, face="open")] * 5
+    return KittingOrchestrator(runner=runner or DryRunPolicyRunner(step_delay_s=0.0), fallback_runner=fallback,
+                               inspector=MockInspector(script=script, delay_s=0.0), stage1_mode="learned",
+                               stage2_mode="scripted", instruction="2 blue, 2 black, 1 beige")
+
+
+@pytest.mark.parametrize("refused,estop", [(True, False), (False, True)])
+def test_homing_stops_servo_first_and_only_a_non_refusal_error_estops(refused, estop):
+    from forgis.cell import MoveRefused
+
+    calls = []
+
+    class Runner(DryRunPolicyRunner):
+        def _safe_servo_stop(self):
+            calls.append("servo_stop")
+
+        def soft_stop(self):
+            calls.append("soft_stop")
+
+    class Refusing(DryRunPolicyRunner):
+        def go_home(self, *a, **k):
+            calls.append("go_home")
+            raise MoveRefused("the arm is 'servo', not 'ready'") if refused else RuntimeError("reply lost")
+
+    orch = _orch(Refusing(step_delay_s=0.0), Runner(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    snap = orch.snapshot()
+    assert calls == ["servo_stop", "go_home", *(["soft_stop"] if refused else [])]
+    assert snap["stage"] == "error" and "Homing before learned stage 1 failed" in snap["status_message"]
+    assert orch._estop_latched.is_set() == estop
+
+
+def test_soft_stop_during_homing_stops_without_estop():
+    from forgis.cell import StopRequested
+
+    class Stopping(DryRunPolicyRunner):
+        def go_home(self, *a, **k):
+            orch._stop_event.set()
+            raise StopRequested("stop requested before the joint move")
+
+    orch = _orch(Stopping(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert orch.snapshot()["stage"] == "stopped"
+    assert not orch._estop_latched.is_set()
+
+
+def test_no_homing_without_a_policy():
+    class Homing(DryRunPolicyRunner):
+        homes = 0
+
+        def go_home(self, *a, **k):
+            Homing.homes += 1
+            return super().go_home()
+
+    orch = _orch(Homing(step_delay_s=0.0), LiveCellPolicyRunner(cell=None, policy_fn=None, camera_views={}))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert Homing.homes == 0
+
+
+def test_stop_and_go_pause_needs_the_whole_chunk_still():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"k": 0}
+
+    def approach_then_drift(obs, _p):
+        n["k"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["k"] <= 8:
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        else:  # first target on the arm, the rest moving away: not a pause
+            out[1:, 0] += np.arange(1, 16) * 0.002
+        return out, 0.0
+
+    r = runner(cell, approach_then_drift, stage1_timeout_s=12.0, stop_and_go=True, stop_and_go_settle_s=0.0,
+               still_hold_s=0.05)
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and "pause" not in res.reason
+
+
+def test_stop_and_go_pause_ignores_targets_it_never_sends():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"k": 0}
+
+    def approach_then_hover(obs, _p):
+        n["k"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["k"] <= 32:  # 32 chunks x 4 sent steps x 0.0004 rad
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        else:  # still for the 4 steps sent; only the unsent tail moves
+            out[4:, 0] += np.arange(1, 13) * 0.002
+        return out, 0.0
+
+    r = runner(cell, approach_then_hover, stage1_timeout_s=30.0, stop_and_go=True, stop_and_go_steps=4,
+               stop_and_go_settle_s=0.0, still_hold_s=0.05)
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert res.ok, res.reason
+
+
+def test_stop_and_go_hover_handover_judges_the_settled_pose():
+    import threading
+
+    from tests.test_stop_and_go import PROMPT, TimedServoCell, runner
+
+    cell = TimedServoCell(cam_delay_s=0.01)
+    n = {"obs": 0, "policy": 0, "at_check": None}
+
+    def approach_then_hover(obs, _p):
+        n["policy"] += 1
+        q = np.asarray(obs["position"], dtype=np.float64)
+        out = np.repeat(q[None, :], 16, axis=0)
+        if n["policy"] <= 8:
+            out[:, 0] += np.arange(1, 17) * 0.0004
+        return out, 0.0
+
+    def check(_frame, _prompt):
+        n["at_check"] = (n["obs"], n["policy"])
+        return True, "centred"
+
+    r = runner(cell, approach_then_hover, stage1_timeout_s=30.0, stop_and_go=True, stop_and_go_settle_s=0.0,
+               still_hold_s=0.05, stage1_handover="hover", hover_check=check, hover_tcp_z_m=(0.0, 1.0))
+    observe = r._observe_for_policy
+
+    def counted():
+        n["obs"] += 1
+        return observe()
+
+    r._observe_for_policy = counted
+    res = r.run_stage1(PROMPT, threading.Event())
+    assert res.ok, res.reason
+    obs_n, policy_n = n["at_check"]
+    assert obs_n == policy_n + 1  # a fresh observation after the last chunk, not the one the chunk was planned from

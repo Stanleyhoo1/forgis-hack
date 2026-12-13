@@ -43,6 +43,7 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+TASKS = ROOT / "config" / "episode_tasks.json"  # corrected tasks of recorded episodes
 sys.path.insert(0, str(ROOT / "example_scripts"))
 sys.path.insert(0, str(ROOT))
 from read_episode import read  # noqa: E402
@@ -59,6 +60,7 @@ JOINTS = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist
 VIDEO_NAMES = {"cam2": "wrist", "cam1": "front"}  # modality.json keys GR00T sees: video.wrist, video.front
 FAILED = {"fail", "failed", "failure", "discard", "discarded"}
 SKIP_S = 1.0  # dropped from each episode's start (PLAN.md 7.2)
+NOT_DEMO_SKILLS = {"spread_pick_drop"}  # scripted non-kitting moves the orchestrator records; not policy demos
 
 
 def task_prompts(task: str | None) -> tuple[str | None, str | None]:
@@ -73,6 +75,36 @@ def task_prompts(task: str | None) -> tuple[str | None, str | None]:
     if isinstance(data, dict):
         return data.get("stage1"), data.get("stage2")
     return None, task
+
+
+def task_kind(task: str | None) -> str | None:
+    """record_start's task JSON "kind" (e.g. "spread_pick_drop" for a non-kitting cycle), else None."""
+    try:
+        data = json.loads(task) if task else None
+    except ValueError:
+        return None
+    return str(data["kind"]) if isinstance(data, dict) and data.get("kind") else None
+
+
+def load_tasks(path: Path | str | None = None) -> dict[str, str]:
+    """{episode id: task} replacing episode.json's task (as record_start's: a JSON object or plain string), from
+    `path` or config/episode_tasks.json; {} when the default file doesn't exist. Keys starting with "_" are notes."""
+    path = Path(path) if path else TASKS
+    if not path.exists():
+        if path == TASKS:
+            return {}
+        raise ValueError(f"{path}: no such file")
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: give a JSON object {{episode id: task}}")
+    tasks = {k: v for k, v in data.items() if not k.startswith("_")}
+    bad = [k for k, v in tasks.items() if not (isinstance(v, str) and v.strip() or isinstance(v, dict) and v)]
+    if bad:
+        raise ValueError(f"{path}: {bad[0]}'s task must be a prompt or a task object like episode.json's")
+    return {k: v if isinstance(v, str) else json.dumps(v) for k, v in tasks.items()}
 
 
 def skill_log(folder: Path, info: dict, logs: Path | None) -> list[dict]:
@@ -451,8 +483,9 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
             stage2_task: str | None = None, flip: set[str] = frozenset(), fps: float | None = None,
             keep_failed: bool = False, skip_s: float = SKIP_S, skill_logs: Path | None = None,
             protect: list[Path] = (), views: dict[str, View] | None = None,
-            size: tuple[int, int] | None = POLICY_SIZE) -> dict:
-    """Write the dataset; returns counts of what was written and skipped. `protect`: more folders --out mustn't hold."""
+            size: tuple[int, int] | None = POLICY_SIZE, tasks: dict[str, str] | None = None) -> dict:
+    """Write the dataset; returns counts of what was written and skipped. `protect`: more folders --out mustn't hold.
+    `tasks`: {episode id: task} used instead of episode.json's (load_tasks)."""
     if out.exists():
         out_abs = out.resolve()
         inside = [f for f in [*folders, *protect, *([skill_logs] if skill_logs else [])]
@@ -462,7 +495,7 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
         shutil.rmtree(out)
     writer = Writer(out, None, set(flip), views, size)
     report = {"episodes_in": len(folders), "written": 0, "split": 0, "by_skill_log": 0, "whole": 0,
-              "gripper_commands": 0, "servo_actions": 0, "stage1_fallback": 0, "stage1_only": 0, "skipped": []}
+              "gripper_commands": 0, "servo_actions": 0, "stage1_fallback": 0, "stage1_only": 0, "task_overrides": 0, "skipped": []}
     for folder in folders:
         try:
             steps = read(folder, fps)
@@ -496,7 +529,11 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
                 report["servo_actions"] += 1
         state = np.column_stack([steps["joints"], g])
         action = np.column_stack([next_joints, g_next])
-        stage1_prompt, stage2_prompt = task_prompts(info.get("task"))
+        task_json = info.get("task")
+        if tasks and folder.name in tasks:
+            task_json = tasks[folder.name]
+            report["task_overrides"] += 1
+        stage1_prompt, stage2_prompt = task_prompts(task_json)
         try:
             log = skill_log(folder, info, skill_logs)
         except ValueError as e:
@@ -504,6 +541,11 @@ def convert(folders: list[Path], out: Path, split: bool = True, stage1_task: str
                 report["skipped"].append(f"{folder.name}: skill log: {e}")
                 continue
             log = []  # only consulted for a stage-1-only check here; the task JSON still applies
+        not_demo = task_kind(task_json) or next((x for x in [stage2_prompt, *(e.get("skill") for e in log)]
+                                                 if x in NOT_DEMO_SKILLS), None)
+        if not_demo:
+            report["skipped"].append(f"{folder.name}: {not_demo} episode, not a demo")
+            continue
         stage2 = [entry for entry in log if entry.get("stage") == 2 and "start" in entry]
         logged1 = [entry["prompt"] for entry in log if entry.get("stage") == 1 and entry.get("prompt")]
         # a stage-1-only demo (task JSON with "stage1" and no "stage2", no stage-2 skill): one segment, its own prompt
@@ -563,6 +605,8 @@ def main(argv=None) -> int:
     parser.add_argument("--skill-logs", help="folder of <episode id>.skills.jsonl (else <episode>/skills.jsonl)")
     parser.add_argument("--only", help="file listing the episode folder names to convert (one per line)")
     parser.add_argument("--exclude", help="file listing episode folder names to leave out (one per line)")
+    parser.add_argument("--tasks", help="JSON {episode id: task} replacing episode.json's task "
+                                        "(default config/episode_tasks.json)")
     parser.add_argument("--cameras-config", help="camera views to crop to (default config/cameras.json)")
     parser.add_argument("--no-crop", action="store_true", help="keep every camera's full frame")
     parser.add_argument("--size", default="%dx%d" % POLICY_SIZE,
@@ -589,7 +633,9 @@ def main(argv=None) -> int:
             print(f"{view.camera}: cropped to {list(view.crop)} of the upright frame (config/cameras.json)")
         report = convert(folders, Path(args.out), not args.no_split, args.stage1_task, args.stage2_task,
                          set(args.flip), args.fps, args.keep_failed, args.skip_s,
-                         Path(args.skill_logs) if args.skill_logs else None, found, views, size)
+                         Path(args.skill_logs) if args.skill_logs else None,
+                         [*found, *([Path(args.tasks)] if args.tasks else [])], views, size,
+                         tasks=load_tasks(args.tasks))
     except ValueError as e:
         print(e)
         return 1
@@ -598,6 +644,7 @@ def main(argv=None) -> int:
           f"servo targets in {report['servo_actions']}; "
           f"{report['stage1_only']} stage-1-only kept whole, "
           f"{report['stage1_fallback']} stage-1 segments on the fallback prompt; "
+          f"{report['task_overrides']} tasks from --tasks; "
           f"{len(report['skipped'])} skipped; {report['written']} written to {args.out}")
     for line in report["skipped"]:
         print("  skipped", line)
