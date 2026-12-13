@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from typing import Any
 
 from cell_api import Cell, CellError, NoAnswer, Unreachable
 
 from forgis.cell import StopRequested, go_home
 from forgis.resilient_cell import (
+    DEFAULT_ALLOW_UNANSWERED_MOVE_RESUME,
     DEFAULT_MAX_AUTO_RESUME_OUTAGE_S,
+    DEFAULT_MAX_STOP_RETRIES,
     DEFAULT_MOVE_TIMEOUT_S,
     DEFAULT_STOP_TIMEOUT_S,
     DEFAULT_TIMEOUT_S,
@@ -301,6 +305,7 @@ class TestResilientCell(unittest.TestCase):
         raw = _UnansweredResumeCell()
         rc = ResilientCell(
             raw,
+            allow_unanswered_move_resume=True,
             sleep_fn=clock.sleep,
             monotonic_fn=clock.monotonic,
             still_settle_s=0.25,
@@ -359,7 +364,9 @@ class TestResilientCell(unittest.TestCase):
                 return {"width": 0.0605, "busy": False, "holding": True}
 
         raw = _AlreadyThereCell()
-        rc = ResilientCell(raw, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, still_settle_s=0.1)
+        rc = ResilientCell(
+            raw, allow_unanswered_move_resume=True, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, still_settle_s=0.1
+        )
 
         self.assertEqual(rc.move_l(pose_tgt), "reached (answer lost)")
         self.assertEqual(raw.move_l_calls, 1)
@@ -395,7 +402,9 @@ class TestResilientCell(unittest.TestCase):
                         return _still_state(mode=bad_mode)
 
                 raw = _BadModeCell()
-                rc = ResilientCell(raw, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic)
+                rc = ResilientCell(
+                    raw, allow_unanswered_move_resume=True, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic
+                )
                 with self.assertRaisesRegex(RuntimeError, bad_mode):
                     rc.move_l([0.24, 0.50, 0.20, 0, 1, 0, 0])
                 self.assertEqual(raw.move_calls, 1)
@@ -423,6 +432,7 @@ class TestResilientCell(unittest.TestCase):
         raw_m = _AlwaysMovingCell()
         rc_m = ResilientCell(
             raw_m,
+            allow_unanswered_move_resume=True,
             sleep_fn=clock2.sleep,
             monotonic_fn=clock2.monotonic,
             still_settle_s=0.5,
@@ -461,11 +471,16 @@ class TestResilientCell(unittest.TestCase):
 
             return _OutageCell()
 
-        # (a) Outage < 5 s (3.5 s) -> auto-resumes when still & ready!
+        # (a) Outage < 5 s (3.5 s) -> auto-resumes when still & ready (opt-in allow_unanswered_move_resume=True)!
         clk_short = _FakeClock()
         raw_short = _make_outage_cell(clk_short, outage_s=3.5, unsent=False)
         rc_short = ResilientCell(
-            raw_short, sleep_fn=clk_short.sleep, monotonic_fn=clk_short.monotonic, poll_interval_s=0.5, still_settle_s=0.1
+            raw_short,
+            allow_unanswered_move_resume=True,
+            sleep_fn=clk_short.sleep,
+            monotonic_fn=clk_short.monotonic,
+            poll_interval_s=0.5,
+            still_settle_s=0.1,
         )
         self.assertEqual(rc_short.move_l(target), "ok")
         self.assertEqual(raw_short.move_calls, 2)
@@ -474,7 +489,12 @@ class TestResilientCell(unittest.TestCase):
         clk_long = _FakeClock()
         raw_long = _make_outage_cell(clk_long, outage_s=5.5, unsent=False)
         rc_long = ResilientCell(
-            raw_long, sleep_fn=clk_long.sleep, monotonic_fn=clk_long.monotonic, poll_interval_s=0.5, still_settle_s=0.1
+            raw_long,
+            allow_unanswered_move_resume=True,
+            sleep_fn=clk_long.sleep,
+            monotonic_fn=clk_long.monotonic,
+            poll_interval_s=0.5,
+            still_settle_s=0.1,
         )
         with self.assertRaisesRegex(RuntimeError, "refusing to auto-resume"):
             rc_long.move_l(target)
@@ -514,6 +534,7 @@ class TestResilientCell(unittest.TestCase):
 
         rc_ok = ResilientCell(
             raw_ok,
+            allow_unanswered_move_resume=True,
             sleep_fn=clk_ok.sleep,
             monotonic_fn=clk_ok.monotonic,
             poll_interval_s=0.5,
@@ -546,6 +567,7 @@ class TestResilientCell(unittest.TestCase):
 
         rc_post = ResilientCell(
             raw_post,
+            allow_unanswered_move_resume=True,
             sleep_fn=clk_post.sleep,
             monotonic_fn=clk_post.monotonic,
             poll_interval_s=0.5,
@@ -630,7 +652,9 @@ class TestResilientCell(unittest.TestCase):
                         return "servo stopped"
 
                 raw = _ServoCell()
-                rc = ResilientCell(raw, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, stop_backoff_s=0.1)
+                rc = ResilientCell(
+                    raw, max_stop_retries=2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, stop_backoff_s=0.1
+                )
                 fn = getattr(rc, method)
                 with self.assertRaises((NoAnswer, Unreachable, TimeoutError, ConnectionResetError)):
                     if method == "servo":
@@ -671,6 +695,7 @@ class TestResilientCell(unittest.TestCase):
         rc = ResilientCell(
             raw,
             stop_event=stop_ev,
+            max_stop_retries=4,
             sleep_fn=clock.sleep,
             monotonic_fn=clock.monotonic,
             stop_backoff_s=0.1,
@@ -789,6 +814,7 @@ class TestResilientCell(unittest.TestCase):
         raw = _GoHomeDropCell()
         rc = wrap_resilient_cell(
             raw,
+            allow_unanswered_move_resume=True,
             sleep_fn=clock.sleep,
             monotonic_fn=clock.monotonic,
             read_backoff_s=0.1,
@@ -849,6 +875,7 @@ class TestResilientCell(unittest.TestCase):
         raw_n = _NanStateCell()
         rc_n = ResilientCell(
             raw_n,
+            allow_unanswered_move_resume=True,
             sleep_fn=clock2.sleep,
             monotonic_fn=clock2.monotonic,
             still_settle_s=0.5,
@@ -882,14 +909,26 @@ class TestResilientCell(unittest.TestCase):
                 return _still_state(tcp=target if self.already_there else [0.24, 0.55, 0.28, 0, 1, 0, 0])
 
         raw_60 = _Timeout60Cell(already_there=False)
-        rc_60 = ResilientCell(raw_60, sleep_fn=clk_60.sleep, monotonic_fn=clk_60.monotonic, still_settle_s=0.1)
+        rc_60 = ResilientCell(
+            raw_60,
+            allow_unanswered_move_resume=True,
+            sleep_fn=clk_60.sleep,
+            monotonic_fn=clk_60.monotonic,
+            still_settle_s=0.1,
+        )
         with self.assertRaisesRegex(RuntimeError, "refusing to auto-resume"):
             rc_60.move_l(target)
         self.assertEqual(raw_60.move_calls, 1)
 
         # (a2) Already-at-target after 60 s NoAnswer still returns cleanly with ZERO extra motion!
         raw_60_arr = _Timeout60Cell(already_there=True)
-        rc_60_arr = ResilientCell(raw_60_arr, sleep_fn=clk_60.sleep, monotonic_fn=clk_60.monotonic, still_settle_s=0.1)
+        rc_60_arr = ResilientCell(
+            raw_60_arr,
+            allow_unanswered_move_resume=True,
+            sleep_fn=clk_60.sleep,
+            monotonic_fn=clk_60.monotonic,
+            still_settle_s=0.1,
+        )
         self.assertEqual(rc_60_arr.move_l(target), "reached (answer lost)")
         self.assertEqual(raw_60_arr.move_calls, 1)
 
@@ -959,6 +998,7 @@ class TestResilientCell(unittest.TestCase):
         raw_s6 = _SecondDropCell(drop_s=6.0)
         rc_s6 = ResilientCell(
             raw_s6,
+            allow_unanswered_move_resume=True,
             sleep_fn=clk_s2.sleep,
             monotonic_fn=clk_s2.monotonic,
             read_backoff_s=0.5,
@@ -987,6 +1027,7 @@ class TestResilientCell(unittest.TestCase):
         t_start_35 = clk_s35.now
         rc_s35 = ResilientCell(
             raw_s35,
+            allow_unanswered_move_resume=True,
             sleep_fn=clk_s35.sleep,
             monotonic_fn=clk_s35.monotonic,
             read_backoff_s=0.5,
@@ -1027,13 +1068,20 @@ class TestResilientCell(unittest.TestCase):
                 return {"width": 0.085, "busy": False}
 
         raw_gp = _GripProtectiveCell()
-        rc_gp = ResilientCell(raw_gp, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, stop_backoff_s=0.1)
+        rc_gp = ResilientCell(
+            raw_gp,
+            allow_unanswered_move_resume=True,
+            max_stop_retries=2,
+            sleep_fn=clk.sleep,
+            monotonic_fn=clk.monotonic,
+            stop_backoff_s=0.1,
+        )
         with self.assertRaisesRegex(RuntimeError, "protective_stop"):
             rc_gp.gripper_move(0.05, 40.0)
         self.assertEqual(raw_gp.grip_calls, 1)
         self.assertEqual(raw_gp.gstop_calls, 2)
 
-        # (b) stop_event set mid-unanswered gripper_move still retries gripper_stop aggressively!
+        # (b) stop_event set mid-unanswered gripper_move still retries gripper_stop when max_stop_retries > 0!
         clk2 = _FakeClock()
         stop_flag = {"on": False}
 
@@ -1053,7 +1101,12 @@ class TestResilientCell(unittest.TestCase):
 
         raw_gs = _GripStopEventCell()
         rc_gs = ResilientCell(
-            raw_gs, stop_event=lambda: stop_flag["on"], sleep_fn=clk2.sleep, monotonic_fn=clk2.monotonic, stop_backoff_s=0.1
+            raw_gs,
+            stop_event=lambda: stop_flag["on"],
+            max_stop_retries=2,
+            sleep_fn=clk2.sleep,
+            monotonic_fn=clk2.monotonic,
+            stop_backoff_s=0.1,
         )
         with self.assertRaises(StopRequested):
             rc_gs.gripper_move(0.05, 40.0)
@@ -1091,7 +1144,13 @@ class TestResilientCell(unittest.TestCase):
 
         raw = _ExhaustedStopCell()
         rc = ResilientCell(
-            raw, max_move_retries=0, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, stop_backoff_s=0.1
+            raw,
+            allow_unanswered_move_resume=True,
+            max_move_retries=0,
+            max_stop_retries=2,
+            sleep_fn=clk.sleep,
+            monotonic_fn=clk.monotonic,
+            stop_backoff_s=0.1,
         )
         with self.assertRaises(NoAnswer):
             rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
@@ -1180,7 +1239,12 @@ class TestResilientCell(unittest.TestCase):
 
         raw = _ServoStopEvCell()
         rc = ResilientCell(
-            raw, stop_event=stop_ev, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, stop_backoff_s=0.1
+            raw,
+            stop_event=stop_ev,
+            max_stop_retries=2,
+            sleep_fn=clk.sleep,
+            monotonic_fn=clk.monotonic,
+            stop_backoff_s=0.1,
         )
         with self.assertRaises(StopRequested):
             rc.servo([0.1], [[0.0] * 6])
@@ -1195,6 +1259,327 @@ class TestResilientCell(unittest.TestCase):
         # servo_stop MUST still run aggressively even when stop_event is set!
         self.assertEqual(rc.servo_stop(), "servo stopped")
         self.assertEqual(raw.servo_stop_calls, 2)
+
+    def test_239_n1_gripper_cell_error_without_stop_word_never_retried(self) -> None:
+        # Yubo 05:38 N1 (HIGH): cell-monitor STOP during gripper_move raises
+        # CellError('gripper_move: failed, the gripper at 42.0 mm') — NO stop word in text & arm mode=='ready'.
+        # Must fail closed immediately on attempt 1 (0 retries) regardless of allow_unanswered_move_resume!
+        for allow_resume in (False, True):
+            with self.subTest(allow_unanswered_move_resume=allow_resume):
+                clk = _FakeClock()
+
+                class _MonitorGripStopCell:
+                    def __init__(self) -> None:
+                        self.calls: dict[str, int] = {}
+
+                    def state(self) -> dict[str, Any]:
+                        return _still_state(mode="ready")
+
+                    def gripper_move(self, width, force) -> dict[str, Any]:
+                        self.calls["gripper_move"] = self.calls.get("gripper_move", 0) + 1
+                        raise CellError("gripper_move: failed, the gripper at 42.0 mm")
+
+                    def gripper_open(self) -> dict[str, Any]:
+                        self.calls["gripper_open"] = self.calls.get("gripper_open", 0) + 1
+                        raise CellError("gripper_open: failed, the gripper at 42.0 mm")
+
+                    def gripper_close(self) -> dict[str, Any]:
+                        self.calls["gripper_close"] = self.calls.get("gripper_close", 0) + 1
+                        raise CellError("gripper_close: failed, the gripper at 42.0 mm")
+
+                raw = _MonitorGripStopCell()
+                rc = ResilientCell(
+                    raw,
+                    allow_unanswered_move_resume=allow_resume,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                )
+                with self.assertRaisesRegex(CellError, "the gripper at 42.0 mm"):
+                    rc.gripper_move(0.0148, 60.0)
+                with self.assertRaisesRegex(CellError, "the gripper at 42.0 mm"):
+                    rc.gripper_open()
+                with self.assertRaisesRegex(CellError, "the gripper at 42.0 mm"):
+                    rc.gripper_close()
+
+                self.assertEqual(raw.calls, {"gripper_move": 1, "gripper_open": 1, "gripper_close": 1})
+                self.assertEqual(rc.retries, 0)
+                self.assertEqual(rc.reconnects, 0)
+
+    def test_239_f2_every_non_ready_mode_halted_without_string_matching(self) -> None:
+        # Yubo 05:38 F2 (MEDIUM): ANY mode != 'ready' (incl. 'freedrive', 'disabled', 'error', 'paused', 'unknown',
+        # '', None, or non-dict state()) MUST refuse retry/resume fail-closed (never string-matching stop words!).
+        bad_states: list[tuple[str, Any]] = [
+            ("freedrive", _still_state(mode="freedrive")),
+            ("disabled", _still_state(mode="disabled")),
+            ("error", _still_state(mode="error")),
+            ("paused", _still_state(mode="paused")),
+            ("unknown", _still_state(mode="unknown")),
+            ("empty_str", _still_state(mode="")),
+            ("none_mode", _still_state(mode=None)),  # type: ignore[arg-type]
+            ("non_dict_state", None),
+        ]
+        target = [0.24, 0.50, 0.25, 0.0, 1.0, 0.0, 0.0]
+
+        for lbl, st_val in bad_states:
+            for op, exc_cls, allow_unans in (
+                ("move_l_unsent", Unreachable, False),
+                ("move_j_unsent", Unreachable, False),
+                ("gripper_unsent", Unreachable, False),
+                ("move_l_unanswered_optin", NoAnswer, True),
+                ("gripper_unanswered_optin", NoAnswer, True),
+            ):
+                with self.subTest(mode=lbl, op=op):
+                    clk = _FakeClock()
+
+                    class _NonReadyCell:
+                        def __init__(self) -> None:
+                            self.calls = 0
+
+                        def state(self) -> Any:
+                            return st_val
+
+                        def stop(self) -> str:
+                            return "stopped"
+
+                        def gripper_stop(self) -> str:
+                            return "stopped"
+
+                        def move_l(self, pose, **_kw) -> str:
+                            self.calls += 1
+                            raise exc_cls("drop")
+
+                        def move_j(self, joints, **_kw) -> str:
+                            self.calls += 1
+                            raise exc_cls("drop")
+
+                        def gripper_move(self, width, force) -> dict[str, Any]:
+                            self.calls += 1
+                            raise exc_cls("drop")
+
+                    raw = _NonReadyCell()
+                    rc = ResilientCell(
+                        raw,
+                        allow_unanswered_move_resume=allow_unans,
+                        sleep_fn=clk.sleep,
+                        monotonic_fn=clk.monotonic,
+                        poll_interval_s=0.1,
+                        still_settle_s=0.1,
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "not 'ready'"):
+                        if op.startswith("move_l"):
+                            rc.move_l(target)
+                        elif op.startswith("move_j"):
+                            rc.move_j([0.0] * 6)
+                        else:
+                            rc.gripper_move(0.05, 40.0)
+                    self.assertEqual(raw.calls, 1)
+
+    def test_239_low1_default_stop_sends_exactly_one_stop_no_retry_loop(self) -> None:
+        # Yubo 05:38 Low (1): default cell.stop() on shutdown/abort MUST send ONE stop at 5 s timeout with NO retry
+        # loop (never hang 30 s or 180 s on a lost cell), even when stop_event is set!
+        self.assertEqual(DEFAULT_MAX_STOP_RETRIES, 0)
+        for exc_cls in (Unreachable, NoAnswer, TimeoutError):
+            for method in ("stop", "gripper_stop", "servo_stop", "jog_stop"):
+                with self.subTest(method=method, exc=exc_cls.__name__):
+                    clk = _FakeClock()
+                    stop_ev = threading.Event()
+                    stop_ev.set()
+
+                    class _LostCell:
+                        def __init__(self) -> None:
+                            self.timeout_s = 30.0
+                            self.move_timeout_s = 600.0
+                            self.calls = 0
+                            self.timeouts_seen: list[float] = []
+
+                        def _fail_stop(self) -> str:
+                            self.calls += 1
+                            self.timeouts_seen.append(self.timeout_s)
+                            raise exc_cls("cell lost on shutdown")
+
+                        stop = _fail_stop
+                        gripper_stop = _fail_stop
+                        servo_stop = _fail_stop
+                        jog_stop = _fail_stop
+
+                    raw = _LostCell()
+                    rc = wrap_resilient_cell(
+                        raw, stop_event=stop_ev, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic
+                    )
+                    with self.assertRaises(exc_cls):
+                        getattr(rc, method)()
+                    self.assertEqual(raw.calls, 1, f"{method} must send ONE stop with NO retry loop by default!")
+                    self.assertEqual(raw.timeouts_seen, [5.0])
+                    self.assertEqual(raw.timeout_s, 15.0)
+                    self.assertEqual(clk.sleeps, [])
+                    self.assertEqual(rc.telemetry()["stop_retries"], 0)
+
+    def test_239_low2_default_never_auto_resumes_motion_on_noanswer_even_when_ready(self) -> None:
+        # Yubo 05:38 Low (2): if monitor STOP kills move_l/move_j/gripper_* causing NoAnswer while reconnect sees
+        # mode=='ready' (outage < 0.1 s), default ResilientCell MUST send 1 best-effort stop and NEVER auto-resume!
+        self.assertFalse(DEFAULT_ALLOW_UNANSWERED_MOVE_RESUME)
+        target = [0.24, 0.50, 0.25, 0.0, 1.0, 0.0, 0.0]
+
+        for op in ("move_l", "move_j", "move_c", "gripper_move", "gripper_open", "gripper_close"):
+            for exc_cls in (NoAnswer, TimeoutError, BrokenPipeError):
+                with self.subTest(op=op, exc=exc_cls.__name__):
+                    clk = _FakeClock()
+
+                    class _MonitorKilledMotionCell:
+                        def __init__(self) -> None:
+                            self.timeout_s = 30.0
+                            self.move_timeout_s = 600.0
+                            self.op_calls = 0
+                            self.stop_calls = 0
+                            self.gstop_calls = 0
+                            self.state_calls = 0
+
+                        def state(self) -> dict[str, Any]:
+                            self.state_calls += 1
+                            return _still_state(mode="ready", moving=False)
+
+                        def stop(self) -> str:
+                            self.stop_calls += 1
+                            return "stopped"
+
+                        def gripper_stop(self) -> str:
+                            self.gstop_calls += 1
+                            return "stopped"
+
+                        def move_l(self, pose, **_kw) -> str:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                        def move_j(self, joints, **_kw) -> str:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                        def move_c(self, via, pose, **_kw) -> str:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                        def gripper_move(self, width, force) -> dict[str, Any]:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                        def gripper_open(self) -> dict[str, Any]:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                        def gripper_close(self) -> dict[str, Any]:
+                            self.op_calls += 1
+                            raise exc_cls("killed by monitor STOP")
+
+                    raw = _MonitorKilledMotionCell()
+                    rc = wrap_resilient_cell(raw, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+                    self.assertFalse(rc.allow_unanswered_move_resume)
+                    with self.assertRaisesRegex(RuntimeError, "refusing to auto-resume"):
+                        if op == "move_l":
+                            rc.move_l(target)
+                        elif op == "move_j":
+                            rc.move_j([0.0] * 6)
+                        elif op == "move_c":
+                            rc.move_c(target, target)
+                        elif op == "gripper_move":
+                            rc.gripper_move(0.0148, 60.0)
+                        elif op == "gripper_open":
+                            rc.gripper_open()
+                        else:
+                            rc.gripper_close()
+
+                    self.assertEqual(raw.op_calls, 1, f"{op} MUST NEVER re-issue on {exc_cls.__name__}!")
+                    self.assertEqual(rc.telemetry()["move_retries"], 0)
+                    if op.startswith("gripper"):
+                        self.assertEqual(raw.gstop_calls, 1)
+                    else:
+                        self.assertEqual(raw.stop_calls, 1)
+
+    def test_239_optional_stop_latch_path_blocks_all_ops_except_stop(self) -> None:
+        clk = _FakeClock()
+
+        class _LatchTestCell:
+            def __init__(self) -> None:
+                self.timeout_s = 30.0
+                self.move_calls = 0
+                self.grip_calls = 0
+                self.state_calls = 0
+                self.stop_calls = 0
+                self.gstop_calls = 0
+                self.fail_first_move_unreach = False
+                self.on_first_move_drop = None
+
+            def state(self) -> dict[str, Any]:
+                self.state_calls += 1
+                return _still_state(mode="ready")
+
+            def move_l(self, pose, **_kw) -> str:
+                self.move_calls += 1
+                if self.fail_first_move_unreach and self.move_calls == 1:
+                    if callable(self.on_first_move_drop):
+                        self.on_first_move_drop()
+                    raise Unreachable("drop while monitor latches stop")
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict[str, Any]:
+                self.grip_calls += 1
+                return {"width": width}
+
+            def stop(self) -> str:
+                self.stop_calls += 1
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                self.gstop_calls += 1
+                return "stopped"
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "monitor_stop.latch"
+            raw = _LatchTestCell()
+            # Default stop_latch_path=None leaves behavior untouched
+            rc_none = ResilientCell(raw, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            self.assertIsNone(rc_none.stop_latch_path)
+            self.assertFalse(rc_none.telemetry()["stop_latch_active"])
+
+            # Empty string latch path rejected
+            with self.assertRaises(ValueError):
+                ResilientCell(raw, stop_latch_path="   ")
+
+            rc = wrap_resilient_cell(raw, stop_latch_path=latch, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            self.assertEqual(rc.stop_latch_path, latch)
+            self.assertFalse(rc.telemetry()["stop_latch_active"])
+
+            # Absent latch -> normal operations succeed
+            self.assertEqual(rc.state()["mode"], "ready")
+            self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+            self.assertEqual(rc.gripper_move(0.05, 40.0)["width"], 0.05)
+
+            # Monitor writes latch file -> EVERY non-stop op fails closed immediately with StopRequested!
+            latch.write_text("monitor STOP\n", encoding="utf-8")
+            self.assertTrue(rc.telemetry()["stop_latch_active"])
+            prev_counts = (raw.state_calls, raw.move_calls, raw.grip_calls)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.state()
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.gripper_move(0.05, 40.0)
+            self.assertEqual((raw.state_calls, raw.move_calls, raw.grip_calls), prev_counts)
+
+            # Stop commands MUST STILL execute even while stop latch is active!
+            self.assertEqual(rc.stop(), "stopped")
+            self.assertEqual(rc.gripper_stop(), "stopped")
+            self.assertEqual(raw.stop_calls, 1)
+            self.assertEqual(raw.gstop_calls, 1)
+
+            # Latch written mid-Unreachable drop aborts unsent move retry before re-sending!
+            latch.unlink()
+            raw2 = _LatchTestCell()
+            raw2.fail_first_move_unreach = True
+            raw2.on_first_move_drop = lambda: latch.write_text("STOP", encoding="utf-8")
+            rc2 = ResilientCell(raw2, stop_latch_path=latch, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            with self.assertRaises(StopRequested):
+                rc2.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            self.assertEqual(raw2.move_calls, 1)
 
 
 if __name__ == "__main__":
