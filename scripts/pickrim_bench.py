@@ -886,8 +886,11 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
     jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"hover_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
-    parts = colour_parts(jpeg, runner, st["tcp_pose"], colour, min_px=3000, pts_step=4, max_px=150000)
+    parts = colour_parts(jpeg, runner, st["tcp_pose"], colour, min_px=3000, pts_step=4, max_px=150000, use_detector=False)
+    ref_xy = expect["c"] if (expect is not None and "c" in expect) else hit[:2]
     if not parts:
+        if DETECTOR["path"] or (expect is not None and expect.get("from_det")):
+            record_det_veto(ref_xy, colour, f"no {colour} block in the hover photo")
         raise RuntimeError(f"no {colour} block in the hover photo")
     p = min(parts, key=lambda q: math.dist(q["c"], hit[:2]))
     off = math.dist(p["c"], hit[:2])
@@ -901,11 +904,13 @@ def block_at_hover(cell, runner, colour: str, hit, expect: dict | None = None) -
           f"{off * 1000:.0f} mm from the target; long axis at {math.degrees(p['long_yaw']):.0f} deg"
           f"{' (split from a touching block)' if p['split'] else ''}")
     if off > 0.025:
+        if DETECTOR["path"] or (expect is not None and expect.get("from_det")):
+            record_det_veto(ref_xy, colour, f"nearest {colour} block {off * 1000:.0f} mm away")
         raise RuntimeError(f"the nearest {colour} block in the close-up is {off * 1000:.0f} mm from the target")
     if not p["single"]:
         raise RuntimeError("the block under the camera isn't one block's size (lying on another?)")
     p["jpeg"] = jpeg
-    allb = sam_blocks(jpeg, runner, st["tcp_pose"], 1500, 150000)  # cached: FastSAM already ran on this photo
+    allb = sam_blocks(jpeg, runner, st["tcp_pose"], 1500, 150000, use_detector=False)  # cached: FastSAM already ran on this photo
     if allb:
         own = p["mask"] > 0
         others = np.zeros_like(own)
@@ -1054,83 +1059,237 @@ def fastsam_masks(jpeg: bytes):
         return None
 
 
-DETECTOR = {"path": None, "proc": None}  # --detector: our trained block detector (YOLO-seg), overhead photos only
+DETECTOR = {"path": None, "proc": None, "names": None}  # --detector: our trained block detector (YOLO-seg), overhead photos only
 DET_CLASSES = ["blue_open", "blue_closed", "black_open", "black_closed", "beige_open", "beige_closed"]
+_VALID_DET_COLOURS = ("blue", "black", "beige")
+_VALID_DET_FACES = ("open", "closed")
+DET_VETOES: list[tuple[tuple[float, float], str]] = []  # ((x, y), colour): close-up vetoed this (xy, colour)
+DET_VETO_RADIUS_M = 0.030  # 30 mm spatial tolerance for remembering a close-up colour veto
+DET_FACE_CONF_MIN = 0.55   # below this det_conf, don't override side_hint's heuristic with face_det
+DETECTOR_START_TIMEOUT_S = 30.0
+DETECTOR_CALL_TIMEOUT_S = 15.0
+DET_STATS = {"calls": 0, "detections": 0, "phantoms": 0, "vetoes": 0, "unknown_cls": 0,
+             "empty_fallbacks": 0, "errors": 0}
 _DET_CACHE: dict = {}
+_DET_AUDIT_SEEN: set[tuple[int, int]] = set()
+
+
+def is_det_vetoed(xy, colour: str) -> bool:
+    """True if a recent close-up vetoed `colour` within DET_VETO_RADIUS_M of `xy`."""
+    x, y = float(xy[0]), float(xy[1])
+    return any(c == colour and math.dist((x, y), vxy) < DET_VETO_RADIUS_M for vxy, c in DET_VETOES)
+
+
+def record_det_veto(xy, colour: str, reason: str = "") -> None:
+    """Remember a close-up colour disagreement at (xy, colour) so the survey skips re-hovering it."""
+    x, y = float(xy[0]), float(xy[1])
+    if is_det_vetoed((x, y), colour):
+        return
+    DET_VETOES.append(((x, y), str(colour)))
+    DET_STATS["vetoes"] += 1
+    print(f"   detector veto remembered: not {colour} at ({x:.3f}, {y:.3f})"
+          + (f" ({reason})" if reason else ""))
+
+
+def clear_det_vetoes(near_xy=None, radius_m: float = 0.040) -> None:
+    """Clear detector colour vetoes globally (near_xy is None) or within radius_m of a moved block."""
+    if near_xy is None:
+        DET_VETOES.clear()
+        return
+    x, y = float(near_xy[0]), float(near_xy[1])
+    DET_VETOES[:] = [(vxy, c) for vxy, c in DET_VETOES if math.dist((x, y), vxy) >= radius_m]
+
+
+def _is_colour_veto_error(e: BaseException, colour: str | None = None) -> bool:
+    msg = str(e).lower()
+    if "colour disagreement in close-up" in msg:
+        return True
+    if colour:
+        c = colour.lower()
+        return (f"no {c} block in the hover photo" in msg
+                or f"the nearest {c} block in the close-up is " in msg)
+    return ("block in the hover photo" in msg or "block in the close-up is " in msg)
+
+
+def _parse_det_class(cls_id, cls_name=None, names_map=None) -> tuple[str, str] | None:
+    """Map detector class ID / model.names entry to (colour, face), or None for unknown/out-of-range IDs."""
+    raw = None
+    if cls_name is not None:
+        raw = str(cls_name).strip()
+    elif names_map is not None:
+        try:
+            cid = int(cls_id)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(names_map, dict):
+            raw = str(names_map.get(cid, "")).strip()
+        elif isinstance(names_map, (list, tuple)) and 0 <= cid < len(names_map):
+            raw = str(names_map[cid]).strip()
+        else:
+            return None
+    else:
+        try:
+            cid = int(cls_id)
+        except (TypeError, ValueError):
+            return None
+        if 0 <= cid < len(DET_CLASSES):
+            raw = DET_CLASSES[cid]
+        else:
+            return None
+    if not raw:
+        return None
+    toks = [t for t in raw.lower().replace("-", "_").replace(" ", "_").split("_") if t]
+    colour = next((t for t in toks if t in _VALID_DET_COLOURS), None)
+    face = next((t for t in toks if t in _VALID_DET_FACES), None)
+    if colour is None or face is None:
+        return None
+    return colour, face
+
+
+def _det_colour_ok(col: str, hsv: np.ndarray, blk: dict, mask: np.ndarray) -> bool:
+    """Colour sanity check for a detector mask: rejects grey bin floor, shadows, and pink fingertips
+    without rejecting shaded/lit real blocks."""
+    h, s, v = hsv[..., 0][mask], hsv[..., 1][mask], hsv[..., 2][mask]
+    if len(h) == 0:
+        return False
+    # Reject pink gripper fingertips (tip_windows: H >= 150, S > 110, V > 110)
+    if float(((h >= 145) & (s >= 80) & (v >= 80)).mean()) >= 0.25:
+        return False
+    fr = {k: float(m[mask].mean()) for k, m in blk.items()}
+    if col == "blue":
+        return fr["blue"] >= 0.15 or float(((h >= 90) & (h <= 142) & (s >= 40) & (v >= 25)).mean()) >= 0.20
+    if col == "black":
+        return fr["black"] >= 0.15 and fr["blue"] < 0.50 and fr["beige"] < 0.50
+    if col == "beige":
+        hh, ss, vv = float(np.median(h)), float(np.median(s)), float(np.median(v))
+        warm = 8 <= hh <= 38 and 12 <= ss <= 110 and vv >= 45 and fr["blue"] < 0.20
+        return fr["beige"] >= 0.15 or warm
+    return False
+
+
+def _readline_timeout(stream, timeout_s: float) -> str:
+    """Read one line from a subprocess pipe with a bounded timeout (no hang on stalled model load/inference)."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return stream.readline()
+    import select
+    ready, _, _ = select.select([fd], [], [], timeout_s)
+    if not ready:
+        raise TimeoutError(f"detector timed out after {timeout_s:.1f} s")
+    return stream.readline()
+
+
+def _kill_detector_proc() -> None:
+    proc = DETECTOR.get("proc")
+    if proc and proc is not False:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    DETECTOR["proc"] = False
+
+
+def check_detector_ready(path: str | None) -> tuple[bool, str]:
+    """Startup check for --detector: verifies model file and FastSAM/detector runner exist before launching."""
+    if not path:
+        return False, "no detector model path"
+    p = Path(path)
+    if not p.is_file():
+        return False, f"detector model not found: {p}"
+    if not FASTSAM_PY or not Path(FASTSAM_PY).exists():
+        return False, f"FASTSAM_PY not found ({FASTSAM_PY or 'unset'})"
+    if not Path(FASTSAM_SCRIPT).is_file():
+        return False, f"detector server script not found: {FASTSAM_SCRIPT}"
+    return True, "ok"
+
+
+def _det_audit_once(jpeg: bytes, det, *, phantoms: int = 0, unknown_cls: int = 0, empty_fallback: bool = False) -> None:
+    """Record per-photo detector stats once even when survey2 queries blue/black/beige on the same image."""
+    key = (DETECTOR["path"], hash(jpeg))
+    tok = (key, id(det))
+    if tok in _DET_AUDIT_SEEN:
+        return
+    if len(_DET_AUDIT_SEEN) > 16:
+        _DET_AUDIT_SEEN.clear()
+    _DET_AUDIT_SEEN.add(tok)
+    if key not in _DET_CACHE:
+        DET_STATS["calls"] += 1
+        DET_STATS["detections"] += int(len(det[0]))
+    DET_STATS["phantoms"] += phantoms
+    DET_STATS["unknown_cls"] += unknown_cls
+    if empty_fallback:
+        DET_STATS["empty_fallbacks"] += 1
 
 
 def detector_blocks(jpeg: bytes):
-    """(masks N x H x W, class ids N, confidences N) from the trained detector (seg_masks.py --model, segvenv), or None.
-    Trained 2026-12-13 on copy-paste piles of real cut-outs from the bench's overhead photos (det/): exam photos of
-    14-block piles found 12-14 (FastSAM + colour rules: 3-13)."""
+    """(masks N x H x W, class ids N, confidences N[, names N]) from the trained detector (seg_masks.py --model,
+    segvenv), or None. Trained 2026-12-13 on copy-paste piles of real cut-outs from the bench's overhead photos."""
     if not DETECTOR["path"] or DETECTOR["proc"] is False:
         return None
-    key = hash(jpeg)
+    key = (DETECTOR["path"], hash(jpeg))
     if key in _DET_CACHE:
         return _DET_CACHE[key]
     import subprocess
     import tempfile
+    tmp_path = None
     try:
         OUT.mkdir(parents=True, exist_ok=True)
         if DETECTOR["proc"] is None:
-            DETECTOR["proc"] = subprocess.Popen(
-                [FASTSAM_PY, FASTSAM_SCRIPT, "--serve", str(OUT / "detout"), "--model", DETECTOR["path"]],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(OUT / "detector.log", "a"), text=True,
-                bufsize=1, cwd=str(Path(FASTSAM_SCRIPT).resolve().parent))
-            line = DETECTOR["proc"].stdout.readline().strip()
+            ok, why = check_detector_ready(DETECTOR["path"])
+            if not ok:
+                raise FileNotFoundError(why)
+            with open(OUT / "detector.log", "a") as errf:
+                DETECTOR["proc"] = subprocess.Popen(
+                    [FASTSAM_PY, FASTSAM_SCRIPT, "--serve", str(OUT / "detout"), "--model", DETECTOR["path"]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True,
+                    bufsize=1, cwd=str(Path(FASTSAM_SCRIPT).resolve().parent))
+            line = _readline_timeout(DETECTOR["proc"].stdout, DETECTOR_START_TIMEOUT_S).strip()
             if line != "ready":
                 raise RuntimeError(f"detector server said {line!r}")
             print(f"   block detector ready ({Path(DETECTOR['path']).name})")
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False, dir=str(OUT)) as f:
             f.write(jpeg)
-        DETECTOR["proc"].stdin.write(f.name + "\n")
+            tmp_path = f.name
+        DETECTOR["proc"].stdin.write(tmp_path + "\n")
         DETECTOR["proc"].stdin.flush()
-        out = DETECTOR["proc"].stdout.readline().split()
-        os.unlink(f.name)
-        d = np.load(out[0])
-        res = (d["masks"], d["cls"], d["conf"])
+        out = _readline_timeout(DETECTOR["proc"].stdout, DETECTOR_CALL_TIMEOUT_S).split()
+        if not out:
+            raise RuntimeError("detector server closed stdout without output")
+        with np.load(out[0]) as d:
+            if "names" in d:
+                res = (d["masks"], d["cls"], d["conf"], d["names"])
+            else:
+                res = (d["masks"], d["cls"], d["conf"])
+        DET_STATS["calls"] += 1
+        DET_STATS["detections"] += int(len(res[0]))
         if len(_DET_CACHE) > 8:
             _DET_CACHE.clear()
         _DET_CACHE[key] = res
         return res
     except Exception as e:  # noqa: BLE001 - the bench goes on with FastSAM + colour rules
+        DET_STATS["errors"] += 1
         print(f"   !! block detector unavailable ({type(e).__name__}: {e}): FastSAM + colour rules instead")
-        DETECTOR["proc"] = False
+        _kill_detector_proc()
         return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
-def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
-    """FastSAM masks -> blocks: block-coloured (majority of its pixels blue / black / beige), inside the gripper-free
-    view, min..max px. Each: (mask, colour, info) where info = _part_info (centre, long, short, long yaw); 'single' =
-    one block's size. Nested duplicates (a block and a part of it) keep the one nearest a block's size. None if
-    FastSAM is unavailable."""
-    import cv2
-    det = detector_blocks(jpeg) if DETECTOR["path"] and float(tcp_pose[2]) > 0.25 else None  # overhead view only
-    masks = det[0] if det is not None else fastsam_masks(jpeg)
-    if masks is None:
-        return None
-    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    h, w = img.shape[:2]
-    if masks.shape[1:] != (h, w):
-        return None
-    cm = _main_defect().colour_masks(img)
-    blk = {"blue": cm["blue"], "black": cm["black"] & ~cm["blue"], "beige": cm["beige"]}
-    keep = gripper_free_mask(h, w).astype(bool)
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+def _extract_fastsam_cands(masks, img, hsv, blk, keep, runner, w: int, h: int, tcp_pose, min_px: int, max_px: int):
     cands = []
-    for j, m in enumerate(masks):
+    for m in masks:
         m = (m > 0) & keep
         a = int(m.sum())
         if not min_px <= a <= max_px:
-            continue
-        if det is not None:  # the detector's own class: colour and side up, no colour thresholds
-            col, face = DET_CLASSES[int(det[1][j])].split("_")
-            inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
-            if inf is None:
-                continue
-            cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": is_single(col, inf[1], inf[2]),
-                          "err": abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col)),
-                          "px": a, "face_det": face, "det_conf": float(det[2][j])})
             continue
         fr = {k: float(v[m].mean()) for k, v in blk.items()}
         col = max(fr, key=fr.get)
@@ -1151,11 +1310,79 @@ def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int):
         single = is_single(col, inf[1], inf[2])
         err = abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col))
         cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": single, "err": err, "px": a})
-    cands.sort(key=lambda c: (not c["single"], c["err"]))
+    return cands
+
+
+def sam_blocks(jpeg: bytes, runner, tcp_pose, min_px: int, max_px: int, *, use_detector: bool = True):
+    """FastSAM (or overhead --detector) masks -> blocks: block-coloured inside the gripper-free view, min..max px.
+    Each: (mask, colour, info) where info = _part_info (centre, long, short, long yaw); 'single' = one block's size.
+    Nested duplicates keep the highest-confidence (detector, class-agnostic NMS) or best-sized (FastSAM). None if
+    FastSAM is unavailable."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    cm = _main_defect().colour_masks(img)
+    blk = {"blue": cm["blue"], "black": cm["black"] & ~cm["blue"], "beige": cm["beige"]}
+    keep = gripper_free_mask(h, w).astype(bool)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+    det = detector_blocks(jpeg) if (use_detector and DETECTOR["path"] and float(tcp_pose[2]) > 0.25) else None  # overhead view only
+    use_det = False
+    cands = []
+    if det is not None and len(det[0]) > 0 and det[0].shape[1:] == (h, w):
+        use_det = True
+        det_names = det[3] if len(det) >= 4 else None
+        names_map = det_names if isinstance(det_names, dict) else DETECTOR.get("names")
+        phantoms = unknown_cls = 0
+        for j, m in enumerate(det[0]):
+            m = (m > 0) & keep
+            a = int(m.sum())
+            if not min_px <= a <= max_px:
+                continue
+            cls_name = det_names[j] if (det_names is not None and not isinstance(det_names, dict) and j < len(det_names)) else None
+            parsed = _parse_det_class(det[1][j], cls_name=cls_name, names_map=names_map)
+            if parsed is None:
+                unknown_cls += 1
+                continue
+            col, face = parsed
+            if not _det_colour_ok(col, hsv, blk, m):
+                phantoms += 1
+                continue
+            inf = _part_info(runner, m.astype(np.uint8), w, h, tcp_pose)
+            if inf is None:
+                continue
+            cands.append({"mask": m.astype(np.uint8), "colour": col, "info": inf, "single": is_single(col, inf[1], inf[2]),
+                          "err": abs(inf[1] - BLOCK_LONG_MM.get(col, 60.0)) + abs(inf[2] - runner.grasp_width_mm_for_color(col)),
+                          "px": a, "face_det": face, "det_conf": float(det[2][j]), "from_det": True})
+        _det_audit_once(jpeg, det, phantoms=phantoms, unknown_cls=unknown_cls, empty_fallback=(len(cands) == 0))
+        if not cands:
+            # L3: if every detector mask was filtered out (unknown/phantom), let FastSAM check before declaring empty
+            fmasks = fastsam_masks(jpeg)
+            if fmasks is not None and fmasks.shape[1:] == (h, w):
+                use_det = False
+                cands = _extract_fastsam_cands(fmasks, img, hsv, blk, keep, runner, w, h, tcp_pose, min_px, max_px)
+    else:
+        if det is not None:
+            # L3: 0 detector detections -> fall back cleanly to FastSAM (not straight to colour thresholds)
+            _det_audit_once(jpeg, det, empty_fallback=True)
+        masks = fastsam_masks(jpeg)
+        if masks is None or masks.shape[1:] != (h, w):
+            return None
+        cands = _extract_fastsam_cands(masks, img, hsv, blk, keep, runner, w, h, tcp_pose, min_px, max_px)
+
+    if use_det:
+        # L1: class-agnostic post-NMS — highest detector confidence always wins overlapping masks across classes
+        cands.sort(key=lambda c: (-c["det_conf"], not c["single"], c["err"]))
+    else:
+        cands.sort(key=lambda c: (not c["single"], c["err"]))
     kept = []
-    for c in cands:  # duplicates: keep the best-sized of masks that mostly overlap
-        if any(float((c["mask"] & k["mask"]).sum()) / c["px"] > 0.5 for k in kept):
-            continue
+    for c in cands:  # duplicates: keep highest-conf (detector) or best-sized (FastSAM) of overlapping masks
+        if use_det:
+            if any(float((c["mask"] & k["mask"]).sum()) / max(1, min(c["px"], k["px"])) > 0.5 for k in kept):
+                continue
+        else:
+            if any(float((c["mask"] & k["mask"]).sum()) / c["px"] > 0.5 for k in kept):
+                continue
         kept.append(c)
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     for c in kept:  # touching another block of its colour: a REJECT on it gets a second look on its own
@@ -1221,13 +1448,13 @@ def busbar_yaw(hsv, mask, runner, w: int, h: int, tcp_pose, min_px: int):
 
 
 def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, pts_step: int = 3,
-                 max_px: int = 15000) -> list[dict]:
+                 max_px: int = 15000, *, use_detector: bool = True) -> list[dict]:
     """Every <colour> block in a photo, blocks that touch split apart by block size. Each part: centre (base xy, on
     the block-top plane), long/short side (mm), long axis yaw, its floor points, single (one block's size)."""
     import cv2
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     h, w = img.shape[:2]
-    sb_ = sam_blocks(jpeg, runner, tcp_pose, max(200, min_px // 2), max_px)
+    sb_ = sam_blocks(jpeg, runner, tcp_pose, max(200, min_px // 2), max_px, use_detector=use_detector)
     if sb_ is not None:
         parts = []
         for c in sb_:
@@ -1257,6 +1484,7 @@ def colour_parts(jpeg: bytes, runner, tcp_pose, colour: str, min_px: int = 300, 
                 parts.append({"colour": colour, "mask": pm, "c": inf[0], "long": inf[1], "short": inf[2],
                               "long_yaw": inf[3], "single": is_single(colour, inf[1], inf[2]),
                               "split": c["touching"] or len(pieces) > 1, "sam": True, "face_det": c.get("face_det"),
+                              "det_conf": c.get("det_conf"), "from_det": bool(c.get("from_det")),
                               "pts": _deproject(runner, us[::pts_step], vs[::pts_step], w, h, tcp_pose)})
         _axes_from_busbar(img, parts, runner, w, h, tcp_pose, min_px)
         return parts
@@ -1459,7 +1687,7 @@ def evaluate_part(runner, part: dict, colour: str, w3: float, yaw: float, obstac
 
 DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once nothing can go into a box)
 IN_BIN_COUNT = -1  # blocks the last survey saw inside the bin (any state)
-STATS = {"kit": 0, "reject": 0, "flip": 0, "isolate": 0, "nudge": 0}
+STATS = {"kit": 0, "reject": 0, "flip": 0, "isolate": 0, "nudge": 0, "detector": DET_STATS}
 SURVEY_EXTRA_AIR_M = 0.003  # the survey's pickable verdict keeps this much more air than the grasp itself
 UNSURE_AT: list = []  # whole run: where an inspection gave no verdict (a block stays put while set aside)
 
@@ -1485,7 +1713,8 @@ def side_hint(hsv, part: dict) -> str:
     """'open' / 'closed' / '?' from the bin-wide photo: the open side shows the busbar and screws."""
     import cv2
     if part.get("face_det"):  # the trained detector's call (overhead photos with --detector)
-        return part["face_det"]
+        if part.get("det_conf") is None or float(part["det_conf"]) >= DET_FACE_CONF_MIN:
+            return part["face_det"]
     if part["colour"] == "beige":
         return "?"
     cnts = cv2.findContours(part["mask"], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
@@ -1521,6 +1750,10 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         x, y = float(p["c"][0]), float(p["c"][1])
         if not (sb.x_min < x < sb.x_max and sb.y_min < y < sb.y_max):
             p["why"] = "outside"
+            continue
+        if is_det_vetoed((x, y), p["colour"]):
+            p["why"], p["by"] = "vetoed", "closeup"
+            print(f"   {p['colour']} ({x:.3f}, {y:.3f}): skipped - close-up vetoed this colour here")
             continue
         if any(math.dist((x, y), d) < 0.02 for d in SKIPPED):
             p["why"], p["by"] = "blocked", "walls"
@@ -1558,15 +1791,17 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         # box-able first: looks open > unknown > looks closed; isolated before touching (those need setting apart
         # before a verdict); known closed side up last
         rank = {"open": 0, "?": 1, "closed": 2}[p["hint"]] + (0.5 if p["split"] else 0.0) + (3 if known_closed((x, y)) else 0)
-        cands.append((rank, ev[2][0], math.dist((x, y), (0.242, 0.589)), p))
+        det_tie = -float(p["det_conf"]) if p.get("det_conf") is not None else 0.0
+        cands.append((rank, ev[2][0], det_tie, math.dist((x, y), (0.242, 0.589)), p))
         print(f"   {tag}: PICKABLE ({ev[0]} grip, claw {ev[2][5]:+d} deg off)"
               + {"open": ", looks OPEN side up", "closed": ", looks closed side up", "?": ""}[p["hint"]]
+              + (f" [det {p['det_conf']:.2f}]" if p.get("det_conf") is not None else "")
               + (" [inspected: closed side up, later]" if known_closed((x, y)) else ""))
     global IN_BIN_COUNT, CAM1_LEFT
-    IN_BIN_COUNT = sum(1 for p in parts if p.get("why") != "outside")
+    IN_BIN_COUNT = sum(1 for p in parts if p.get("why") not in ("outside", "vetoed"))
     CAM1_LEFT = sum(1 for p in parts if p.get("by") == "cam1")
-    cands.sort(key=lambda c: c[:3])
-    ranked = [c[3] for c in cands]
+    cands.sort(key=lambda c: c[:4])
+    ranked = [c[4] for c in cands]
     annotate_survey(ref_jpeg, parts, ranked[0] if ranked else None)
     return ranked, parts
 
@@ -1962,19 +2197,20 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
     keep = gripper_free_mask(h, w)
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     blk = np.zeros((h, w), np.uint8)
-    sb_ = sam_blocks(jpeg, runner, tcp_pose, 200, 15000)
-    for c in (sb_ or []):  # FastSAM: every block-coloured object of a block's size or a cluster's
+    sb_sam = sam_blocks(jpeg, runner, tcp_pose, 200, 15000, use_detector=False)
+    for c in (sb_sam or []):  # FastSAM: every block-coloured object of a block's size or a cluster's
         blk[c["mask"] > 0] = 1
-    if sb_ is not None:  # ... and every block-SIZED outline whatever its colour: under bright light beige blocks fail
-        for mk in (fastsam_masks(jpeg) if fastsam_masks(jpeg) is not None else []):  # the colour test (live 05:31: a
-            mk = (mk > 0) & (keep > 0)                                                # fingertip landed on one)
+    if sb_sam is not None:  # ... and every block-SIZED outline whatever its colour: under bright light beige blocks fail
+        fsm = fastsam_masks(jpeg)
+        for mk in (fsm if fsm is not None else []):  # the colour test (live 05:31: a
+            mk = (mk > 0) & (keep > 0)               # fingertip landed on one)
             a = int(mk.sum())
             if not 400 <= a <= 12000:
                 continue
             inf = _part_info(runner, mk.astype(np.uint8), w, h, tcp_pose)
             if inf is not None and 35.0 <= inf[1] <= 90.0 and 25.0 <= inf[2] <= 65.0:
                 blk[mk] = 1
-    for col in (() if sb_ is not None else ("blue", "black", "beige")):
+    for col in (() if sb_sam is not None else ("blue", "black", "beige")):
         mc = ((m[col] & ~m["blue"]) if col == "black" else m[col]).astype(np.uint8) * keep
         mc = cv2.morphologyEx(mc, cv2.MORPH_OPEN, k5)
         n, lab, st, _ = cv2.connectedComponentsWithStats(mc)
@@ -1988,6 +2224,12 @@ def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
                 # where its fingers go (false 'neighbour'), and wall shading as slivers.
                 if inf is not None and inf[2] >= 18.0 and inf[1] >= 25.0:
                     blk[comp > 0] = 1
+    if DETECTOR["path"] and float(tcp_pose[2]) > 0.25:
+        # M1: the detector ONLY ADDS obstacles on top of FastSAM / colour-threshold masks (never drops missed blocks)
+        sb_det = sam_blocks(jpeg, runner, tcp_pose, 200, 15000, use_detector=True)
+        for c in (sb_det or []):
+            if c.get("from_det"):
+                blk[c["mask"] > 0] = 1
     vs, us = np.nonzero(blk[::4, ::4])
     pts = []
     for u, v in zip(us * 4, vs * 4):
@@ -2201,6 +2443,8 @@ def nudge(cell, runner, stop, plan) -> bool:
            opening_mm=0.0, min_fingertip_floor_m=0.002, label="nudge:drag")
     move_l(runner, [float(end[0]), float(end[1]), transit], q, stop, check_walls=True, opening_mm=0.0,
            monotonic_z_dir="up", label="nudge:up")
+    for pt in (b["c"], press, end, dest):
+        clear_det_vetoes(pt, radius_m=0.050)
     return True
 
 
@@ -2627,6 +2871,8 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     if not release_check(cell, runner, stop, empty_ref):
         end_run(cell, STUCK_MSG, StuckBlock)
     BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
+    clear_det_vetoes(part["c"], radius_m=0.040)
+    clear_det_vetoes(dest, radius_m=0.040)
     return dest
 
 
@@ -2660,6 +2906,9 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     if not release_check(cell, runner, stop, empty_ref):
         end_run(cell, STUCK_MSG, StuckBlock)
     STATS["kit" if route == "KIT" else "reject"] += 1
+    tgt_xyz = getattr(runner, "_target_xyz", None)
+    if tgt_xyz is not None:
+        clear_det_vetoes(tgt_xyz[:2], radius_m=0.040)
     print(f"   {route} done ({colour}); kit drops {getattr(runner, '_kit_drop_count', 0)}, "
           f"reject drops {getattr(runner, '_reject_drop_count', 0)}")
     return True
@@ -2667,11 +2916,20 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
 
 def inspect_at_hover(cell, runner, stop, cand: dict):
     colour = cand["colour"]
-    print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}) -> hover and inspect")
+    det_tag = f" [det {cand['det_conf']:.2f}]" if cand.get("det_conf") is not None else ""
+    print(f"   target: {colour} block at ({cand['c'][0]:.3f}, {cand['c'][1]:.3f}){det_tag} -> hover and inspect")
     hover_over(cell, runner, stop, cand["c"], colour)
-    part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+    try:
+        part = block_at_hover(cell, runner, colour, runner._target_xyz, expect=cand)
+    except RuntimeError as e:
+        if (DETECTOR["path"] or cand.get("from_det")) and _is_colour_veto_error(e, colour):
+            record_det_veto(cand["c"], colour, str(e))
+        raise
     part["survey_pts"] = cand.get("pts")
     res = inspect_part(part)
+    if res.get("color") not in (None, colour) and (DETECTOR["path"] or cand.get("from_det")):
+        record_det_veto(cand["c"], colour, f"inspector sees {res.get('color')}, not {colour}")
+        raise RuntimeError(f"colour disagreement in close-up: inspector sees {res.get('color')}, not {colour}")
     route = decide(res, colour)
     if route == "UNKNOWN":  # one more look
         time.sleep(0.5)
@@ -3016,6 +3274,8 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             print(f"   pick try {attempt} failed: {e}")
             if "descent stopped" in str(e) or attempt == 6:
                 return False
+            if (DETECTOR["path"] or DET_VETOES) and part is None and _is_colour_veto_error(e):
+                continue
             if "clears the walls" in str(e) and part is not None:  # this block can't be gripped here: the next one
                 SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
                 print("   setting this block aside for this cycle: the next candidate (or a nudge)")
@@ -3219,6 +3479,11 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
                         label="rim:up")
     if not release_check(cell, runner, stop, empty_ref):
         end_run(cell, STUCK_MSG, StuckBlock)
+    tgt_xyz = getattr(runner, "_target_xyz", None)
+    if tgt_xyz is not None:
+        clear_det_vetoes(tgt_xyz[:2], radius_m=0.040)
+    spot_land, _, inward_land = rim_spot(0.0, wall, along)
+    clear_det_vetoes(spot_land + inward_land * LANDING_IN_M, radius_m=0.050)
     photo_landing(cell, runner, stop, "pickrim_result")
     return True  # stays over the bin: the next cycle starts there (no trip to the old staging pad)
 
@@ -3231,8 +3496,12 @@ def kit_until_empty(cell, runner, stop, args) -> int:
         n += 1
         res = kit_cycle(cell, runner, stop, args, n)
         print(f"   cycle {n} took {cycle_times()}")
+        det_s = ""
+        if DETECTOR["path"] or DET_STATS["calls"]:
+            det_s = (f" | det calls {DET_STATS['calls']}, dets {DET_STATS['detections']}, "
+                     f"phantoms {DET_STATS['phantoms']}, vetoes {DET_STATS['vetoes']}")
         print(f"   so far: kit {STATS['kit']}, reject {STATS['reject']}, flips {STATS['flip']}, "
-              f"set apart {STATS['isolate']}, nudges {STATS['nudge']}")
+              f"set apart {STATS['isolate']}, nudges {STATS['nudge']}{det_s}")
         if getattr(cell, "halted", None) or stop.is_set():
             print(f"\nstopping: {getattr(cell, 'halted', None) or 'stop requested'}")
             return 1
@@ -3358,8 +3627,15 @@ def main() -> int:
         print(f"--fast: free-space move_l {FAST['lin']:.2f} m/s (tips >= {FAST['clear_m'] * 100:.0f} cm over the rims), "
               f"move_j {runner.move_j_speed:.2f} rad/s - review build")
     if args.detector:
-        DETECTOR["path"] = str(Path(args.detector).resolve())
-        print(f"block detector: {DETECTOR['path']} (overhead survey photos)")
+        det_path = str(Path(args.detector).resolve())
+        ok_det, why_det = check_detector_ready(det_path)
+        if ok_det:
+            DETECTOR["path"] = det_path
+            print(f"block detector: {DETECTOR['path']} (overhead survey photos)")
+        else:
+            DET_STATS["errors"] += 1
+            DETECTOR["path"] = None
+            print(f"   !! block detector disabled ({why_det}): FastSAM + colour rules instead")
     im = args.inspector_model
     if im is None:
         live = REPO / "data" / "inspector" / "model_live.json"
