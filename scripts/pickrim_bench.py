@@ -2892,6 +2892,8 @@ def black_metal_excess(d, crop, block):
 # Blue 0.65 (Stanley, 12-13): blue 1 (all metal missing) has no busbar, so its side reads 0.51-0.60 every look; at
 # 0.60 it passed as open and was KITTED (flip test flip5mm_c, 14:57). Today's good open blues: 0.74-1.00.
 FACE_UNSURE = {"blue": 0.65}
+FACE_UNSURE_BLUE_METAL = 0.010  # ... only with metal under this (antigravity's sweep, 12-13: blue 1 18/18 at metal
+                                # <= 0.0032 and face <= 0.606; good open blues 0/28, one at face 0.645 has metal 0.054)
 
 
 def decide(res: dict, colour: str) -> str:
@@ -2902,7 +2904,10 @@ def decide(res: dict, colour: str) -> str:
         return "UNKNOWN"
     # NO metal-based override of the side: an open block with its metal MISSING (a defect) has no busbar either -
     # treating that as 'closed' flipped a visible defect, again and again (live 04:5x). An unsure side: look again.
-    if res.get("face_conf", 1.0) < FACE_UNSURE.get(res.get("color"), 0.6):
+    unsure_at = FACE_UNSURE.get(res.get("color"), 0.6)
+    if res.get("color") == "blue" and res.get("metal", 1.0) >= FACE_UNSURE_BLUE_METAL:
+        unsure_at = 0.6  # the higher line only for a blue face with (almost) no metal: blue 1's signature
+    if res.get("face_conf", 1.0) < unsure_at:
         print(f"   unsure which side is up ({face} {res.get('face_conf'):.2f}): look again")
         return "UNKNOWN"
     if (face == "closed" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 0.0) >= 0.015

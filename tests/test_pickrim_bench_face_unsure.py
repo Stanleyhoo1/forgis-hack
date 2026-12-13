@@ -14,8 +14,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pickrim_bench as pb  # noqa: E402
 
 
-def _res(color, face, conf, intact=True):
-    return {"color": color, "face": face, "face_conf": conf, "intact": intact, "metal": 0.002}
+def _res(color, face, conf, intact=True, metal=0.002):
+    return {"color": color, "face": face, "face_conf": conf, "intact": intact, "metal": metal}
 
 
 @pytest.mark.parametrize("conf", [0.55, 0.60, 0.64])
@@ -32,3 +32,8 @@ def test_good_open_blues_still_kit(conf):
 def test_other_colours_keep_0_60(color):
     assert pb.decide(_res(color, "open", 0.62), color) == "KIT"
     assert pb.decide(_res(color, "open", 0.58), color) == "UNKNOWN"
+
+
+def test_a_good_blue_with_metal_keeps_the_0_60_line():
+    """antigravity's labelled good blue: face 0.645, metal 0.054 -> KIT (the 0.65 line is only for metal < 0.010)."""
+    assert pb.decide(_res("blue", "open", 0.645, metal=0.054), "blue") == "KIT"
