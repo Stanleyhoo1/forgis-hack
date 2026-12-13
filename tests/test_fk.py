@@ -460,6 +460,14 @@ class TestOrchestratorContract(unittest.TestCase):
         per = (time.perf_counter() - t0) / 10
         self.assertLess(per, 0.05, f"{per * 1000:.1f} ms per 45-row batch")
 
+    def test_keep_out_fast_enough_for_the_servo_loop(self):
+        rows = [HOME.tolist()] * 45
+        t0 = time.perf_counter()
+        for _ in range(5):
+            self.assertTrue(fk.check_batch(rows, floor=TABLE, keep_out=True)[0])
+        per = (time.perf_counter() - t0) / 5
+        self.assertLess(per, 0.05, f"{per * 1000:.1f} ms per 45-row batch with keep_out")
+
 
 class TestKeepOut(unittest.TestCase):
     def test_off_by_default(self):

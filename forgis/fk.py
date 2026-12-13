@@ -461,20 +461,28 @@ def _in_box(xy, box) -> bool:
     return box is None or (box[0][0] <= xy[0] <= box[0][1] and box[1][0] <= xy[1] <= box[1][1])
 
 
-def _box_dist(p: np.ndarray, box) -> float:
-    return float(np.linalg.norm([max(lo - v, 0.0, v - hi) for v, (lo, hi) in zip(p, box)]))
-
-
 def _segment_box_dist(a: np.ndarray, b: np.ndarray, box) -> float:
-    """Shortest distance between segment a-b and an axis-aligned box (0 inside); convex along the segment."""
-    lo, hi = 0.0, 1.0
-    for _ in range(40):
-        m1, m2 = lo + (hi - lo) / 3, hi - (hi - lo) / 3
-        if _box_dist(a + m1 * (b - a), box) <= _box_dist(a + m2 * (b - a), box):
-            hi = m2
-        else:
-            lo = m1
-    return min(_box_dist(a, box), _box_dist(b, box), _box_dist(a + (lo + hi) / 2 * (b - a), box))
+    """Shortest distance between segment a-b and an axis-aligned box (0 inside)."""
+    return float(_segment_box_dists(np.asarray(a, float)[None], np.asarray(b, float)[None],
+                                    np.array([[r[0] for r in box]]), np.array([[r[1] for r in box]]))[0])
+
+
+def _segment_box_dists(a: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Row-wise distance between segments a-b and boxes lo-hi, all (n, 3). Point-box distance is convex along a
+    segment, so a ternary search finds its minimum (30 rounds: within (2/3)^30 of the length, ~3 um at 0.6 m)."""
+    d = b - a
+
+    def dist(t):
+        p = a + t[:, None] * d
+        return np.linalg.norm(np.maximum(np.maximum(lo - p, p - hi), 0.0), axis=1)
+
+    t0, t1 = np.zeros(len(a)), np.ones(len(a))
+    for _ in range(30):
+        m1, m2 = t0 + (t1 - t0) / 3, t1 - (t1 - t0) / 3
+        left = dist(m1) <= dist(m2)
+        t1 = np.where(left, m2, t1)
+        t0 = np.where(left, t0, m1)
+    return np.minimum.reduce([dist(np.zeros(len(a))), dist(np.ones(len(a))), dist((t0 + t1) / 2)])
 
 
 def keep_out_parts(f: dict[str, np.ndarray]):
@@ -494,8 +502,11 @@ def keep_out_parts(f: dict[str, np.ndarray]):
 
 def keep_out_clearance(f: dict[str, np.ndarray]) -> list[tuple[float, str, str]]:
     """(gap m (< 0: inside), part, box) for every part and box."""
-    return [(_segment_box_dist(a, b, box) - r, name, bname)
-            for name, a, b, r in keep_out_parts(f) for bname, box in KEEP_OUT_BOXES]
+    pairs = [(part, box) for part in keep_out_parts(f) for box in KEEP_OUT_BOXES]
+    gaps = _segment_box_dists(np.array([p[1] for p, _ in pairs]), np.array([p[2] for p, _ in pairs]),
+                              np.array([[r[0] for r in b[1]] for _, b in pairs]),
+                              np.array([[r[1] for r in b[1]] for _, b in pairs]))
+    return [(float(g) - p[3], p[0], b[0]) for g, (p, b) in zip(gaps, pairs)]
 
 
 def evaluate(positions, current=None, dt: float = DEFAULT_DT_S, times=None, floor=None,
