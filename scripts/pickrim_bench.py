@@ -1637,6 +1637,8 @@ def open_to_release(runner, stop) -> None:
 GRIP = "auto"  # --grip: close across the block's short side (46.5 mm), its long side (60 mm), or whichever fits
 SQUEEZE_MM = 20.0  # --squeeze: close target this far INSIDE the block's width (our soft tips give way: 7 mm held nothing)
 GRIP_FORCE_N = 40.0  # --grip-force
+SQUEEZE_SHORT_MM = 28.0  # --squeeze-short: the short grip (fingers on the notched long sides) slipped out at 20 mm
+GRIP_FORCE_SHORT_N = 60.0  # --grip-force-short
 RECLOSE_STEP_M = 0.001  # on a miss at the bottom: open, step down this much, close again
 
 
@@ -1688,10 +1690,11 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
         print(f"   photo before closing: {pb}")
     except Exception as e:
         print(f"   (no bottom photo: {e})")
-    target_mm = max(grasp_w - SQUEEZE_MM, 15.0)
+    sq, force = (SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N) if side == "short" else (SQUEEZE_MM, GRIP_FORCE_N)
+    target_mm = max(grasp_w - sq, 15.0)
     target_m = g.reading_m_for_actual_mm(target_mm)
-    res = cell.gripper_move(target_m, GRIP_FORCE_N)
-    print(f"   squeeze: close to {target_mm:.1f} mm ({SQUEEZE_MM:.0f} mm inside the block) at {GRIP_FORCE_N:.0f} N -> "
+    res = cell.gripper_move(target_m, force)
+    print(f"   squeeze ({side} grip): close to {target_mm:.1f} mm ({sq:.0f} mm inside the block) at {force:.0f} N -> "
           f"holding {res.get('holding') if isinstance(res, dict) else '?'}, reached_goal "
           f"{res.get('reached_goal') if isinstance(res, dict) else '?'}")
     time.sleep(0.5)
@@ -2096,7 +2099,9 @@ def main() -> int:
     ap.add_argument("--grip", choices=("auto", "short", "long"), default="auto",
                     help="close across the block's short side (46.5 mm), long side (60 mm) or whichever fits the walls")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
-    ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N")
+    ap.add_argument("--grip-force", type=float, default=40.0, help="gripper force, N (long grip)")
+    ap.add_argument("--squeeze-short", type=float, default=28.0, help="short grip: close this many mm inside the block")
+    ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
                     help="ride out Wi-Fi drops / timeouts for this long (s) before giving up")
     ap.add_argument("--nudges", type=int, default=3, help="press-and-drag nudges toward the middle when nothing is pickable")
@@ -2125,6 +2130,8 @@ def main() -> int:
     runner = FallbackPolicyRunner(cell=cell, dry_run_motions=False, **rkw)
     global GRASP_LOWER_M, GRIP, SQUEEZE_MM, GRIP_FORCE_N
     GRIP, SQUEEZE_MM, GRIP_FORCE_N = args.grip, float(args.squeeze), float(args.grip_force)
+    global SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N
+    SQUEEZE_SHORT_MM, GRIP_FORCE_SHORT_N = float(args.squeeze_short), float(args.grip_force_short)
     if args.grasp_lower is not None:
         GRASP_LOWER_M = float(args.grasp_lower)
     global USE_FASTSAM
