@@ -1,8 +1,8 @@
 """STOP and the (allow_motion-gated) motion actions.
 
-stop(): touches STOP_LATCH (a local file), then calls control_cell.stop() — no
-lock, no queue, no waiting on anything — then servo_stop()/gripper_stop() best
-effort. Motion
+stop(): starts touching STOP_LATCH (a local file, in a thread), then calls
+control_cell.stop() — no lock, no queue, no waiting on anything — then
+servo_stop()/gripper_stop() best effort. Motion
 actions run in a worker thread; the busy lock covers only the flag, never a
 motion call.
 """
@@ -61,12 +61,18 @@ STOP_LATCH = Path(os.environ.get("FORGIS_STOP_LATCH") or Path.home() / ".forgis"
 
 def stop(control_cell) -> dict:
     results = {}
+    latch, latch_err = None, []
     if not getattr(control_cell, "is_fake", False):  # a simulator's STOP must not end a live bench run
-        try:  # a local file, before the stop: a bench between two moves sees it before it can send the next one
-            STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
-            STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
-        except OSError as e:
-            results["latch"] = f"error: {e}"
+        def touch():
+            try:
+                STOP_LATCH.parent.mkdir(parents=True, exist_ok=True)
+                STOP_LATCH.write_text(f"{time.time()!r}\n")  # exact: compared with a run's start
+            except OSError as e:
+                latch_err.append(str(e))
+        # started before the stop (a bench between two moves sees it before its next one), in a thread so a stalled
+        # disk never holds the stop back
+        latch = threading.Thread(target=touch, name="stop-latch", daemon=True)
+        latch.start()
     try:
         results["stop"] = control_cell.stop()
     except Exception as e:  # noqa: BLE001
@@ -78,6 +84,10 @@ def stop(control_cell) -> dict:
             results[key] = getattr(control_cell, name)()
         except Exception as e:  # noqa: BLE001 - servo may not be active; fine
             results[key] = f"error: {e}"
+    if latch is not None:
+        latch.join(0.5)
+        if latch_err or latch.is_alive():
+            results["latch"] = f"error: {latch_err[0] if latch_err else 'not written within 0.5 s'}"
     return results
 
 
