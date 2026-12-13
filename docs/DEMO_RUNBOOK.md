@@ -168,10 +168,10 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 ### 2. Run command
 
 ```bash
-cd /tmp/claude-1000/s/023399088655/scratchpad/wt_pick && FLIP_WT=$PWD /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/venv/bin/python -u ../flip_test.py --mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height --repeat 0 [--fast] [--detector .../data/detector/<model>.pt] [--cam1] 2>&1 | tee .../kit_run.log
+~/forgis-bench/run_kit.sh --repeat 0 [--fast] [--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt] [--cam1] 2>&1 | tee ~/forgis-bench/logs/kit_run.log
 ```
 
-*(The optional bracketed flags `[--fast]`, `[--detector .../data/detector/<model>.pt]`, and `[--cam1]` will be picked after the staged runs.)*
+`~/forgis-bench/run_kit.sh` runs the pinned detached worktree of `claude/pickrim-bench @ 862996b` (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) and adds `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` itself. *(The optional bracketed flags `[--fast]`, `[--detector /mnt/c/Users/stanl/Desktop/Projects/forgis-hack/data/detector/<model>.pt]`, and `[--cam1]` will be picked after the staged runs.)*
 
 ### 3. What the log shows per cycle
 
