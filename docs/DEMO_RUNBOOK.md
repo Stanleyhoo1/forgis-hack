@@ -87,13 +87,13 @@ Skip this step if running an all-scripted demo.
 > **Never launch both `operator_ui.py` and `pickrim_bench.py` at the same time.**
 
 - **Path A — Workstream D Operator UI + Judge Presenter View (`scripts/operator_ui.py`):**
-  - *All-scripted guaranteed demo (with rim-ledge flip on PR #34):*
+  - *All-scripted demo (with rim-ledge flip on PR #34, awaiting re-check 7):*
     ```bash
     venv/bin/python scripts/operator_ui.py --live --stage1 scripted --stage2 scripted \
       --instruction "2 blue, 2 black, 1 beige"
     # On PR #34 branch (origin/antigravity/fallback-pick-ready), also accepts: --flip-mode rim --rim-wall east
     ```
-  - *Hybrid learned Stage 1 (`run 3b`) + scripted Stage 2:*
+  - *Hybrid learned Stage 1 (`run 3b`) + scripted Stage 2 (**NOT for the main demo**):* live today, `run 3b` ends in the same middle-east area whatever the scatter (hovering over empty floor once the middle is cleared), so learned + scripted mostly falls back to re-surveying. Use **only** after Yubo's `prepos` target-selection handoff passes a live trial:
     ```bash
     venv/bin/python scripts/operator_ui.py --live --stage1 learned --stage2 scripted \
       --groot-host 127.0.0.1 --groot-port 5560 \
@@ -131,14 +131,19 @@ Complete **every** item before pressing **Start** or passing `--auto`:
   - Grey **source bin** taped down on its marked footprint (it shifted `~1 cm` west prior to PR #55).
   - Entire **`cam1` stack** (crate, tray, beige bucket, camera post) taped down and aligned on its marked footprint (do not bump `cam1` without retraining).
   - Green **kit tray** (`kit_above`) and blue **reject bin** (`reject_above`) seated on their marked spots and empty.
-- [ ] **Verify Exact Bin Geometry Hash (`config/floor.json`):**
+- [ ] **Verify Exact Bin Geometry Hash (`config/floor.json`) in the Active Checkout (`FLIP_WT`):**
+  Check the exact checkout the bench or orchestrator actually loads (not only the repo root!):
   ```bash
   git hash-object config/floor.json
+  # When running scripts/pickrim_bench.py from FLIP_WT, check FLIP_WT directly:
+  git -C "${FLIP_WT:-.}" hash-object config/floor.json
   ```
-  Must start with **`e29c980`** (`e29c9806b31fd2bacdb71df0422c904507831fbf` — PR #55 re-measured `source_bin`: `x = [0.1164, 0.3470] m`, `y = [0.4230, 0.7547] m`, `wall_top_z = 0.1008 m`). Also confirm readiness:
+  Both must start with **`e29c980`** (`e29c9806b31fd2bacdb71df0422c904507831fbf` — PR #55 re-measured `source_bin`: `x = [0.1164, 0.3470] m`, `y = [0.4230, 0.7547] m`, `wall_top_z = 0.1008 m`). Also confirm readiness:
   ```bash
   venv/bin/python scripts/touch_off.py show | tail -n 5   # must end with: READY
   ```
+- [ ] **Robot-Side Bin Wall Clearance (Until Devin's PR #58 Wall Filter Lands on Bench):**
+  - **Do NOT place blocks within `10 cm` of the grey source bin's robot-side (`y_min`) wall** (forearm vs `cam1` bucket keep-out protection, PR #56).
 - [ ] **Arm State & Single-Controller Rule:**
   - Move arm cleanly to survey pose: `venv/bin/python scripts/go_home.py --pose source_above`
   - Confirm `mode == 'ready'`, freedrive OFF, gamepad jogging OFF, gripper jaws **empty** and undamaged (pink fingertips seated).

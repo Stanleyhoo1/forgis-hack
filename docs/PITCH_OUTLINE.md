@@ -58,15 +58,14 @@ flowchart LR
 ---
 
 ## Slide 4 — Learned Stage 1 (GR00T N1.7) & Sim-to-Real Pipeline Evidence
-**Title:** Learned Visuomotor Control on Real Hardware + NVIDIA Data Flywheel
+**Title:** Learned Approach & Hover on Real Hardware + End-to-End NVIDIA Data Flywheel
 
 - **Live GR00T N1.7 Stage 1 (`run 3b`, real-only on `gpu-a:5560`):**
-  - **Zero safety-fence trips** on live `UR12e_2` rollouts.
-  - Smoothly flies from home over the source bin and holds steadily at **TCP `z = 0.134–0.146 m` for `30 s`** (`xy` drift within **`1–2 cm`**, **no floor dive**).
-  - **Key engineering insight:** Proves learned approach + hover stability works cleanly on real hardware while motivating Yubo's **`prepos` target-selection handoff** (deterministic detector picks the exact target coordinates; learned policy executes smooth approach/hover).
+  - **Zero safety-fence trips** on live `UR12e_2` rollouts; smoothly flies over the source bin and holds steadily at **TCP `z = 0.134–0.146 m` for `30 s`** (`xy` drift within **`1–2 cm`**, **no floor dive**).
+  - **Honest scope — approach & hover learned, NOT target selection:** the policy shows **no prompt grounding** offline or live (it flies to the same middle-east area regardless of block scatter). That is why the deterministic detector selects the target, motivating Yubo's **`prepos` target-selection handoff**.
 - **NVIDIA Physical-AI Data Flywheel (`scripts/pipeline.sh`):**
   - **NVIDIA Flora Rewarder** (PR #24 Stage-1 hover rubric): automatically separates clean Stage-1 demos (`2.7–3.9` new, `2.3–3.5` earlier) from failed approaches (`172846` rejected at `1.0`).
-  - **NVIDIA Isaac Sim 6.2 (`v5`/`v6`, `gpu-f`):** factory-calibrated `UR12e_2` digital twin (`cam2.json` fisheye match `0.7 px` median); **`v6` fixed descent (`0/30` floor trips)** provides concrete sim-to-real pipeline evidence generated with zero real arm time.
+  - **NVIDIA Isaac Sim 6.2 (`v5`/`v6`, `gpu-f`):** factory-calibrated `UR12e_2` digital twin (`cam2.json` fisheye match `0.7 px` median); **`v6` fixed descent (`0/30` floor trips alongside `0/30` hits)** — presented strictly as **end-to-end sim-to-real pipeline proof** (CAD twin → fisheye → LeRobot v2 → GR00T training → collision-free descent, zero real arm time), **not** as positive accuracy evidence.
   - **NVIDIA Cosmos Transfer 2.5:** integrated as cached step 4 (`edge/distilled`, 6 lighting prompts, **safety guardrails kept ON** per NVIDIA Open Model License §2.1).
 
 *(Visual suggestion: live `run 3b` `z`-trajectory stability plot showing 30 s hold at 0.134–0.146 m + Isaac Sim `v6` vs real `cam2` side-by-side overlay.)*
@@ -77,14 +76,13 @@ flowchart LR
 **Title:** Recall-Biased Quality Gate — Zero False Rejects in Live Hover Framing
 
 - **Live hover-framed evaluation (`data/inspector/model_live.json`):**
-  - **9/9 good blocks pass** (**0 false rejects** — critical for preserving the single good beige block).
-  - **12/12 caught defects rejected** reliably in live hover framing (missing metal, broken outlines/rail feet).
-- **Documented optical & sample-size boundaries (transparent engineering, `PLAN.md §7.5`):**
-  - Three subtle defects remain indistinguishable at hover height (and even **`7 cm` closer**):
+  - **`9/9` good blocks passed (0 false rejects)** — critical for preserving the single good beige block.
+  - **`12/15` defects caught** in live hover framing (missing metal, broken outlines/rail feet) alongside **3 named optical/sample-size misses**:
     1. `black defect 1` — single missing clamp screw recessed down a dark shaft;
     2. `black defect 3` — hairline crack on the black housing ridge;
-    3. `beige defect 1` — missing middle metal column (compounded by only 1 good beige reference block).
-  - **Design response:** Inspect & `KIT` clean open-side-up blocks directly (saving `~1.5–2 min/kit`), rim-flip closed-side-up blocks so every kitted block's open face is verified, and keep **Cosmos Reason 2** as a human-readable UI explainer unless it clears `scripts/eval_cosmos_gate.py`'s zero-false-reject gate.
+    3. `beige defect 1` — missing middle metal column (indistinguishable even **`7 cm` closer**, compounded by only 1 good beige reference block).
+- **Design response (transparent engineering, `PLAN.md §7.5`):**
+  - Inspect & `KIT` clean open-side-up blocks directly (saving `~1.5–2 min/kit`), rim-flip closed-side-up blocks so every kitted block's open face is verified, and keep **Cosmos Reason 2** as a human-readable UI explainer unless it clears `scripts/eval_cosmos_gate.py`'s zero-false-reject gate.
 
 *(Visual suggestion: side-by-side `cam2` close-ups — caught missing metal & snapped foot vs the 3 honest optical-limit misses.)*
 
@@ -114,7 +112,7 @@ flowchart LR
 - **What you will see live:**
   1. Natural-language kit order entered in Operator Console (`/`), mirrored on the read-only Judge View (`/present`) alongside Cell Monitor (`:8090`).
   2. Autonomous picking, live defect rejection, closed-side-up **rim-ledge flip**, and exact 5-block kit completion on `UR12e_2`.
-  3. Live **GR00T N1.7 `run 3b`** Stage-1 hover stability segment (zero fence trips, `~118 ms` Jetson frame server).
+  3. Standalone **GR00T N1.7 `run 3b`** learned approach & hover stability showcase (`scripts/try_learned_stage1.py`, zero fence trips, `~118 ms` Jetson frame server).
 - **Takeaway:** Real-world physical AI succeeds when foundation policies (**GR00T N1.7**, **Flora**, **Isaac Sim**, **Cosmos**) are paired with honest optical metrology, fail-closed kinematics fences, and deterministic quality accounting.
 
 ---
