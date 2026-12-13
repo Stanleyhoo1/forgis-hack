@@ -1265,6 +1265,9 @@ class LiveCellPolicyRunner:
                         if not servo_started and hasattr(self.cell, "servo_start"):
                             self.cell.servo_start()  # after a hover check at rest
                             servo_started = True
+                            # a stop that reached the idle cell during servo_start found nothing to stop: re-check
+                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                                break
                         self.cell.servo(times, positions)
                 if grip_act is not None and not (
                     stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
