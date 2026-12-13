@@ -4421,8 +4421,8 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
 
             def image(self, _cam: str):
                 self.img_calls += 1
-                # First call (hold_and_inspect) is empty; subsequent calls (Stage 2) recover with a good beige block!
-                return b"" if self.img_calls == 1 else recover_jpg
+                # All 3 hold_and_inspect retries are empty; subsequent calls (Stage 2) recover with a good beige block!
+                return b"" if self.img_calls <= 3 else recover_jpg
 
             def servo_stop(self):
                 return "ok"
@@ -4460,12 +4460,21 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertFalse(st_rec["estop_latched"])
         self.assertEqual(rec_cell.stop_calls, 0)
         self.assertEqual(st_rec["kit"]["rejected"], 0)
+        self.assertEqual(st_rec["kit"]["skipped"], 1)
+        self.assertEqual(st_rec["last_action"]["decision"], "skip")
+        # Defense-in-depth: direct Stage-2 call with inspect_jpeg=b"" STILL refuses fail-closed & lifts safely!
+        fb_s2_rec._planned_motions.clear()
+        fb_s2_rec._target_xyz = None
+        res_empty_lock = fb_s2_rec.run_stage2(
+            "reject block", RouteDecision.REJECT, threading.Event(), expected_color="blue", inspect_jpeg=b""
+        )
+        self.assertFalse(res_empty_lock.ok)
+        self.assertIn("empty inspect_jpeg", res_empty_lock.reason)
         self.assertEqual(
             fb_s2_rec._planned_motions,
             [f"dry-run: lift straight up to z >= {fb_s2_rec._effective_transit_z_m():.3f} m"],
             f"must only lift safely and never grasp uninspected block: {fb_s2_rec._planned_motions}",
         )
-        self.assertIn("empty inspect_jpeg", st_rec["status_message"])
 
         # 2a. FallbackPolicyRunner: empty cam2 frame during hold_and_inspect -> fail-closed, inspect_fn NEVER called, NO E-STOP
         class _FallbackCamCell:
@@ -4578,7 +4587,8 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertEqual(st_fr["last_verdict"]["face"], "unknown")
         self.assertIn("inspector error", st_fr["last_verdict"]["defect_reason"])
 
-        # 2d. Normal kitting cycle (hover_only=False): empty cam2 frame fails closed to REJECT without E-STOP latch
+        # 2d. Normal kitting cycle (hover_only=False): empty cam2 frame routes to SKIP (#221 #6: NEVER REJECT an
+        #     uninspected good block!) without E-STOP latch!
         fb_rej_cell = _FallbackCamCell(b"")
         fb_rej = FallbackPolicyRunner(
             cell=fb_rej_cell, calib=pinhole_calib, floor=floor_cfg,
@@ -4601,8 +4611,9 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
         self.assertFalse(st_rej["estopped"])
         self.assertFalse(st_rej["estop_latched"])
         self.assertEqual(fb_rej_cell.stop_calls, 0)
-        self.assertEqual(st_rej["last_action"]["decision"], "reject")
-        self.assertEqual(st_rej["kit"]["rejected"], 1)
+        self.assertEqual(st_rej["last_action"]["decision"], "skip")
+        self.assertEqual(st_rej["kit"]["rejected"], 0)
+        self.assertEqual(st_rej["kit"]["skipped"], 1)
 
     def test_inspected_block_equals_grasped_block_neighbour_swap_guard(self) -> None:
         import sys
