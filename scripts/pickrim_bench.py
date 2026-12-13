@@ -2905,8 +2905,9 @@ def decide(res: dict, colour: str) -> str:
     # NO metal-based override of the side: an open block with its metal MISSING (a defect) has no busbar either -
     # treating that as 'closed' flipped a visible defect, again and again (live 04:5x). An unsure side: look again.
     unsure_at = FACE_UNSURE.get(res.get("color"), 0.6)
-    if res.get("color") == "blue" and res.get("metal", 1.0) >= FACE_UNSURE_BLUE_METAL:
-        unsure_at = 0.6  # the higher line only for a blue face with (almost) no metal: blue 1's signature
+    if res.get("color") == "blue" and (face != "open" or res.get("metal", 1.0) >= FACE_UNSURE_BLUE_METAL):
+        unsure_at = 0.6  # the higher line only for a blue face read OPEN with (almost) no metal: blue 1's signature
+        # (a closed face never shows metal: Yubo's review - a good closed blue at 0.62 must still FLIP)
     if res.get("face_conf", 1.0) < unsure_at:
         print(f"   unsure which side is up ({face} {res.get('face_conf'):.2f}): look again")
         return "UNKNOWN"

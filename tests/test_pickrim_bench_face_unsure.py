@@ -37,3 +37,9 @@ def test_other_colours_keep_0_60(color):
 def test_a_good_blue_with_metal_keeps_the_0_60_line():
     """antigravity's labelled good blue: face 0.645, metal 0.054 -> KIT (the 0.65 line is only for metal < 0.010)."""
     assert pb.decide(_res("blue", "open", 0.645, metal=0.054), "blue") == "KIT"
+
+
+def test_a_closed_blue_read_keeps_the_0_60_line():
+    """Yubo's review: a closed face has no metal by nature; a good closed blue at 0.62 still flips."""
+    assert pb.decide(_res("blue", "closed", 0.62, metal=0.0), "blue") == "FLIP"
+    assert pb.decide(_res("blue", "closed", 0.58, metal=0.0), "blue") == "UNKNOWN"
