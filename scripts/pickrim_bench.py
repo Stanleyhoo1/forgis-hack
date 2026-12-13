@@ -346,12 +346,12 @@ def retryable(cell, stop, e: BaseException) -> None:
         raise RunAborted(why) from e
 
 
-def end_run(cell, why: str):
+def end_run(cell, why: str, exc: type = None):
     """A block stuck on a tip, or one no longer held before its release: someone has to reach in, so the run ends here
     like a stop (never the next cycle's moves while they do)."""
     if hasattr(cell, "halt"):
         cell.halt(why)
-    raise RunAborted(why)
+    raise (exc or RunAborted)(why)
 
 
 class ResilientCell:
@@ -1168,6 +1168,14 @@ DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once 
 IN_BIN_COUNT = -1  # blocks the last survey saw inside the bin (any state)
 STATS = {"kit": 0, "reject": 0, "flip": 0, "isolate": 0, "nudge": 0}
 SURVEY_EXTRA_AIR_M = 0.003  # the survey's pickable verdict keeps this much more air than the grasp itself
+GRIP_FAILS: list = []  # whole run: where a grip failed; a block that failed twice is set aside (Yubo 06:30: one beige
+                       # retried for 2 cycles until the run stopped, the other blocks never nudged)
+
+
+def grip_fails_at(xy) -> int:
+    return sum(1 for f in GRIP_FAILS if math.dist(f, (float(xy[0]), float(xy[1]))) < 0.012)
+
+
 SKIPPED: list = []   # this cycle: blocks the close-up found ungrippable (walls/neighbours): not candidates, nudgeable
 OPEN_METAL_FRAC = 0.008  # silver (V > 150, S < 70) inside a blue/black block's outline from the bin-wide view:
                          # open side up 3.9-6.6 %, closed 0 % (02:56 photo); beige is pale itself: no hint
@@ -1215,6 +1223,10 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         if any(math.dist((x, y), d) < 0.02 for d in SKIPPED):
             p["why"], p["by"] = "blocked", "walls"
             print(f"   {p['colour']} ({x:.3f}, {y:.3f}): ungrippable up close earlier this cycle")
+            continue
+        if grip_fails_at((x, y)) >= 2:
+            p["why"], p["by"] = "blocked", "grip"
+            print(f"   {p['colour']} ({x:.3f}, {y:.3f}): failed to grip twice here: set aside (a nudge may move it)")
             continue
         tag = f"{p['colour']} ({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
         if not p["single"]:
@@ -1523,17 +1535,29 @@ def jaws_stuck(cell, empty_ref: bytes, tag: str, runner=None, stop=None) -> int:
         move_l(runner, pose, vertical_quat_tool_x(th + math.radians(20)), stop, check_walls=False, check_platform=False,
                label="jaws:turn")
         time.sleep(0.6)
-        C = cv2.imdecode(np.frombuffer(cell.image("cam2"), np.uint8), cv2.IMREAD_COLOR)
+        cj = cell.image("cam2")
+        (OUT / f"check_{tag}_turn_{time.strftime('%H%M%S')}.jpg").write_bytes(cj)
+        C = cv2.imdecode(np.frombuffer(cj, np.uint8), cv2.IMREAD_COLOR)
         move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="jaws:back")
         x0, y0, x1, y1 = wins[0 if side == -1 else 1]
         a = new[y0:y1, x0:x1]
         c = _block_colour_mask(C)[y0:y1, x0:x1]
         overlap = float((a & c).sum()) / max(1, int(a.sum()))
-        if overlap < 0.5:
-            print(f"   JAWS CHECK {tag}: {inc} px appeared, but they didn't turn with the gripper (overlap {overlap:.2f}): "
-                  "a block on the floor -> EMPTY")
+        # Yubo's run 06:25: a false STUCK at overlap 0.65-0.70 - the flipped block had landed in view of the tip window
+        # and the crowded bin fills the turned view with block colour too. So: overlap well above the window's block-
+        # colour density after the turn (chance), and the appeared pixels must LOOK the same (a hooked block is the
+        # same pixels; the floor seen after a turn isn't)
+        dens = float(c.mean())
+        ga = cv2.cvtColor(A, cv2.COLOR_BGR2GRAY)[y0:y1, x0:x1]
+        gc = cv2.cvtColor(C, cv2.COLOR_BGR2GRAY)[y0:y1, x0:x1]
+        ncc = _ncc(ga[a], gc[a]) if int(a.sum()) > 50 else 0.0
+        rigid = overlap >= max(0.5, dens + 0.25) and ncc >= 0.6
+        if not rigid:
+            print(f"   JAWS CHECK {tag}: {inc} px appeared, but they didn't turn with the gripper (overlap {overlap:.2f}, "
+                  f"chance {dens:.2f}, same look NCC {ncc:+.2f}): a block on the floor -> EMPTY")
             return 0
-        print(f"   JAWS CHECK {tag}: {inc} px appeared and turned with the gripper (overlap {overlap:.2f})")
+        print(f"   JAWS CHECK {tag}: {inc} px appeared and turned with the gripper (overlap {overlap:.2f}, chance "
+              f"{dens:.2f}, NCC {ncc:+.2f})")
     print(f"   JAWS CHECK {tag}: -> BLOCK STUCK ON THE {'LEFT (-tool_x)' if side == -1 else 'RIGHT (+tool_x)'} FINGER")
     return side
 
@@ -1662,9 +1686,17 @@ def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
     return best[1], False
 
 
-def choose_rim(wall: str, picked_xy) -> tuple[str, float]:
+def landing_free(picked_xy) -> bool:
+    """A rim flip has somewhere to land: a free landing area on the asked wall or the opposite one."""
+    import io as _io, contextlib as _cl
+    with _cl.redirect_stdout(_io.StringIO()):
+        return choose_rim(RIM_WALL, picked_xy) is not None
+
+
+def choose_rim(wall: str, picked_xy):
     """The asked wall if it has a free landing area, else the opposite side wall (east <-> west; near -> east, whose
-    landing is also in the pick zone), else the asked wall's emptiest spot."""
+    landing is also in the pick zone), else None: never onto another block (Yubo's run 06:24 dropped one on the
+    emptiest occupied spot)."""
     along, ok = free_rim_along(wall, picked_xy)
     if ok:
         return wall, along
@@ -1673,8 +1705,8 @@ def choose_rim(wall: str, picked_xy) -> tuple[str, float]:
     along2, ok2 = free_rim_along(other, picked_xy)
     if ok2:
         return other, along2
-    print(f"   !! no free landing area anywhere: dropping on the {wall} wall's emptiest spot ({along:.2f})")
-    return wall, along
+    print("   no free landing area on either wall (Stanley: never drop a block on another one)")
+    return None
 
 
 NUDGE_DEST = [(x, y) for x in (0.215, 0.24, 0.265) for y in (0.565, 0.59, 0.615)]  # the flat-pick zone's middle
@@ -1896,6 +1928,11 @@ def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
     return side == 0
 
 
+class StuckBlock(RunAborted):
+    """A block stays on a finger after the knocks: the run stops (someone takes it off by hand). A RunAborted, so no
+    pick-retry handler catches it."""
+
+
 GRASP_LOWER_M = 0.0  # --grasp-lower: tips this much under #34's mid-block height (2.5 mm over the floor)
 LAST_SIDE = ""
 LAST_GRIP_MM = 46.5
@@ -2012,6 +2049,21 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").write_bytes(ref_jpeg)
     ref = colour_blob(ref_jpeg, colour)
+    if ref is None and colour == "beige":
+        # Yubo's run 06:27: a beige lying closed side up looks near-white between the tips; the colour test (a
+        # beige mask) found nothing, so 3 good grips (40.7 mm block, tips stopped at 26.7 mm) were let go. The
+        # gripper stopped ON it - the held checks go by the gripper anyway: lift. The camera keeps a grey patch
+        # between the tips as its reference (its checks only log).
+        import cv2
+        hh, ww = cv2.imdecode(np.frombuffer(ref_jpeg, np.uint8), cv2.IMREAD_GRAYSCALE).shape
+        x0, x1 = int(HELD_ROI[0] * ww), int(HELD_ROI[1] * ww)
+        y0, y1 = int(HELD_ROI[2] * hh), int(HELD_ROI[3] * hh)
+        bw, bh = (x1 - x0) // 2, (y1 - y0) // 2
+        bx, by = x0 + (x1 - x0 - bw) // 2, y0 + (y1 - y0 - bh) // 2
+        grey = cv2.imdecode(np.frombuffer(ref_jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+        ref = (bw * bh, bx + bw / 2, by + bh / 2, (bx, by, bw, bh), grey)
+        print(f"   the camera can't pick a beige out between the tips (pale, closed side up?); the gripper stopped on "
+              f"something at ~{g.actual_mm_for_reading_m(r):.1f} mm: lifting, the gripper decides")
     if ref is None:
         open_gripper_mm(runner, preopen, stop)
         time.sleep(0.4)
@@ -2188,7 +2240,8 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
            label="isolate:up")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
+                StuckBlock)
     global BIN_POINTS
     BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
     return dest
@@ -2222,7 +2275,8 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     setattr(runner, attr, getattr(runner, attr, 0) + 1)
     move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, monotonic_z_dir="up", label="release lift")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
+                StuckBlock)
     STATS["kit" if route == "KIT" else "reject"] += 1
     print(f"   {route} done ({colour}); kit drops {getattr(runner, '_kit_drop_count', 0)}, "
           f"reject drops {getattr(runner, '_reject_drop_count', 0)}")
@@ -2339,9 +2393,21 @@ def capture_block(cell, runner, stop, args) -> bool:
     p = min(parts, key=lambda q: math.dist(q["c"], (0.242, 0.589)))
     print(f"   {args.label}: the {colour} block at ({p['c'][0]:.3f}, {p['c'][1]:.3f})"
           + (f" (nearest the middle of {len(parts)})" if len(parts) > 1 else ""))
-    CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = CAPTURE_DIR
+    shots = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.012, 0.0, 0.0), (0.0, -0.012, 0.0))
+    low = float(getattr(args, "capture_dz", 0.0) or 0.0)
+    if low:
+        # close-ups to see if a missing clamp screw (black defect 1: scores like a good block at the usual height,
+        # each clamp ~12 px there) shows from nearer: kept apart from the inspector's training shots
+        if not -0.08 <= low < 0.0:
+            print("   --capture-dz must be between -0.08 and 0 (m): the open tips stay >= ~2 cm over the blocks")
+            return False
+        out_dir = CAPTURE_DIR.parent / "live_low"
+        shots = ((0.0, 0.0, low), (0.006, 0.0, low), (0.0, -0.006, low), (0.0, 0.0, low / 2))
+        print(f"   close-ups: camera {-low * 100:.0f} cm lower than the usual hover -> {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
     saved = 0
-    for dx, dy, dz in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.012, 0.0, 0.0), (0.0, -0.012, 0.0)):
+    for dx, dy, dz in shots:
         try:
             hover_over(cell, runner, stop, (p["c"][0] + dx, p["c"][1] + dy), colour, dz=dz)
         except RuntimeError as e:
@@ -2351,14 +2417,16 @@ def capture_block(cell, runner, stop, args) -> bool:
         time.sleep(0.6)
         jpeg = cell.image("cam2")
         stamp = time.strftime("%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
-        (CAPTURE_DIR / f"{stamp}_{args.label}.jpg").write_bytes(center_crop_jpeg(jpeg, INSPECT_CROP, repair_tears=True))
+        (out_dir / f"{stamp}_{args.label}.jpg").write_bytes(center_crop_jpeg(jpeg, INSPECT_CROP, repair_tears=True))
+        if low:
+            (out_dir / f"{stamp}_{args.label}_full.jpg").write_bytes(jpeg)
         st = cell.state()
-        with open(CAPTURE_DIR / "labels.jsonl", "a") as f:
+        with open(out_dir / "labels.jsonl", "a") as f:
             f.write(json.dumps({"file": f"{stamp}_{args.label}.jpg", "label": args.label, "camera": "cam2",
                                 "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "tcp_pose": list(st["tcp_pose"]),
                                 "crop": "CompositeInspector 0.65 centre crop", "offset_m": [dx, dy, dz]}) + "\n")
         saved += 1
-    print(f"   saved {saved} shots to {CAPTURE_DIR}")
+    print(f"   saved {saved} shots to {out_dir}")
     return saved > 0
 
 
@@ -2395,6 +2463,11 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 print("   " + ("still can't tell which side is up" if route == "UNKNOWN" else "the looks don't agree")
                       + ": setting it aside for this cycle")
                 continue
+            if route == "FLIP" and not landing_free(part["c"]):
+                SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
+                print("   closed side up, but no free landing area on either rim wall: setting it aside (boxing and "
+                      "nudging the others frees one)")
+                continue
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
             break
         except RuntimeError as e:
@@ -2406,8 +2479,18 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
                 print("   setting this block aside for this cycle: the next candidate (or a nudge)")
                 continue
+            if part is not None:
+                GRIP_FAILS.append((float(part["c"][0]), float(part["c"][1])))
+                if grip_fails_at(part["c"]) >= 2:
+                    SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
+                    print("   failed to grip this block twice: setting it aside - the next candidate (or a nudge)")
+                    grip_tries += 1
+                    if grip_tries >= 4:
+                        return False
+                    empty_ref = empty_reference(cell, runner, stop)
+                    continue
             grip_tries += 1
-            if grip_tries >= 2:
+            if grip_tries >= 4:
                 return False
             if args.grip == "auto" and LAST_SIDE:
                 GRIP = "long" if LAST_SIDE == "short" else "short"
@@ -2500,7 +2583,30 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
 def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: float, ref, empty_ref: bytes) -> bool:
     """The held block over a wall's rim (a free landing spot), let go, jaws checked, landing photographed."""
     global LAST_ALONG, LAST_WALL
-    wall, along = choose_rim(RIM_WALL, runner._target_xyz)
+    choice = choose_rim(RIM_WALL, runner._target_xyz)
+    if choice is None:
+        tx, ty = float(runner._target_xyz[0]), float(runner._target_xyz[1])
+        print(f"   setting it back down where it was ({tx:.3f}, {ty:.3f}) instead")
+        st = cell.state()
+        q = st["tcp_pose"][3:7]
+        z_set = float(runner.floor.z_at(tx, ty)) + tcp_over_underside + 0.008
+        transit = runner._effective_transit_z_m()
+        pre = runner.preopen_actual_mm(colour)
+        move_l(runner, [tx, ty, transit], q, stop, check_walls=True, opening_mm=pre, label="putback:above")
+        move_l(runner, [tx, ty, z_set + 0.03], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="down",
+               label="putback:down")
+        move_l(runner, [tx, ty, z_set], q, stop, speed=0.01, check_walls=True, opening_mm=pre, monotonic_z_dir="down",
+               label="putback:set")
+        open_gripper_mm(runner, pre, stop)
+        time.sleep(0.6)
+        move_l(runner, [tx, ty, transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
+               label="putback:up")
+        if not release_check(cell, runner, stop, empty_ref):
+            end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
+                    StuckBlock)
+        SKIPPED.append((tx, ty))
+        return False
+    wall, along = choice
     LAST_WALL, LAST_ALONG = wall, along
     (bx, by), wall_theta, _ = rim_spot(args.rim_inside, wall, along)
     theta = rim_yaw(cell, wall_theta)
@@ -2525,7 +2631,8 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
     move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
                         label="rim:up")
     if not release_check(cell, runner, stop, empty_ref):
-        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun",
+                StuckBlock)
     photo_landing(cell, runner, stop, "pickrim_result")
     return True  # stays over the bin: the next cycle starts there (no trip to the old staging pad)
 
@@ -2558,6 +2665,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("plan", "empty", "block", "pick", "rim", "pickrim", "kit", "capture"), default="plan")
     ap.add_argument("--label", default=None, help="capture mode: e.g. blue_good_2_open, black_defect_3_open")
+    ap.add_argument("--capture-dz", type=float, default=0.0, help="capture mode: close-ups with the camera this much "
+                    "LOWER than the usual hover (m, -0.08..0, e.g. -0.07), saved apart in data/inspector/live_low/")
     ap.add_argument("--rim-wall", choices=("near", "east", "west"), default="near",
                     help="rim modes: which wall of the grey bin to flip over (east/west land it in the pick zone)")
     ap.add_argument("--rim-inside", type=float, default=0.008, help="rim mode: block centre this far inside the rim edge, m")
