@@ -16,6 +16,7 @@ from forgis.orchestrator import (  # noqa: E402
     DryRunPolicyRunner,
     KittingOrchestrator,
     LiveCellPolicyRunner,
+    StageResult,
     hover_target_centred,
 )
 
@@ -523,6 +524,7 @@ def test_streaming_resume_after_the_hover_check_is_timed_from_rest():
         def __init__(self, q):
             super().__init__(q)
             self.plan = None  # (received at, start q, times, positions)
+            self.recv = []  # the arm's q as each batch arrived
 
         def _now_q(self):
             if self.plan is None:
@@ -541,6 +543,7 @@ def test_streaming_resume_after_the_hover_check_is_timed_from_rest():
 
         def servo(self, t, p):
             q0 = np.asarray(self._now_q(), float)
+            self.recv.append(q0)
             super().servo(t, p)
             self.plan, self.q = (_time.monotonic(), q0, list(t), [list(r) for r in p]), q0
             return "ok"
@@ -566,6 +569,12 @@ def test_streaming_resume_after_the_hover_check_is_timed_from_rest():
     hold_t, hold_p = cell.batches[checks[0] - 1]
     resume_t, resume_p = cell.batches[checks[0]]
     assert all(r == hold_p[0] for r in hold_p)
+    # the 2nd check lands with the resumed chunk in flight: it runs out, then the hold is at its last target
+    assert len(checks) == 2 and cell.batches[checks[1] - 1][1][0] == cell.batches[checks[1] - 2][1][-1]
+    for c in checks:
+        pull = float(np.max(np.abs(np.asarray(cell.batches[c - 1][1][0]) - cell.recv[c - 1])))
+        assert pull / cell.batches[c - 1][0][0] <= runner.max_servo_speed_rad_s
+        assert pull < 1e-3
     assert resume_t[0] == pytest.approx(runner.step_s, abs=1e-4)
     step = float(np.max(np.abs(np.asarray(resume_p[0]) - np.asarray(hold_p[0]))))
     assert step / resume_t[0] <= runner.max_servo_speed_rad_s
@@ -622,9 +631,46 @@ def test_a_monitor_stop_latch_between_chunks_estops_with_no_more_motion(_own_sto
         step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=check, hover_max_misses=3,
         stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
     res = runner.run_stage1(PROMPT, threading.Event())
-    assert not res.ok and res.error_kind != "timeout", res.reason
+    assert not res.ok and res.error_kind == "estopped", res.reason
     assert n["batches"] is not None and len(cell.batches) == n["batches"]
     assert runner._estop_latched.is_set() and cell.estops >= 1
+
+
+@pytest.mark.parametrize("stop_and_go", [True, False])
+def test_a_monitor_stop_during_a_matching_hover_check_does_not_hand_over(_own_stop_latch, stop_and_go):
+    import time as _time
+
+    cell = _ServoCell(_band_start())
+
+    def match_but_stopped(_f, _p):
+        _own_stop_latch.write_text(f"{_time.time()}\n")
+        return True, "blue centred"
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=_descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=match_but_stopped,
+        hover_max_misses=3, stage1_min_tcp_z_m=0.085, stop_and_go=stop_and_go, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert not res.ok and res.error_kind == "estopped", res.reason
+    assert runner._estop_latched.is_set()
+
+
+def test_a_runner_estop_latches_the_orchestrator_and_nothing_lifts():
+    lifts = []
+
+    class Latched(DryRunPolicyRunner):
+        def run_stage1(self, prompt, stop_event, **_):
+            return StageResult(ok=False, reason="stopped by operator", error_kind="estopped")
+
+    class Fallback(DryRunPolicyRunner):
+        def lift_straight_up(self, *a, **k):
+            lifts.append(a)
+
+    orch = _orch(Fallback(step_delay_s=0.0), Latched(step_delay_s=0.0))
+    assert orch.start()
+    orch.wait(timeout=5.0)
+    assert orch._estop_latched.is_set() and orch.snapshot()["stage"] == "stopped"
+    assert lifts == []
 
 
 @pytest.mark.parametrize("text,trips", [("old", False), (b"\xff\xfe", True), ("new", True)])

@@ -1096,6 +1096,7 @@ class LiveCellPolicyRunner:
                 servo_started = True
             hover_misses = 0
             streaming_from_rest = False  # streaming restarts after a hover check: time the batch like stop-and-go
+            stream_end_t, stream_last_q = 0.0, None  # streaming: when the chunk in flight runs out, and its last target
             while (
                 not stop_event.is_set()
                 and not self._estop_latched.is_set()
@@ -1124,7 +1125,17 @@ class LiveCellPolicyRunner:
                     # servo_stop()) during the check then ends that servo, and the resume's servo() is refused and
                     # E-STOPs. Ending the servo ourselves left the cell nothing to stop, and it remembers no STOP.
                     if servo_started and not self.stop_and_go:
-                        hold_q = list(self.cell.state()["position"])
+                        # Let the chunk in flight run out (its targets passed the fences), then hold at its last
+                        # target: a hold at a pose read while moving would pull the arm back in one unchecked step.
+                        while time.monotonic() < stream_end_t and not (
+                            stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
+                        ):
+                            if self._check_stop_latch():
+                                break
+                            time.sleep(0.02)
+                        if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
+                            break
+                        hold_q = stream_last_q if stream_last_q is not None else list(self.cell.state()["position"])
                         self.cell.servo([round((k + 1) * self.step_s, 4) for k in range(22)], [hold_q] * 22)
                         streaming_from_rest = True
                         settle_end = time.monotonic() + self.stop_and_go_settle_s
@@ -1140,6 +1151,7 @@ class LiveCellPolicyRunner:
                             return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                                steps=steps, elapsed_s=time.monotonic() - t0)
                     done, why = self._stage1_done(obs, prompt)
+                    self._check_stop_latch()  # a STOP during the check: no handover to the scripted grasp
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
                     if done:
@@ -1313,6 +1325,8 @@ class LiveCellPolicyRunner:
                         streaming_from_rest = False
                     else:
                         self.cell.servo(times, positions)
+                    if not self.stop_and_go:
+                        stream_end_t, stream_last_q = time.monotonic() + float(times[-1]), list(positions[-1])
                 # stage 1 only approaches and hovers: hold the jaws as they are, so a policy's gripper output can't
                 # open or close them over the bin (scripted stage 1 / the grasp set the width they need)
                 if grip_act is not None and not stop_on_pause and not (
@@ -1411,7 +1425,9 @@ class LiveCellPolicyRunner:
             gripper.close()
 
         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped",
+            # an E-STOP latched here (the monitor's STOP latch) must not read as a plain stop the orchestrator lifts from
+            return StageResult(ok=False, reason="stopped by operator",
+                               error_kind="estopped" if self._estop_latched.is_set() else "stopped",
                                steps=steps, elapsed_s=time.monotonic() - t0)
 
         # Item 3: Stage-2 timeout MUST return ok=False and lift straight up before anything else!
@@ -2146,6 +2162,8 @@ class KittingOrchestrator:
                 return r.run_stage1(prompt, self._stop_event)
 
         res = _invoke(primary)
+        if res.error_kind == "estopped" and not self._estop_latched.is_set():
+            self.emergency_stop()  # the runner latched it (the monitor's STOP latch): latch everything, move nothing
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res, primary
         if use_learned:
@@ -2195,6 +2213,8 @@ class KittingOrchestrator:
                 res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
             except TypeError:
                 res = primary.run_stage2(prompt, decision, self._stop_event)
+        if res.error_kind == "estopped" and not self._estop_latched.is_set():
+            self.emergency_stop()  # the runner latched it (the monitor's STOP latch): latch everything, move nothing
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":
