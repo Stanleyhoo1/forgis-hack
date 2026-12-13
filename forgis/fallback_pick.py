@@ -1695,7 +1695,7 @@ def detect_blocks(
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if color == "black" and contours and crop_grad is None:
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            # Resolution-invariant Sobel edge/interior gradient (Yubo #162): normalize crop to 640-px full-frame width
+            # Resolution-invariant Sobel edge/interior gradient (Yubo #162): normalize crop to 1024-px cam2 width
             # so BLACK_MIN_EDGE_GRAD=55 and BLACK_SMOOTH_MIN_INTERIOR_GRAD=14 behave identically at 640/1024/2048!
             sobel_scale = BLACK_SOBEL_CANONICAL_WIDTH_PX / float(w)
             if abs(sobel_scale - 1.0) > 0.02:
@@ -2157,8 +2157,12 @@ def assess_post_release_empty_cam2(
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    k_c = max(9, int(round(15.0 * min(w / 1024.0, h / 768.0))) | 1)
     pink_dil = cv2.dilate(pink_raw, k7) > 0
     pink_pad = cv2.dilate(pink_dil.astype(np.uint8) * 255, k9) > 0
+    # Require actual pixel-level proximity to the pink fingertip (distinguishes hooked blocks from background floor blocks!)
+    pink_contact = cv2.dilate(pink_raw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_c, k_c))) > 0
+    min_contact_px = max(12, int(round(40.0 * scale)))
     glare = (cv_ > 250) & (cs < 16)
     strong_blue = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 22) & ~glare & ~pink_dil
     col_masks = {
@@ -2172,9 +2176,8 @@ def assess_post_release_empty_cam2(
     col_px_thresh = max(60, int(round(POST_RELEASE_TIP_BLOB_COLOR_PX_1024X768 * scale)))
     blk_px_thresh = max(180, int(round(POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768 * scale)))
 
-    for x0, y0, x1, y1, tx0, tx1 in wins:
-        touch = np.zeros((y1 - y0, x1 - x0), dtype=bool)
-        touch[:, max(0, tx0 - x0):max(0, tx1 - x0)] = True
+    for x0, y0, x1, y1, _, _ in wins:
+        contact_win = pink_contact[y0:y1, x0:x1]
         g_win = grad[y0:y1, x0:x1]
         pad_win = pink_pad[y0:y1, x0:x1]
         for cname in check_cols:
@@ -2184,7 +2187,8 @@ def assess_post_release_empty_cam2(
             n_cc, lbl, cst, _ = cv2.connectedComponentsWithStats(sub)
             for i in range(1, n_cc):
                 comp = lbl == i
-                if not np.any(comp & touch):
+                contact_px = int(np.count_nonzero(comp & contact_win))
+                if contact_px < min_contact_px:
                     continue
                 area = int(cst[i, cv2.CC_STAT_AREA])
                 min_a = blk_px_thresh if cname == "black" else col_px_thresh
@@ -2194,7 +2198,11 @@ def assess_post_release_empty_cam2(
                 g90 = float(np.percentile(g_vals, 90)) if g_vals.size > 16 else 0.0
                 min_g90 = 14.0 if cname == "black" else (30.0 if cname == "beige" else 25.0)
                 if g90 >= min_g90:
-                    return False, f"stuck_on_tip({cname} area={area}>={min_a}, g90={g90:.1f}>={min_g90:.0f})"
+                    return (
+                        False,
+                        f"stuck_on_tip({cname} area={area}>={min_a}, contact={contact_px}>={min_contact_px}, "
+                        f"g90={g90:.1f}>={min_g90:.0f})",
+                    )
     return True, f"empty_jaws(tips={len(wins)}, tip_contact=clear)"
 
 
@@ -5451,6 +5459,8 @@ class FallbackPolicyRunner:
         move_j_fn = getattr(self.cell, "move_j", None)
         if callable(move_j_fn) and isinstance(q_pos, (list, tuple, np.ndarray)) and len(q_pos) >= 6:
             from forgis import fk
+            from forgis.cell import MoveRefused
+            from forgis.ik_move import _verify_samples_with_fk_fence
 
             q_base = np.asarray([float(v) for v in q_pos[:6]], dtype=np.float64)
             home_j6 = math.radians(_load_home_wrist3_deg())
@@ -5477,6 +5487,7 @@ class FallbackPolicyRunner:
             j6_plus = min(j6_hi, float(q_base[5]) + twist_rad)
             j6_minus = max(j6_lo, float(q_base[5]) - twist_rad)
             fk_floor = self._fk_floor_arg()
+            ws_x = (self.workspace.x_min, self.workspace.x_max)
 
             for rnd in range(POST_RELEASE_SHAKE_TWIST_ROUNDS):
                 if _stopped():
@@ -5488,9 +5499,10 @@ class FallbackPolicyRunner:
                     q_cand = q_base.copy()
                     q_cand[5] = j6_tgt
                     q_path = np.linspace(q_prev, q_cand, 8)
-                    step_dt = max(1.0 / 15.0, abs(j6_tgt - float(q_prev[5])) / max(0.05, float(self.move_j_speed)) / 7.0)
-                    fk_ok, _ = fk.check_batch(q_path, dt=step_dt, floor=fk_floor)
-                    if not fk_ok:
+                    try:
+                        # Pass workspace_x_m so reject_above (x=+0.543 m) & staging_above (x=+0.539 m) pass FK (#167)!
+                        _verify_samples_with_fk_fence(q_path, fk_floor, workspace_x_m=ws_x)
+                    except (MoveRefused, ValueError):
                         continue
                     self._check_not_stopped(stop_event)
                     move_j_fn(q_cand.tolist(), speed=self.move_j_speed, acceleration=0.5)

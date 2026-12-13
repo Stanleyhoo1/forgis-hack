@@ -2117,12 +2117,21 @@ class KittingOrchestrator:
             self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting {label} (attempt {attempt})...")
             cand_pre = getattr(inspect_runner, "_target_candidate", None)
             expected_col = getattr(cand_pre, "color", None)
+            accepts_expected_color = False
             if expected_col:
+                import inspect as _inspect
+
+                try:
+                    _params = _inspect.signature(self.inspector.inspect).parameters
+                    accepts_expected_color = (
+                        "expected_color" in _params
+                        or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values())
+                    )
+                except (TypeError, ValueError):
+                    accepts_expected_color = False
+            if expected_col and accepts_expected_color:
                 def _inspect_with_color(img_bytes: bytes, _col: str = str(expected_col)) -> InspectionVerdict:
-                    try:
-                        return self.inspector.inspect(img_bytes, expected_color=_col)
-                    except TypeError:
-                        return self.inspector.inspect(img_bytes)
+                    return self.inspector.inspect(img_bytes, expected_color=_col)
 
                 inspect_fn = _inspect_with_color
             else:

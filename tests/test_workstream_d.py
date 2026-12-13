@@ -7950,6 +7950,177 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 f"crisp black missed at {wh}",
             )
 
+    def test_167_reject_staging_wrist3_shake_pink_contact_and_inspector_signature(self) -> None:
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import MAX_WRIST3_FROM_HOME_DEG, rotmat_to_quat_xyzw
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+        home_w3_deg = float(poses["home"]["joints_deg"][5])
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+
+        # 1. Phase-2 wrist_3 shake-off executes move_j twists at BOTH real reject_above (x=+0.543 m) AND
+        #    real staging_above (x=+0.539 m), passing workspace_x_m through _verify_samples_with_fk_fence!
+        for pose_name, dec, fmode in (
+            ("reject_above", RouteDecision.REJECT, "rim"),
+            ("staging_above", RouteDecision.FLIP, "tilt"),
+        ):
+            with self.subTest(shake_station=pose_name):
+                q_dest = np.radians(poses[pose_name]["joints_deg"])
+                T_dest = fk.fk(q_dest)
+                tcp_dest = list(T_dest[:3, 3]) + rotmat_to_quat_xyzw(T_dest[:3, :3])
+                self.assertGreater(tcp_dest[0], 0.45, f"{pose_name} x must exceed default fk.WORKSPACE_X_M (+0.45)")
+
+                class _OuterStationShakeCell:
+                    def __init__(self) -> None:
+                        self.q = q_sa.copy()
+                        self.tcp = list(tcp_sa)
+                        self.width = gc.open_width_m
+                        self.released = False
+                        self.post_checks = 0
+                        self.move_j_twists: list[float] = []
+
+                    def state(self) -> dict:
+                        return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+                    def move_l(self, pose, **_kw) -> str:
+                        self.tcp = list(pose)
+                        return "ok"
+
+                    def move_j(self, joints, **_kw) -> str:
+                        self.q = np.asarray(joints, dtype=float).copy()
+                        self.move_j_twists.append(math.degrees(float(self.q[5])))
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict:
+                        self.width = 0.0492 if width < gc.command_m_for_actual_mm(50.0) else gc.reading_m_for_actual_mm(60.5)
+                        return {"width": self.width}
+
+                    def gripper_open(self) -> dict:
+                        self.released = True
+                        self.width = gc.open_width_m
+                        return {"width": self.width}
+
+                    def gripper_state(self) -> dict:
+                        return {"width": self.width}
+
+                    def image(self, _cam: str) -> bytes:
+                        if not self.released:
+                            return _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)
+                        self.post_checks += 1
+                        still_hooked = self.post_checks <= 3  # clears on wrist_3 twist round 1!
+                        return _synth_cam2_held_jpeg(
+                            "blue", held=False, open_jaws=True, hooked_color=("blue" if still_hooked else None)
+                        )
+
+                    def stop(self) -> str:
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        return "stopped"
+
+                c_sh = _OuterStationShakeCell()
+                fb_sh = FallbackPolicyRunner(
+                    cell=c_sh,
+                    estop_cell=c_sh,
+                    floor=fc,
+                    gripper_calib=gc,
+                    dry_run_motions=False,
+                    flip_mode=fmode,
+                    push_over_standing=False,
+                    settle_s=0.0,
+                )
+                fb_sh._target_xyz = np.array([cx, cy, fc.z_at(cx, cy) + fb_sh.h_c_m])
+
+                def _go_dest(_cell, *, pose="home", **_kw):
+                    self.assertEqual(pose, pose_name)
+                    c_sh.q = q_dest.copy()
+                    c_sh.tcp = list(tcp_dest)
+                    return {"final_deg": poses[pose_name]["joints_deg"]}
+
+                with mock.patch.object(cellmod, "load_pose", return_value=list(poses[pose_name]["joints_deg"])), \
+                        mock.patch.object(cellmod, "go_home", side_effect=_go_dest):
+                    res_sh = fb_sh.run_stage2(f"drop {pose_name}", dec, threading.Event(), expected_color="blue")
+                self.assertTrue(res_sh.ok, res_sh.reason)
+                self.assertGreaterEqual(len(c_sh.move_j_twists), 3, f"{pose_name} skipped wrist_3 twists!")
+                for j6_deg in c_sh.move_j_twists:
+                    self.assertLessEqual(abs(j6_deg - home_w3_deg), MAX_WRIST3_FROM_HOME_DEG + 1e-3)
+
+        # 2. Path 2B pink_contact: background blue block inside tip window (y=330..405) NOT touching pink tip
+        #    MUST return empty_ok=True (0 FP), while a hooked blue block touching the pink tip returns empty_ok=False!
+        w, h = 1024, 768
+        img_bg_blue = np.full((h, w, 3), 145, dtype=np.uint8)
+        cv2.rectangle(img_bg_blue, (int(0.25 * w), int(0.55 * h)), (int(0.375 * w), int(0.69 * h)), (170, 90, 235), -1)
+        cv2.rectangle(img_bg_blue, (int(0.625 * w), int(0.55 * h)), (int(0.75 * w), int(0.69 * h)), (170, 90, 235), -1)
+        # Draw textured blue block in upper part of left tip window (x=395..485, y=335..400), > 20 px clear of pink tip (y>=422)
+        cv2.rectangle(img_bg_blue, (395, 335), (485, 400), (205, 85, 25), -1)
+        for rx in (415, 440, 465):
+            cv2.line(img_bg_blue, (rx, 337), (rx, 398), (130, 45, 10), 2)
+        ok_bg, rsn_bg = assess_post_release_empty_cam2(img_bg_blue, empty_ref_bgr=None, color="blue")
+        self.assertTrue(ok_bg, f"background blue block not touching pink tip falsely flagged stuck: {rsn_bg}")
+
+        hooked_blue = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color="blue", size=(1024, 768))
+        ok_hk, rsn_hk = assess_post_release_empty_cam2(hooked_blue, empty_ref_bgr=None, color="blue")
+        self.assertFalse(ok_hk, f"hooked blue block touching pink tip missed: {rsn_hk}")
+        self.assertIn("contact=", rsn_hk)
+
+        # 3. Orchestrator uses inspect.signature for expected_color: NEVER swallows an internal TypeError inside
+        #    an expected_color-capable inspector, while 1-arg inspectors still run cleanly without expected_color!
+        class _CandRunner(DryRunPolicyRunner):
+            def __init__(self) -> None:
+                super().__init__(step_delay_s=0.0)
+                self._target_candidate = BlockDetection("blue", 320.0, 240.0, 1000.0, 0.0, (300, 220, 40, 40))
+
+        class _BuggyExpectedColorInspector:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def inspect(self, image_jpeg: bytes, *, expected_color: str | None = None) -> InspectionVerdict:
+                self.calls += 1
+                raise TypeError("internal bug inside expected_color-capable inspector")
+
+        buggy_insp = _BuggyExpectedColorInspector()
+        orch_bug = KittingOrchestrator(
+            runner=_CandRunner(),
+            fallback_runner=_CandRunner(),
+            inspector=buggy_insp,
+            instruction="5 blue",
+            max_cycles=1,
+            hover_only=True,
+            inspect_log_dir=None,
+        )
+        orch_bug.start()
+        orch_bug.wait(timeout=3.0)
+        self.assertEqual(buggy_insp.calls, 1, "must NOT catch internal TypeError and retry without expected_color")
+        self.assertEqual(orch_bug.snapshot()["stage"], Stage.ERROR.value)
+
+        class _OneArgInspector:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def inspect(self, image_jpeg: bytes) -> InspectionVerdict:
+                self.calls += 1
+                return InspectionVerdict("blue", True, 0.96, face="open")
+
+        one_insp = _OneArgInspector()
+        orch_1arg = KittingOrchestrator(
+            runner=_CandRunner(),
+            fallback_runner=_CandRunner(),
+            inspector=one_insp,
+            instruction="5 blue",
+            max_cycles=1,
+            hover_only=True,
+            inspect_log_dir=None,
+        )
+        orch_1arg.start()
+        orch_1arg.wait(timeout=3.0)
+        self.assertEqual(one_insp.calls, 1)
+        self.assertNotEqual(orch_1arg.snapshot()["stage"], Stage.ERROR.value)
+
 
 if __name__ == "__main__":
     unittest.main()
