@@ -826,12 +826,12 @@ class LiveCellPolicyRunner:
 
         return apply_view(recorded, view)
 
-    def _observe_for_policy(self) -> tuple[dict[str, Any], float | None, str]:
+    def _observe_for_policy(self, at_rest: bool = False) -> tuple[dict[str, Any], float | None, str]:
         import cv2
 
         at = time.monotonic()
         if self.frame_source is not None:
-            if self.stop_and_go:
+            if self.stop_and_go or at_rest:
                 # The state first, then both cameras in one request for frames that reached the Jetson after the
                 # request did: they show the arm where it stands still, and the loop refuses the chunk if the arm
                 # moved after this state was read.
@@ -1120,7 +1120,7 @@ class LiveCellPolicyRunner:
                             time.sleep(0.02)
                         if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                             break
-                        obs, width_m, mode = self._observe_for_policy()
+                        obs, width_m, mode = self._observe_for_policy(at_rest=True)  # frames from after the stop
                         if "protective" in mode.lower():
                             return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
                                                steps=steps, elapsed_s=time.monotonic() - t0)
