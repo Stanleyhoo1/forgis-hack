@@ -982,6 +982,13 @@ def cam1_zone(runner, x: float, y: float) -> bool:
     return CAM1_WALL_M > 0 and x >= CAM1_X_MIN_M and y < runner.floor.source_bin.y_min + CAM1_WALL_M
 
 
+def cam1_crosses(runner, a, b) -> bool:
+    """A low straight move from xy a to xy b passes through the zone (5 mm steps): the wall check sees its ends only."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    n = max(2, int(math.ceil(float(np.linalg.norm(b - a)) / 0.005)) + 1)
+    return any(cam1_zone(runner, *(a + t * (b - a))) for t in np.linspace(0.0, 1.0, n))
+
+
 def cam1_refusal(runner, x: float, y: float, z: float) -> str | None:
     """Why a TCP at (x, y, z) is in cam1's keep-out zone, or None."""
     from forgis import tool as T
@@ -1742,6 +1749,8 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
                 # a press point at the limit was refused by the move itself and stopped the run (Yubo 07:24)
                 zs = [float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + tip + 0.032 for tip in (0.016, 0.008, 0.002)]
                 zs_end = [float(runner.floor.z_at(float(end[0]), float(end[1]))) + tip + 0.032 for tip in (0.008, 0.002)]
+                if cam1_crosses(runner, pt, end):
+                    continue
                 for t in yaws:
                     q = vertical_quat_tool_x(t)
                     if (all(runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]

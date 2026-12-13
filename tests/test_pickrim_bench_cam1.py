@@ -60,6 +60,13 @@ def test_cam1_wall_0_turns_it_off(monkeypatch):
     assert r.check_bin_wall_clearance(0.25, SB.y_min + 0.01, LOW) == (True, "inner")
 
 
+def test_a_drag_across_the_zone_corner_counts():
+    r, _ = runner()
+    assert pb.cam1_crosses(r, (0.16, SB.y_min + 0.03), (0.25, SB.y_min + 0.13))
+    assert not pb.cam1_crosses(r, (0.16, SB.y_min + 0.03), (0.16, SB.y_min + 0.13))
+    assert not pb.cam1_crosses(r, (0.20, SB.y_min + 0.11), (0.33, SB.y_min + 0.20))
+
+
 def test_nudges_never_drag_into_the_zone(monkeypatch):
     monkeypatch.setattr(pb, "evaluate_part", lambda *a, **k: ("long", 60.0, None))
     r, _ = runner()
