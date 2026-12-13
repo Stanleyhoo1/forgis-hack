@@ -15,6 +15,8 @@ rim -> open: it tips over into the bin, flipped -> photo of the landing spot, OP
 --air-margin: the wall check's air round the 2F-140 parts under the rim (runner default 0.020 m; Stanley ran 0.010).
 Other modes: rim (hand-over + rim flip), pick/block/empty/plan (the older tilt-release flip; needs #37's planner).
 --auto: no Enter between moves (someone stays at the e-stop). Ctrl-C stops the arm at any time.
+Before letting go it picks a rim spot whose landing area is clear of other blocks (block-coloured pixels of the
+cycle-start photo over the bin, deprojected; middle of the wall first, then along it, then the opposite wall).
 Wi-Fi drops / random timeouts: reads are polled again and moves resumed (same target, from where the arm
 stopped, only if it is still and ready) for up to --reconnect-s (180 s).
 Photos go to data/pickrim_bench/ (FLIP_OUT to change).
@@ -445,7 +447,7 @@ def rim_edge_y(x: float) -> float:
 RIM_WALL = "near"  # --rim-wall: near (y_min, closest to the robot), east (x_max) or west (x_min)
 
 
-def rim_spot(inside: float, wall: str | None = None) -> tuple[np.ndarray, float, np.ndarray]:
+def rim_spot(inside: float, wall: str | None = None, along: float | None = None) -> tuple[np.ndarray, float, np.ndarray]:
     """(block centre xy over the rim, the wall's direction angle, unit vector into the bin) for the middle of a wall.
     Walls from floor.json wall_lines (inner faces at touch height; +1.5 mm for the draft up to the rim):
     y_min: y = 0.422966 - 0.024116 x; x_min: x = 0.102817 + 0.028473 y; x_max: x = 0.345673 + 0.032994 y.
@@ -453,10 +455,10 @@ def rim_spot(inside: float, wall: str | None = None) -> tuple[np.ndarray, float,
     y 0.54-0.64); the near wall lands it at y ~0.49, outside it."""
     wall = wall or RIM_WALL
     if wall == "near":
-        x = 0.24
+        x = 0.24 if along is None else float(along)
         edge = np.array([x, rim_edge_y(x)])
         return edge + [0.0, inside], math.atan(-0.024116), np.array([0.0, 1.0])
-    y = 0.59  # middle of the 33 cm side walls
+    y = 0.59 if along is None else float(along)  # middle of the 33 cm side walls
     if wall == "east":
         edge = np.array([0.345673 + 0.032994 * y + 0.0015, y])
         return edge - [inside, 0.0], math.atan2(1.0, 0.032994), np.array([-1.0, 0.0])
@@ -714,7 +716,9 @@ def held_by_camera(cell, colour: str, ref, tag: str) -> bool:
         print(f"   CAMERA CHECK {tag}: no {colour} blob between the tips (patch NCC {ncc:+.2f}) -> NOT HELD")
         return False
     ratio, shift = b[0] / ref[0], math.hypot(b[1] - ref[1], b[2] - ref[2])
-    ok = 0.6 <= ratio <= 1.6 and shift <= 80 and ncc >= 0.2
+    # a block left behind SHRINKS (x0.25, NCC -0.35); a held one can GROW when it leaves the bin's shade for the lit
+    # rim (live 02:13: x1.68, NCC +0.80, held). So: a strong patch match alone, or a fair one and no shrinking.
+    ok = ncc >= 0.5 or (ratio >= 0.6 and ncc >= 0.2 and shift <= 120)
     print(f"   CAMERA CHECK {tag}: {colour} blob x{ratio:.2f} of the grasp's, moved {shift:.0f} px, patch NCC {ncc:+.2f} "
           f"-> {'HELD' if ok else 'NOT HELD'}")
     return ok
@@ -777,6 +781,72 @@ def jaws_stuck(cell, empty_ref: bytes, tag: str) -> int:
     return res
 
 
+LANDING_IN_M = 0.068    # a rim-flipped block lands ~68 mm inside the rim edge (measured, near wall)
+LANDING_R_M = 0.05      # keep other blocks this far from that spot
+ALONG = {"near": (0.24, 0.20, 0.28), "east": (0.59, 0.55, 0.63, 0.51, 0.67), "west": (0.59, 0.55, 0.63, 0.51, 0.67)}
+BIN_POINTS = np.zeros((0, 2))  # block pixels on the bin floor (base xy), from this cycle's empty-jaws photo
+
+
+def block_floor_points(jpeg: bytes, runner, tcp_pose) -> np.ndarray:
+    """Every block-coloured pixel (blue | black | beige; every 4th px; the gripper's bottom of the frame left out)
+    deprojected onto the bin floor: an occupancy map that doesn't depend on detect_blocks (which missed 3 of 8 blocks
+    in the bin from this pose, live 02:12)."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    m = _main_defect().colour_masks(img)
+    blk = (m["blue"] | m["black"] | m["beige"]).astype(np.uint8)
+    blk[int(0.6 * h):] = 0
+    blk = cv2.morphologyEx(blk, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    vs, us = np.nonzero(blk[::4, ::4])
+    pts = []
+    for u, v in zip(us * 4, vs * 4):
+        p = runner.calib.pixel_to_plane_base(float(u), float(v), w, h, tcp_pose, floor=runner.floor, z_offset_m=runner.h_c_m)
+        if p is not None:
+            pts.append((float(p[0]), float(p[1])))
+    pts = np.array(pts) if pts else np.zeros((0, 2))
+    sb = runner.floor.source_bin
+    keep = (pts[:, 0] > sb.x_min) & (pts[:, 0] < sb.x_max) & (pts[:, 1] > sb.y_min) & (pts[:, 1] < sb.y_max)
+    return pts[keep]
+
+
+def free_rim_along(wall: str, picked_xy, quiet_fallback: bool = False):
+    """The first spot along the wall (middle first) whose landing area holds no other block: (along, True); else
+    (the emptiest, False)."""
+    others = BIN_POINTS
+    if len(others) and picked_xy is not None:
+        others = others[np.hypot(*(others - np.asarray(picked_xy[:2], float)).T) > 0.04]  # the block being moved
+    best = None
+    for along in ALONG[wall]:
+        spot, _, inward = rim_spot(0.0, wall, along)
+        land = spot + inward * LANDING_IN_M
+        cnt = int((np.hypot(*(others - land).T) < LANDING_R_M).sum()) if len(others) else 0
+        print(f"   landing area on the {wall} wall at {along:.2f} ({land[0]:.3f}, {land[1]:.3f}): "
+              f"{cnt} block px {'-> FREE' if cnt < 15 else '(occupied)'}")
+        if cnt < 15:
+            return along, True
+        if best is None or cnt < best[0]:
+            best = (cnt, along)
+    if not quiet_fallback:
+        print(f"   !! no free landing area on the {wall} wall: the emptiest is at {best[1]:.2f}")
+    return best[1], False
+
+
+def choose_rim(wall: str, picked_xy) -> tuple[str, float]:
+    """The asked wall if it has a free landing area, else the opposite side wall (east <-> west; near -> east, whose
+    landing is also in the pick zone), else the asked wall's emptiest spot."""
+    along, ok = free_rim_along(wall, picked_xy)
+    if ok:
+        return wall, along
+    other = {"east": "west", "west": "east", "near": "east"}[wall]
+    print(f"   trying the {other} wall instead")
+    along2, ok2 = free_rim_along(other, picked_xy)
+    if ok2:
+        return other, along2
+    print(f"   !! no free landing area anywhere: dropping on the {wall} wall's emptiest spot ({along:.2f})")
+    return wall, along
+
+
 def empty_reference(cell, runner, stop) -> bytes:
     pose, qv = check_pose()
     move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="empty-ref")
@@ -785,7 +855,10 @@ def empty_reference(cell, runner, stop) -> bytes:
     jpeg = cell.image("cam2")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"empty_ref_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
-    print(f"   empty-jaws reference taken over the bin (tip windows found: {len(tip_windows(jpeg))})")
+    global BIN_POINTS
+    BIN_POINTS = block_floor_points(jpeg, runner, [*pose, *qv])
+    print(f"   empty-jaws reference taken over the bin (tip windows found: {len(tip_windows(jpeg))}; "
+          f"{len(BIN_POINTS)} block px on the bin floor)")
     return jpeg
 
 
@@ -923,14 +996,16 @@ def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float,
           f"between the tips), grip_detected {gs.get('grip_detected')}"
           + (" - stopped early on the block" if r > target_m + 0.003 else
              " - the soft pink tips give way, so the width can't tell; the camera checks after the lift"))
-    ref = colour_blob(cell.image("cam2"), colour)
+    ref_jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").write_bytes(ref_jpeg)
+    ref = colour_blob(ref_jpeg, colour)
     if ref is None:
         runner._command_gripper_mm(preopen, stop_event=stop)
         time.sleep(0.4)
         move_l(runner, above, q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up", label="miss:up")
         raise RuntimeError(f"no {colour} block between the tips in the camera after closing; opened and lifted clear")
     print(f"   reference: {colour} blob {ref[0]} px at ({ref[1]:.0f}, {ref[2]:.0f}) between the closed tips")
-    (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").parent.mkdir(parents=True, exist_ok=True)
     rise = min(0.013, max(0.0, runner.gripper_calib.delta_m(runner.gripper_calib.actual_mm_for_reading_m(float(r)))))
     ask("G3) lift straight up")
     move_l(runner, [x, y, transit], q, stop, check_walls=True, opening_mm=preopen, monotonic_z_dir="up",
@@ -941,14 +1016,18 @@ def grasp_and_lift(cell, runner, stop, colour: str) -> tuple[list[float], float,
     return q, z_close - under, ref
 
 
+LAST_ALONG = None
+LAST_WALL = None
+
+
 def photo_landing(cell, runner, stop, tag: str) -> str:
     """Hover the camera (not the claw) over where a rim-flipped block lands and classify it."""
     from forgis import fk
     T = fk.fk(np.radians(json.loads((WT / "config" / "poses.json").read_text())["staging_above"]["joints_deg"]))
     qv = quat_from_R(T[:3, :3])
     cam = T[:3, :3] @ runner.calib.tcp_T_camera[:3, 3]
-    spot, _, inward = rim_spot(0.0)
-    land = spot + inward * 0.068  # measured: a near-wall flip landed 68 mm inside the rim edge
+    spot, _, inward = rim_spot(0.0, LAST_WALL, LAST_ALONG)
+    land = spot + inward * LANDING_IN_M
     hover = [float(land[0] - cam[0]), float(land[1] - cam[1]), 0.20]
     ask(f"P1) photo hover over the landing spot: tcp {[round(v, 3) for v in hover]}")
     move_l(runner, hover, qv, stop, check_walls=False, check_platform=False, label="rim:photo")
@@ -988,14 +1067,17 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
                 print(f"   re-surveying for a second try, gripping the other way ({GRIP} grip)")
             else:
                 print("   re-surveying for a second try")
-    (bx, by), wall_theta, _ = rim_spot(args.rim_inside)
+    global LAST_ALONG, LAST_WALL
+    wall, along = choose_rim(RIM_WALL, runner._target_xyz)
+    LAST_WALL, LAST_ALONG = wall, along
+    (bx, by), wall_theta, _ = rim_spot(args.rim_inside, wall, along)
     theta = rim_yaw(cell, wall_theta)
     q = vertical_quat_tool_x(theta)
     rim_z = float(runner.floor.source_bin.wall_top_z_m)
     tcp_release = rim_z + args.rim_above + tcp_over_underside
     print(f"   held with the TCP {tcp_over_underside * 1000:.1f} mm above the block's underside -> release TCP z "
           f"{tcp_release:.4f} (underside {args.rim_above * 1000:.0f} mm over the rim), block centre "
-          f"({bx:.4f}, {by:.4f}), {args.rim_inside * 1000:.0f} mm inside the {RIM_WALL} wall's rim edge")
+          f"({bx:.4f}, {by:.4f}), {args.rim_inside * 1000:.0f} mm inside the {wall} wall's rim edge")
     for label, xyz, mono, spd in (("R1) high above the rim spot, claw along the wall", [bx, by, 0.30], None, None),
                                   ("R2) down to 3 cm above the release height", [bx, by, tcp_release + 0.03], "down", None),
                                   ("R3) slowly down to the release height", [bx, by, tcp_release], "down", 0.01)):
