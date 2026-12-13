@@ -2601,6 +2601,11 @@ def low_approach_target(runner, cur, x: float, y: float, grasp_z: float, above_z
             ok, why = runner.check_bin_wall_clearance(px, py, z, opening_mm=preopen, quat=None, color=colour)
             if not ok:
                 return False, why
+        # cam1's keep-out (#58): the wall checks above see the two ends only; with the tips under the rim the straight
+        # move between them must not pass through the zone either (Devin's review, 12-13)
+        if (z - _T.FINGERTIP_BELOW_TCP_M < float(runner.floor.source_bin.wall_top_z_m) + _T.RIM_TIPS_CLEARANCE_M
+                and cam1_crosses(runner, (float(cur[0]), float(cur[1])), (x, y))):
+            return False, "the move would pass through cam1's keep-out"
         return True, ""
     ok, why = clear(hz)
     if ok:
@@ -2883,6 +2888,12 @@ def black_metal_excess(d, crop, block):
     return best
 
 
+# decide(): a side call below this confidence is 'unsure' (look again; 3 unsure cycles -> the can't-classify REJECT).
+# Blue 0.65 (Stanley, 12-13): blue 1 (all metal missing) has no busbar, so its side reads 0.51-0.60 every look; at
+# 0.60 it passed as open and was KITTED (flip test flip5mm_c, 14:57). Today's good open blues: 0.74-1.00.
+FACE_UNSURE = {"blue": 0.65}
+
+
 def decide(res: dict, colour: str) -> str:
     """PLAN.md 5.3: classify only with the open side seen. open+intact KIT, open+defect REJECT, closed FLIP (closed
     with a visible defect REJECT), anything unreadable UNKNOWN."""
@@ -2891,7 +2902,7 @@ def decide(res: dict, colour: str) -> str:
         return "UNKNOWN"
     # NO metal-based override of the side: an open block with its metal MISSING (a defect) has no busbar either -
     # treating that as 'closed' flipped a visible defect, again and again (live 04:5x). An unsure side: look again.
-    if res.get("face_conf", 1.0) < 0.6:
+    if res.get("face_conf", 1.0) < FACE_UNSURE.get(res.get("color"), 0.6):
         print(f"   unsure which side is up ({face} {res.get('face_conf'):.2f}): look again")
         return "UNKNOWN"
     if (face == "closed" and res.get("face_conf", 1.0) < 0.75 and res.get("metal", 0.0) >= 0.015

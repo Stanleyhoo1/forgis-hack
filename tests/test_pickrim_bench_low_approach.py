@@ -31,7 +31,7 @@ def _runner(blocked=(), blocked_at_rim=(), clear_from=None):
         bad = blocked_at_rim if z >= RIM_Z - 1e-9 else blocked
         return (False, "too close to the east wall") if (round(x, 3), round(y, 3)) in bad else (True, "ok")
     return SimpleNamespace(check_bin_wall_clearance=check,
-                           floor=SimpleNamespace(source_bin=SimpleNamespace(wall_top_z_m=RIM))), calls
+                           floor=SimpleNamespace(source_bin=SimpleNamespace(wall_top_z_m=RIM, y_min=0.4221))), calls
 
 
 @pytest.fixture(autouse=True)
@@ -82,3 +82,13 @@ def test_steps_up_to_the_lowest_height_the_wall_check_passes():
     r, _ = _runner(((0.24, 0.6),), ((0.24, 0.6),), clear_from=0.175)
     rise, low = pb.low_approach_target(r, [0.24, 0.55, HOVER_Z], 0.24, 0.60, GRASP_Z, ABOVE_Z, 74.0, "blue")
     assert 0.175 <= rise < 0.18 and low[2] == rise
+
+
+def test_a_low_move_through_cam1s_keep_out_rises_first(monkeypatch):
+    """Both ends outside the zone but the straight line clips its corner: not at hover height (tips under the rim);
+    the rise-then-turn height (tips over the rim + clearance) is outside the keep-out's reach."""
+    r, _ = _runner()
+    monkeypatch.setattr(pb, "cam1_crosses", lambda runner, a, b: True)
+    rise, low = pb.low_approach_target(r, [0.16, 0.45, HOVER_Z], 0.20, 0.50, GRASP_Z, ABOVE_Z, 74.0, "blue")
+    from forgis import tool as T
+    assert rise is not None and rise - T.FINGERTIP_BELOW_TCP_M >= RIM + T.RIM_TIPS_CLEARANCE_M - 1e-9
