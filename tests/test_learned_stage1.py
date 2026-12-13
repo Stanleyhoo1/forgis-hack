@@ -398,3 +398,13 @@ def test_a_policy_that_keeps_descending_hands_to_scripted(stop_and_go, misses, w
     assert not res.ok and res.error_kind == "timeout" and why in res.reason, res.reason
     assert cell.estops == 0 and cell.lowest >= 0.085
     assert all(0.08 <= z <= 0.16 for z in checks) and len(checks) == (misses or len(checks))
+
+
+def test_stage1_floor_hands_over_before_the_fk_fence_estops():
+    runner = LiveCellPolicyRunner(
+        cell=_Cell(0.30), policy_fn=lambda obs, task: (np.tile(obs["position"], (16, 1)), None),
+        fk_checker=lambda *a, **k: (False, "fingertips under the floor"), camera_views={}, every_s=0.0,
+        stage1_timeout_s=0.6, stage1_min_tcp_z_m=0.085)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
+    assert not runner._estop_latched.is_set()
