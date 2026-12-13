@@ -63,6 +63,12 @@ TPL = (80, 60)  # template size (w, h)
 CELL = 10  # template grid cell, px (8 x 6 cells)
 NEUTRAL = (128, 128, 128)
 MAX_BLOB_ASPECT = 2.2  # a candidate blob longer than this x its width is a shadow along a wall, not a block
+DEFAULT_MAX_CENTER_DIST_FRAC = 0.35
+# Tighter centre radius when `expected_color` is set (PR #49 / Yubo review): live `hover_xyz` projects the hovered
+# block at dy~-89 px (0.164..0.227 x min(h, w) across data/inspector/live & live_low due to cam2's 11.98 deg pitch
+# tilt, vs <= 0.085 on optical-axis-centred blocks_real). 0.24 keeps 100 % of real live & table shots across
+# 640/1024/2048 while cutting search area by 53 % and strictly rejecting same-colour neighbours at 0.25-0.35 x min.
+EXPECTED_COLOR_MAX_CENTER_DIST_FRAC = 0.24
 SQUARE_ASPECT = 1.15  # min-area rect closer to square than this: align it in all four 90-degree turns
 SPLIT_MIN_Z = 2.5  # unlabelled data: two face clusters must be at least this far apart to count as open/closed
 MIN_GOOD_PER_KEY = 3  # fewer good images than this for a colour+face -> no model for it (fail closed)
@@ -118,13 +124,15 @@ class Block:
     rect: tuple  # cv2.minAreaRect
 
 
-def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_frac: float = 0.003,
+def find_block(bgr: np.ndarray, max_center_dist_frac: float | None = None, min_area_frac: float = 0.003,
                max_area_frac: float = 0.12, expected_color: str | None = None) -> Block | None:
     """The block whose silhouette is nearest the image centre (the hover centres cam2 over its target).
 
     When ``expected_color`` is set and valid (blue/black/beige, with grey/gray -> beige), restricts the contour
-    search to that colour so a closer neighbour of another colour in a crowded bin cannot steal the inspection,
-    while still scoring ``color_conf`` against all three colour masks.
+    search to that colour AND tightens the default centre radius from ``DEFAULT_MAX_CENTER_DIST_FRAC`` (0.35) to
+    ``EXPECTED_COLOR_MAX_CENTER_DIST_FRAC`` (0.24) unless ``max_center_dist_frac`` is explicitly passed, so neither
+    a closer neighbour of another colour nor a distant same-colour neighbour (>= 0.25 x min(h, w)) can steal the
+    inspection, while still scoring ``color_conf`` against all three colour masks.
 
     At the hover (camera ~26 cm over the block) a block covers ~2-4 % of the centre crop; blobs over 12 % are the
     bin's shadowed floor or the gripper's black parts (seen on the cell, 2026-12-12), not a block."""
@@ -133,6 +141,10 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
     h, w = bgr.shape[:2]
     masks = colour_masks(bgr)
     target_color = _normalize_expected_color(expected_color)
+    if max_center_dist_frac is None:
+        max_dist_frac = EXPECTED_COLOR_MAX_CENTER_DIST_FRAC if target_color is not None else DEFAULT_MAX_CENTER_DIST_FRAC
+    else:
+        max_dist_frac = float(max_center_dist_frac)
     search_items = ((target_color, masks[target_color]),) if target_color is not None else masks.items()
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     cx0, cy0 = w / 2.0, h / 2.0
@@ -159,7 +171,7 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
                 continue  # long and thin: a shadow along a wall (blocks are <= 1.3:1)
             cx, cy = mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]
             d = math.hypot(cx - cx0, cy - cy0)
-            if d > max_center_dist_frac * min(w, h):
+            if d > max_dist_frac * min(w, h):
                 continue
             if best is None or d < best[0]:
                 best = (d, color, cnt)

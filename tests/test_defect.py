@@ -327,6 +327,67 @@ class CompositeInspectorHookTest(unittest.TestCase):
         self.assertEqual(v_legacy.color, "blue")
         self.assertEqual(len(called), 1)
 
+    def test_expected_color_tight_center_radius_excludes_same_color_neighbour(self) -> None:
+        h, w = 499, 666
+        cx0, cy0 = w // 2, h // 2
+        bgr_by_color = {
+            "blue": (195, 85, 25),
+            "black": (32, 32, 34),
+            "beige": (150, 190, 215),
+        }
+
+        def _place(color: str, dx: int, dy: int) -> np.ndarray:
+            img = np.full((h, w, 3), 128, np.uint8)
+            x, y = cx0 + dx, cy0 + dy
+            cv2.rectangle(img, (x - 42, y - 36), (x + 42, y + 36), bgr_by_color[color], -1)
+            return img
+
+        # Same-colour neighbour at 0.25-0.34 x min(h, w) (~128-170 px) is strictly excluded when expected_color is set
+        for color in ("blue", "black", "beige"):
+            for frac in (0.255, 0.30, 0.33):
+                dx = int(round(frac * min(h, w)))
+                img = _place(color, dx, 0)
+                self.assertIsNone(
+                    defect.find_block(img, expected_color=color),
+                    f"{color} neighbour at {frac:.3f}*min should be excluded under expected_color",
+                )
+                v = defect.inspect(img, defect.InspectorModel(), expected_color=color)
+                self.assertIsNone(v["color"])
+                self.assertFalse(v["intact"])
+                self.assertIn(f"no {color} block found", v["defect_reason"])
+            # Explicit max_center_dist_frac override and expected_color=None (0.35 default) remain intact
+            img_30 = _place(color, int(round(0.30 * min(h, w))), 0)
+            self.assertIsNotNone(defect.find_block(img_30))
+            self.assertIsNotNone(defect.find_block(img_30, max_center_dist_frac=0.35, expected_color=color))
+
+        # Centred block (<= 42 px) and live hover_xyz cam2-tilt offset (dx=-26, dy=-89 px ~ 0.186*min, up to 0.226*min)
+        # are found cleanly under expected_color while a same-colour neighbour at 0.30*min is excluded
+        for dx, dy in ((12, 38), (-26, -89), (-32, -108)):
+            img_ok = _place("blue", dx, dy)
+            blk = defect.find_block(img_ok, expected_color="blue")
+            self.assertIsNotNone(blk, f"valid block at ({dx}, {dy}) missed under expected_color")
+            self.assertEqual(blk.color, "blue")
+
+    def test_expected_color_finds_all_real_blocks_across_resolutions(self) -> None:
+        real_dir = ROOT / "tests" / "data" / "blocks_real"
+        paths = sorted(real_dir.glob("*.jpg"))
+        self.assertGreaterEqual(len(paths), 37)
+        for target_w in (640, 1024, 2048):
+            crop_w = int(round(target_w * defect.CROP_FRAC))
+            for p in paths:
+                name = p.name.lower()
+                exp = "blue" if "blue" in name else ("black" if "black" in name else "beige")
+                img = cv2.imread(str(p))
+                self.assertIsNotNone(img, p.name)
+                h0, w0 = img.shape[:2]
+                crop_h = int(round(crop_w * (h0 / float(w0))))
+                resized = img if (w0 == crop_w and h0 == crop_h) else cv2.resize(
+                    img, (crop_w, crop_h), interpolation=cv2.INTER_AREA if crop_w < w0 else cv2.INTER_LINEAR
+                )
+                blk = defect.find_block(resized, expected_color=exp)
+                self.assertIsNotNone(blk, f"{p.name} missed at w={target_w}")
+                self.assertEqual(blk.color, exp, f"{p.name} wrong color at w={target_w}")
+
 
 if __name__ == "__main__":
     unittest.main()
