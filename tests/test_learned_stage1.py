@@ -425,3 +425,36 @@ def test_stage1_floor_checks_every_waypoint_not_just_the_last():
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
     assert not sent
+
+
+def test_streaming_resume_after_a_hover_check_retries_a_not_servoing_refusal():
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
+    for _ in range(18):
+        q = _descend(q, -0.015)  # TCP z 0.175: the first chunks reach the band
+
+    class SlowWifi(_DescendingCell):
+        stopped, refused = False, 0
+
+        def servo_stop(self):
+            self.stopped = True
+            return "ok"
+
+        def servo(self, t, p):
+            if self.stopped and not self.refused:
+                self.refused += 1
+                raise RuntimeError("not servoing (no batch within 1 s of servo_start)")
+            return super().servo(t, p)
+
+    cell = SlowWifi(q)
+
+    def descends(obs, _p):
+        end = _descend(np.asarray(obs["position"], float), -0.015)
+        return obs["position"] + np.linspace(1 / 16, 1, 16)[:, None] * (end - obs["position"]), None
+
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=descends, fk_checker=lambda *a, **k: (True, ""), camera_views={}, every_s=0.0,
+        step_s=0.02, stage1_timeout_s=30.0, stage1_handover="hover", hover_check=lambda f, p: (False, "no block"),
+        hover_max_misses=2, stage1_min_tcp_z_m=0.085, stop_and_go_settle_s=0.0)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "at hover height 2x" in res.reason, res.reason
+    assert cell.refused == 1 and cell.estops == 0 and not runner._estop_latched.is_set()
