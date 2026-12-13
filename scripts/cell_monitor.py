@@ -50,10 +50,13 @@ def main():
     ap.add_argument("--cam-fps", type=float, default=1.0)
     ap.add_argument("--state-hz", type=float, default=10.0)
     ap.add_argument("--gripper-hz", type=float, default=2.0)
+    ap.add_argument("--frame-server-url", default=os.environ.get("FORGIS_FRAME_SERVER_URL") or None,
+                    help="optional Jetson frame_server.py URL (env FORGIS_FRAME_SERVER_URL); falls back to cell.image()")
     ap.add_argument("--check-fk", action="store_true",
                     help="read-only FK check against live state(), then exit")
     args = ap.parse_args()
 
+    frame_client = None
     if args.fake:
         from forgis.monitor.fake_cell import FakeCell
         state_cell = image_cell = control_cell = FakeCell()
@@ -62,6 +65,13 @@ def main():
         state_cell = connect(timeout_s=2.0)
         image_cell = connect(timeout_s=15.0)  # full-size JPEGs over the venue Wi-Fi: 1-8 s each (12 Dec)
         control_cell = connect(timeout_s=30.0)
+        if args.frame_server_url:
+            from forgis.frame_client import FrameServerCams
+            tok = (os.environ.get("CELL_TOKEN")
+                   or getattr(state_cell, "token", None)
+                   or getattr(state_cell, "_token", None) or "")
+            if tok:
+                frame_client = FrameServerCams(args.frame_server_url, token=tok)
 
     if args.check_fk:
         check_fk(state_cell)
@@ -75,7 +85,8 @@ def main():
                   state_hz=args.state_hz, gripper_hz=args.gripper_hz,
                   cam_fps=args.cam_fps, allow_motion=args.allow_motion,
                   log_dir=log_dir,
-                  log_prefix="cell_monitor_fake" if args.fake else "cell_monitor")
+                  log_prefix="cell_monitor_fake" if args.fake else "cell_monitor",
+                  frame_client=frame_client)
     # things that must never land in a log file or the browser's Logs drawer
     for s in (os.environ.get("CELL_TOKEN"),
               getattr(state_cell, "token", None) or getattr(state_cell, "_token", None)):
@@ -84,10 +95,11 @@ def main():
     server = MonitorServer(hub, host="0.0.0.0" if args.lan else args.host,
                            port=args.port, lan=args.lan)
     hub.logs.add_secret(server.key)
+    fs_note = f", frame-server {frame_client}" if frame_client is not None else ""
     hub.logs.add("info", "server",
                  f"monitor started: {'fake' if args.fake else 'real'} cell, port {server.port}, "
                  f"--allow-motion {'on' if args.allow_motion else 'off'}, "
-                 f"--lan {'on' if args.lan else 'off'}, cam-fps {args.cam_fps}, state-hz {args.state_hz}")
+                 f"--lan {'on' if args.lan else 'off'}, cam-fps {args.cam_fps}, state-hz {args.state_hz}{fs_note}")
     print(f"cell monitor logs: {log_dir}/cell_monitor{'_fake' if args.fake else ''}_<date>.log",
           flush=True)
     print(f"cell monitor: {server.url()}"

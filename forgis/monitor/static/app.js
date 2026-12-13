@@ -51,7 +51,10 @@ function stop(trigger) {
       clearTimeout(slow);
       const ms = Math.round(performance.now() - t0);
       clog('info', 'STOP round trip ' + ms + ' ms');
-      if (r.ok && j.ok) say('STOP sent: ' + j.results.stop, false);
+      if (r.ok && j.ok && j.results.latch) {
+        clog('error', 'STOP latch failed: ' + j.results.latch);
+        say('STOP sent: ' + j.results.stop + ' - but a bench on this computer did NOT get it (' + j.results.latch + '): Ctrl-C it', true);
+      } else if (r.ok && j.ok) say('STOP sent: ' + j.results.stop, false);
       else say('STOP FAILED: ' + JSON.stringify(j.results || j.error) + ': use the emergency stop', true);
     }))
     .catch(e => { clearTimeout(slow); say('STOP FAILED (' + e + '): use the emergency stop', true); })
@@ -82,6 +85,14 @@ document.querySelectorAll('.cam button[data-cam]').forEach(b => b.onclick = () =
   else b.textContent = 'pause';
 });
 let globalPause = false;
+let cam2Overlay = false;
+const overlayCb = $('cam2-overlay');
+if (overlayCb) {
+  overlayCb.onchange = () => {
+    cam2Overlay = !!overlayCb.checked;
+    camState.cam2.etag = null;
+  };
+}
 $('campause').onclick = () => {
   globalPause = !globalPause;
   post('/api/cameras', { paused: globalPause });
@@ -98,7 +109,8 @@ async function camLoop(c) {
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 3000);
-      const r = await fetch(withKey('/api/cam/' + c + '.jpg?v=' + VIEWER), {
+      const ov = (c === 'cam2' && cam2Overlay) ? '&overlay=detect' : '';
+      const r = await fetch(withKey('/api/cam/' + c + '.jpg?v=' + VIEWER + ov), {
         headers: st.etag ? { 'If-None-Match': st.etag } : {},
         signal: ctl.signal,
       });
@@ -117,30 +129,43 @@ async function camLoop(c) {
 camLoop('cam1'); camLoop('cam2');
 
 /* ---------- motion actions: in-page two-step confirm, never modal ---------- */
+const STOP_BENCH_WARN = ' — Stop the bench / any active script first!';
+const INACTIVE_RUNNER_STATES = new Set(['idle', 'done', 'stopped', 'error']);
+function externalRunnerActive(rs) {
+  if (!rs || !rs.present || rs.stale || rs.error || !rs.data) return null;
+  const rd = rs.data;
+  const runner = rd.runner || 'external runner';
+  if (rd.active === true) return runner;
+  if (rd.active === false) return null;
+  const st = String(rd.stage ?? rd.state ?? '').trim().toLowerCase();
+  return (st && !INACTIVE_RUNNER_STATES.has(st)) ? runner : null;
+}
 const CONFIRM = {
-  go_home: 'The ARM will move to home: lift to z 0.25 m then joint move at 0.1 rad/s',
-  gripper_open: 'The GRIPPER fingers will open',
-  gripper_close: 'The GRIPPER fingers will close',
-  freedrive_on: 'The ARM will go limp (freedrive ON)',
+  go_home: 'The ARM will move to home: lift to transit z then joint move at 0.1 rad/s' + STOP_BENCH_WARN,
+  goto_pose: p => `The ARM will move to pose '${p}': lift to transit z then joint move at 0.1 rad/s` + STOP_BENCH_WARN,
+  gripper_open: 'The GRIPPER fingers will open' + STOP_BENCH_WARN,
+  gripper_close: 'The GRIPPER fingers will close' + STOP_BENCH_WARN,
+  freedrive_on: 'The ARM will go limp (freedrive ON)' + STOP_BENCH_WARN,
   freedrive_off: 'Freedrive OFF: the arm will hold position again',
-  recover: 'The ARM will recover from protective stop',
+  recover: 'The ARM will recover from protective stop' + STOP_BENCH_WARN,
 };
-let pending = null;   // {act, timer}
+let pending = null;   // {act, pose, timer}
 function cancelConfirm(why) {
   if (!pending) return;
-  const act = pending.act;
+  const act = pending.pose ? `${pending.act}(${pending.pose})` : pending.act;
   clearInterval(pending.timer);
   pending = null;
   $('confirm-row').classList.add('hidden');
   if (why === 'expired') clog('info', 'confirm expired: ' + act);
   else if (why) clog('info', 'confirm cancelled: ' + act);
 }
-function showConfirm(act) {
+function showConfirm(act, pose) {
   cancelConfirm();
-  $('confirm-go').textContent = 'Confirm: ' + CONFIRM[act];
+  const msg = typeof CONFIRM[act] === 'function' ? CONFIRM[act](pose) : CONFIRM[act];
+  $('confirm-go').textContent = 'Confirm: ' + msg;
   $('confirm-row').classList.remove('hidden');
   const deadline = performance.now() + 5000;
-  pending = { act, timer: setInterval(() => {
+  pending = { act, pose: pose || null, timer: setInterval(() => {
     const left = deadline - performance.now();
     if (left <= 0) cancelConfirm('expired');
     else $('confirm-count').textContent = (left / 1000).toFixed(1) + ' s';
@@ -152,7 +177,11 @@ function whyNot(act) {
   const mode = st.mode, moving = st.moving;
   if (!snap || !snap.allow_motion) return 'motion is disabled';
   if (snap.motion && snap.motion.busy) return 'another action is running';
-  if (['go_home', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(act)) {
+  if (act !== 'freedrive_off') {
+    const ext = externalRunnerActive(snap.run_status);
+    if (ext) return `external runner '${ext}' is active — stop the bench / any active script first`;
+  }
+  if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(act)) {
     if (moving) return 'the arm is moving';
     if (mode !== 'ready') return `the arm is '${mode}', not 'ready'`;
   } else if (act === 'freedrive_off' && mode !== 'freedrive') {
@@ -165,21 +194,48 @@ function whyNot(act) {
 document.querySelectorAll('#motion-panel button[data-act]').forEach(b => b.onclick = e => {
   if (e.detail === 0) return;   // a keyboard 'click' (Space/Enter) never starts motion
   b.blur();
-  showConfirm(b.dataset.act);
+  const act = b.dataset.act;
+  const pose = act === 'goto_pose' ? ($('pose-select') && $('pose-select').value) : null;
+  if (act === 'goto_pose' && !pose) { say('Refused: no pose selected', true); return; }
+  showConfirm(act, pose);
 });
 $('confirm-cancel').onclick = e => { if (e.detail === 0) return; e.target.blur(); cancelConfirm('cancel'); };
 $('confirm-go').onclick = e => {
   if (e.detail === 0) return;
   e.target.blur();
   if (!pending) return;
-  const act = pending.act;
+  const { act, pose } = pending;
   cancelConfirm();
   const bad = whyNot(act);   // render() may have disabled it since the first click
   if (bad) { say('Refused: ' + bad, true); return; }
-  post('/api/action', { action: act, confirm: true })
+  const body = { action: act, confirm: true };
+  if (pose) body.pose = pose;
+  post('/api/action', body)
     .then(r => r.json()).then(r => { if (!r.ok) say('Refused: ' + r.error, true); })
     .catch(e => say('Action request failed: ' + e, true));
 };
+
+/* ---------- run controls: cooperative pause-after-cycle & abort (STOP) ---------- */
+if ($('run-pause')) {
+  $('run-pause').onclick = e => {
+    if (e.detail === 0) return;
+    e.target.blur();
+    const cur = !!(snap && snap.pause_after_cycle && snap.pause_after_cycle.paused);
+    post('/api/run/pause', { paused: !cur })
+      .then(r => r.json())
+      .then(j => {
+        if (!j.ok) say('Pause toggle failed: ' + j.error, true);
+        else say(j.paused ? 'Pause-after-cycle armed' : 'Pause-after-cycle cleared', false);
+      })
+      .catch(err => say('Pause request failed: ' + err, true));
+  };
+}
+if ($('run-abort')) {
+  $('run-abort').onclick = e => {
+    e.target.blur();
+    stop('button');
+  };
+}
 
 /* ---------- sparklines ---------- */
 function spark(series, w = 90, h = 22, color = '#6cf') {
@@ -261,23 +317,86 @@ function render(s) {
   $('grip').textContent = g ? `${fmt(g.width * 1000)} mm  busy=${!!g.busy}  grip=${!!g.grip_detected}`
     : (s.gripper_error || '—');
   $('motion').textContent = (s.motion.busy ? 'busy' :
-    (s.motion.last ? `${s.motion.last.action}: ${s.motion.last.ok ? 'ok' : 'FAILED ' + s.motion.last.error}` : 'idle'))
+    (s.motion.last ? `${s.motion.last.action}${s.motion.last.pose ? '(' + s.motion.last.pose + ')' : ''}: ${s.motion.last.ok ? 'ok' : 'FAILED ' + s.motion.last.error}` : 'idle'))
     + (s.last_stop ? ` | last STOP (${s.last_stop.reason}): ${s.last_stop.results?.stop ?? ''}` : '');
+
+  const rs = s.run_status || {};
+  if ($('run-status')) {
+    if (!rs.present) {
+      $('run-status').textContent = 'Run status unknown (no runner reporting)';
+      $('run-stale').classList.add('hidden');
+    } else if (rs.error) {
+      $('run-status').textContent = 'Run status unknown (status error: ' + rs.error + ')';
+      $('run-stale').classList.remove('hidden');
+    } else if (rs.stale) {
+      $('run-status').textContent = 'Run status unknown (no runner reporting; stale ' + fmt(rs.age_s, 1) + 's)';
+      $('run-stale').classList.remove('hidden');
+    } else {
+      const rd = rs.data || {};
+      const parts = [];
+      if (rd.runner) parts.push(rd.runner);
+      if (rd.stage) parts.push('stage=' + rd.stage);
+      else if (rd.state) parts.push('state=' + rd.state);
+      if (rd.cycle != null) parts.push('cycle=' + rd.cycle);
+      if (rd.kit_progress) parts.push('kit=' + (typeof rd.kit_progress === 'string' ? rd.kit_progress : JSON.stringify(rd.kit_progress)));
+      if (rd.active_block) parts.push('block=' + rd.active_block);
+      if (rd.last_verdict) parts.push('verdict=' + rd.last_verdict);
+      if (rs.age_s != null) parts.push('age=' + fmt(rs.age_s, 1) + 's');
+      $('run-status').textContent = parts.join(' | ') || 'active';
+      $('run-stale').classList.add('hidden');
+    }
+  }
+  const pbtn = $('run-pause');
+  if (pbtn) {
+    const pinfo = s.pause_after_cycle || {};
+    const paused = !!pinfo.paused;
+    const supported = !!pinfo.supported;
+    if (!supported && !paused) {
+      pbtn.disabled = true;
+      pbtn.textContent = 'Pause after cycle (not wired to any runner yet)';
+      pbtn.classList.remove('active-pause');
+    } else if (!supported && paused) {
+      pbtn.disabled = false;
+      pbtn.textContent = 'Clear stale pause latch';
+      pbtn.classList.add('active-pause');
+    } else {
+      pbtn.disabled = false;
+      pbtn.textContent = paused ? 'Resume (clear pause)' : 'Pause after cycle';
+      pbtn.classList.toggle('active-pause', paused);
+    }
+  }
 
   for (const c of ['cam1', 'cam2']) {
     const m = (s.cameras || {})[c] || {};
+    const src = m.source === 'frame_server' ? ' [fs]' : '';
     $(c + 'age').textContent = m.error ? 'ERR' :
-      (m.age_s == null ? 'no frame' : fmt(m.age_s, 1) + ' s');
+      (m.age_s == null ? 'no frame' : fmt(m.age_s, 1) + ' s' + src);
   }
 
+  const extActive = !!externalRunnerActive(s.run_status);
   const mp = $('motion-panel');
   mp.classList.toggle('hidden', !s.allow_motion);
+  const psel = $('pose-select');
+  if (psel && Array.isArray(s.poses) && s.poses.length) {
+    const curOpts = Array.from(psel.options).map(o => o.value).join(',');
+    if (curOpts !== s.poses.join(',')) {
+      const prev = psel.value;
+      psel.textContent = '';
+      for (const p of s.poses) {
+        const o = document.createElement('option');
+        o.value = p; o.textContent = p;
+        psel.appendChild(o);
+      }
+      if (s.poses.includes(prev)) psel.value = prev;
+    }
+    psel.disabled = !(s.allow_motion && !s.motion.busy && !st.moving && mode === 'ready' && !extActive);
+  }
   mp.querySelectorAll('button[data-act]').forEach(b => {
     const a = b.dataset.act;
-    let ok = s.allow_motion && !s.motion.busy && !st.moving;
-    if (['go_home', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(a)) ok &&= mode === 'ready';
+    let ok = s.allow_motion && !s.motion.busy && !st.moving && !extActive;
+    if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(a)) ok &&= mode === 'ready';
     if (a === 'freedrive_off') ok = s.allow_motion && mode === 'freedrive';
-    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy;
+    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy && !extActive;
     b.disabled = !ok;
   });
 
@@ -386,7 +505,7 @@ function openEvents() {
   es.onerror = () => {
     $('banner').textContent = 'NO LIVE DATA from the monitor server: values frozen';
     $('banner').classList.remove('hidden');
-    document.querySelectorAll('#motion-panel button').forEach(b => b.disabled = true);
+    document.querySelectorAll('#motion-panel button, #motion-panel select').forEach(b => b.disabled = true);
   };
 }
 openEvents();

@@ -4,9 +4,10 @@ Routes:
   GET  /                       index.html
   GET  /static/<file>          static assets
   GET  /events                 Server-Sent Events: 'init' (history) + 'snapshot'
-  GET  /api/cam/<cam>.jpg?v=<viewer>  latest frame (ETag/304/204), short request
+  GET  /api/cam/<cam>.jpg?v=<viewer>[&overlay=detect]  latest frame (ETag/304/204), short request
   POST /api/stop {trigger}     STOP (always available)
-  POST /api/action {action, confirm:true}   (needs --allow-motion)
+  POST /api/action {action, [pose], confirm:true}   (needs --allow-motion)
+  POST /api/run/pause {paused} toggle pause-after-cycle latch (cooperative, no --allow-motion)
   POST /api/cameras {paused}   global camera pause
   POST /api/log {level, msg}   client-side event into the log buffer
 
@@ -177,8 +178,16 @@ class MonitorServer:
                     if not body.get("confirm"):
                         self._deny(400, "confirm:true required")
                         return
-                    self._send(200, json.dumps(outer.hub.action(str(body.get("action")), tab=tab)),
-                               JSON_CT)
+                    res = outer.hub.action(str(body.get("action")), tab=tab, pose=body.get("pose"))
+                    code = int(res.get("status", 200)) if not res.get("ok") else 200
+                    self._send(code, json.dumps(res), JSON_CT)
+                elif path == "/api/run/pause":
+                    res = outer.hub.set_pause_after_cycle(bool(body.get("paused")), tab=tab)
+                    if res.get("ok"):
+                        code = 200
+                    else:
+                        code = int(res.get("status", 500))
+                    self._send(code, json.dumps(res), JSON_CT)
                 elif path == "/api/log":
                     self._client_log(body)
                 else:
@@ -212,13 +221,26 @@ class MonitorServer:
                     self._send(404, "unknown camera")
                     return
                 q = parse_qs(urlparse(self.path).query)
-                data, etag, age = outer.hub.cam_poll(cam, q.get("v", [""])[0])
-                if data is None:
-                    self._send(204, b"")
-                    return
-                if self.headers.get("If-None-Match") == etag:
-                    self._send(304, b"")
-                    return
+                viewer = q.get("v", [""])[0]
+                overlay = (q.get("overlay", [""])[0] or "").strip().lower()
+                if cam == "cam2" and overlay == "detect":
+                    data, etag, age, not_mod = outer.hub.cam_poll_overlay(
+                        cam, viewer, "detect", if_none_match=self.headers.get("If-None-Match")
+                    )
+                    if not_mod:
+                        self._send(304, b"")
+                        return
+                    if data is None:
+                        self._send(204, b"")
+                        return
+                else:
+                    data, etag, age = outer.hub.cam_poll(cam, viewer)
+                    if data is None:
+                        self._send(204, b"")
+                        return
+                    if self.headers.get("If-None-Match") == etag:
+                        self._send(304, b"")
+                        return
                 self._send(200, data, "image/jpeg",
                            {"ETag": etag,
                             "X-Frame-Age": f"{age:.3f}" if age is not None else ""})
