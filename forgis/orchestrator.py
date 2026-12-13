@@ -2134,7 +2134,15 @@ class KittingOrchestrator:
                 self._lift_straight_up(0.25)
                 if self._stop_event.is_set() or self._estop_latched.is_set():
                     return res, primary
+                # M4 (#367): Disable learned Stage 1 for the rest of the run after a timeout / hover-miss handover
+                # so we don't repeatedly burn 30s+ hovering an empty region on every remaining cycle!
+                self._learned_stage1_disabled_for_run = True
                 self._log_recovery("stage1_fallback", f"learned stage 1 timeout ({res.reason}) -> lifted & scripted fallback")
+                self._log_recovery(
+                    "stage1_scripted_fallback",
+                    f"cycle {cycle}: learned Stage 1 disabled for rest of run after timeout/hover-miss ({res.reason}); "
+                    "switching to scripted Stage 1",
+                )
                 self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [scripted fallback]: {prompt}", prompt, "scripted (fallback)")
                 fb_res = _invoke(self.fallback_runner)
                 return fb_res, self.fallback_runner
@@ -2293,6 +2301,9 @@ class KittingOrchestrator:
                     self._last_inspect_jpeg = inspect_jpeg
             if cam2_unavail:
                 self._log_recovery("cam2_unavailable", verdict.defect_reason or "cam2 capture failed")
+                break
+            if action.decision == RouteDecision.SKIP and (action.reason or "").startswith("hover_no_block"):
+                self._log_recovery("hover_no_block", verdict.defect_reason or "no block centred")
                 break
             if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
                 self._log_recovery("second_look", action.reason)
@@ -2546,6 +2557,19 @@ class KittingOrchestrator:
                     continue
 
                 if action.decision == RouteDecision.SKIP:
+                    if (
+                        (action.reason or "").startswith("hover_no_block")
+                        and self.stage1_mode == "learned"
+                        and active_runner is self.runner
+                        and not self._learned_stage1_disabled_for_run
+                    ):
+                        # M4 (#367): Learned Stage 1 hovered over empty/uncentred area (no_block) -> switch to scripted Stage 1 for rest of run!
+                        self._learned_stage1_disabled_for_run = True
+                        self._log_recovery(
+                            "stage1_scripted_fallback",
+                            f"cycle {cycle}: learned Stage 1 disabled for rest of run after hover_no_block "
+                            f"({action.reason}); switching to scripted Stage 1",
+                        )
                     with self._lock:
                         ev = self.kit.record_outcome(
                             verdict, action, grasp_ok=None, grasp_note="skipped", placed_ok=True,

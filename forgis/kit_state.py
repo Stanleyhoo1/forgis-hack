@@ -527,6 +527,30 @@ class KitStateManager:
             flips_done = int(flip_attempts) if flip_attempts is not None else int(flip_count or 0)
             already_picked = bool(picked or flips_done > 0)
 
+        # 0. M3 (#367): Hover-miss / uncentred `no_block` (e.g. PR #49 `expected_color` 0.24x radius returning
+        #    "no blue block found near the image centre" on a GOOD block hovering at 0.26..0.32x off centre!) is NOT a
+        #    physical defect — NEVER route an unpicked uncentred block to the REJECT bin! Skip & re-survey instead.
+        reason_low = (verdict.defect_reason or "").strip().lower()
+        is_no_block_hover_miss = (
+            (not already_picked)
+            and (not verdict.intact)
+            and (color is None)
+            and (verdict.anomaly_score is None)
+            and (verdict.block_center_px is None)
+            and (
+                "no_block" in reason_low
+                or "no block" in reason_low
+                or ("no " in reason_low and "block found" in reason_low)
+            )
+        )
+        if is_no_block_hover_miss:
+            return RouteAction(
+                decision=RouteDecision.SKIP,
+                prompt=None,
+                reason=f"hover_no_block ({verdict.defect_reason or 'no block centred'}); skipping without reject",
+                color=None,
+            )
+
         # 1. Explicit hard defects (outline broken, anomaly >= tau or non-finite, or intact=False for a real defect)
         #    -> REJECT without flipping. Defensively allow closed-side-only "open side not seen" non-defect flags to FLIP.
         anomaly_fail = False
