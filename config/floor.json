@@ -659,167 +659,167 @@
   "tilt_deg": 0.225
  },
  "source_bin": {
-  "x_min": 0.1265096027687123,
-  "x_max": 0.35743360166064947,
-  "y_min": 0.4220818285314792,
-  "y_max": 0.7565064959562005,
-  "wall_top_z_m": 0.10034404427228916,
+  "x_min": 0.11641175864105227,
+  "x_max": 0.34700731025935483,
+  "y_min": 0.42302092206310293,
+  "y_max": 0.7546790470042262,
+  "wall_top_z_m": 0.10079430130247222,
   "_about": "Inner floor bounds (m, base frame, axis-aligned; shrunk to stay inside the walls if the bin is turned, then inset_mm more on every side) and wall_top_z_m (z of the rim's highest point itself: the pink fingertips' ends on it, fingertip_from_tool0_m from the flange). By scripts/touch_off.py rim; walls: the raw touches (tcp [x y z qx qy qz qw], the cell's TCP), each with an aluminium finger block's face (contact_mm) against the wall; bin_floor_measured: the bin-floor measurement it was made with (bin floor redone since -> rerun rim).",
-  "measured": "2026-12-12 17:41:31 GMT",
+  "measured": "2026-12-13 06:52:44 CET",
   "bin_floor_measured": "2026-12-12 13:51:59 GMT",
   "walls": {
    "x_min": {
-    "turn_deg": -1.631,
+    "turn_deg": -1.839,
     "touches": [
      {
       "tcp": [
-       0.148957,
-       0.70851,
-       0.052802,
-       -0.999317,
-       0.001141,
-       -0.000497,
-       0.036932
+       0.13826,
+       0.718726,
+       0.047967,
+       0.998335,
+       -0.053907,
+       -0.020499,
+       0.000568
       ],
-      "reach_mm": 35.19,
-      "above_floor_mm": 37.2,
-      "contact_above_floor_mm": 105.1,
-      "slope_in_mm": 9.19,
-      "tilt_deg": 4.23,
+      "reach_mm": 35.45,
+      "above_floor_mm": 32.4,
+      "contact_above_floor_mm": 100.3,
+      "slope_in_mm": 8.77,
+      "tilt_deg": 2.35,
       "side_to_wall": false
      },
      {
       "tcp": [
-       0.144187,
-       0.562239,
-       0.051614,
-       -0.999296,
-       0.022712,
-       0.00877,
-       0.028531
+       0.130179,
+       0.471729,
+       0.050955,
+       -0.999541,
+       0.022147,
+       0.012679,
+       0.01631
       ],
-      "reach_mm": 35.13,
-      "above_floor_mm": 36.5,
-      "contact_above_floor_mm": 104.4,
-      "slope_in_mm": 9.13,
-      "tilt_deg": 3.42,
+      "reach_mm": 35.08,
+      "above_floor_mm": 36.1,
+      "contact_above_floor_mm": 104.1,
+      "slope_in_mm": 9.1,
+      "tilt_deg": 2.37,
       "side_to_wall": false
      }
     ]
    },
    "x_max": {
-    "turn_deg": -1.89,
+    "turn_deg": -2.333,
     "touches": [
      {
       "tcp": [
-       0.341865,
-       0.592773,
-       0.052145,
-       -0.999211,
-       0.018536,
-       -0.034501,
-       0.006549
+       0.324593,
+       0.467476,
+       0.047969,
+       0.999971,
+       -0.006149,
+       -0.000745,
+       0.004434
       ],
-      "reach_mm": 34.96,
-      "above_floor_mm": 36.5,
-      "contact_above_floor_mm": 104.3,
-      "slope_in_mm": 9.13,
-      "tilt_deg": 4.02,
+      "reach_mm": 35.2,
+      "above_floor_mm": 32.7,
+      "contact_above_floor_mm": 100.7,
+      "slope_in_mm": 8.81,
+      "tilt_deg": 0.52,
       "side_to_wall": false
      },
      {
       "tcp": [
-       0.344257,
-       0.728272,
-       0.04558,
-       -0.998229,
-       0.00388,
-       -0.018805,
-       0.056307
+       0.336006,
+       0.712773,
+       0.048449,
+       -0.999313,
+       0.018772,
+       -0.017462,
+       0.026749
       ],
-      "reach_mm": 35.17,
-      "above_floor_mm": 29.6,
-      "contact_above_floor_mm": 97.2,
-      "slope_in_mm": 8.5,
-      "tilt_deg": 6.81,
+      "reach_mm": 35.01,
+      "above_floor_mm": 32.4,
+      "contact_above_floor_mm": 100.3,
+      "slope_in_mm": 8.77,
+      "tilt_deg": 3.66,
       "side_to_wall": false
      }
     ]
    },
    "y_min": {
-    "turn_deg": -1.381,
+    "turn_deg": -1.784,
     "touches": [
      {
       "tcp": [
-       0.190116,
-       0.444473,
-       0.050439,
-       -0.657493,
-       0.753357,
-       -0.01209,
-       0.002996
+       0.135679,
+       0.444549,
+       0.054056,
+       0.710695,
+       -0.702586,
+       -0.006699,
+       0.035214
       ],
-      "reach_mm": 35.64,
-      "above_floor_mm": 35.5,
-      "contact_above_floor_mm": 103.5,
-      "slope_in_mm": 9.06,
-      "tilt_deg": 1.43,
+      "reach_mm": 35.26,
+      "above_floor_mm": 39.4,
+      "contact_above_floor_mm": 107.2,
+      "slope_in_mm": 9.38,
+      "tilt_deg": 4.11,
       "side_to_wall": false
      },
      {
       "tcp": [
-       0.297299,
-       0.439757,
-       0.046567,
-       0.672587,
-       -0.738954,
-       0.035874,
-       0.016926
+       0.31591,
+       0.439467,
+       0.053291,
+       0.698417,
+       -0.715489,
+       -0.000105,
+       0.017015
       ],
-      "reach_mm": 35.35,
-      "above_floor_mm": 31.5,
-      "contact_above_floor_mm": 99.3,
-      "slope_in_mm": 8.69,
-      "tilt_deg": 4.55,
+      "reach_mm": 35.04,
+      "above_floor_mm": 38.1,
+      "contact_above_floor_mm": 106.1,
+      "slope_in_mm": 9.28,
+      "tilt_deg": 1.95,
       "side_to_wall": false
      }
     ]
    },
    "y_max": {
-    "turn_deg": -1.61,
+    "turn_deg": -2.146,
     "touches": [
      {
       "tcp": [
-       0.317166,
-       0.73319,
-       0.046548,
-       -0.712012,
-       0.702009,
-       -0.010612,
-       0.010477
+       0.308248,
+       0.730608,
+       0.045968,
+       -0.698096,
+       -0.71571,
+       0.020426,
+       0.001743
       ],
-      "reach_mm": 35.29,
-      "above_floor_mm": 30.4,
-      "contact_above_floor_mm": 98.4,
-      "slope_in_mm": 8.61,
-      "tilt_deg": 1.71,
+      "reach_mm": 35.39,
+      "above_floor_mm": 29.9,
+      "contact_above_floor_mm": 97.8,
+      "slope_in_mm": 8.56,
+      "tilt_deg": 2.35,
       "side_to_wall": false
      },
      {
       "tcp": [
-       0.180781,
-       0.737648,
-       0.052697,
-       -0.700513,
-       0.713571,
-       -0.008277,
-       0.005422
+       0.159368,
+       0.737098,
+       0.045945,
+       -0.734564,
+       -0.678303,
+       0.014652,
+       0.010274
       ],
-      "reach_mm": 35.07,
-      "above_floor_mm": 36.9,
-      "contact_above_floor_mm": 104.9,
-      "slope_in_mm": 9.18,
-      "tilt_deg": 1.13,
+      "reach_mm": 35.3,
+      "above_floor_mm": 30.2,
+      "contact_above_floor_mm": 98.2,
+      "slope_in_mm": 8.59,
+      "tilt_deg": 2.05,
       "side_to_wall": false
      }
     ]
@@ -827,61 +827,61 @@
   },
   "wall_lines": {
    "x_min": [
-    0.102817,
-    0.028473
+    0.089962,
+    0.032115
    ],
    "x_max": [
-    0.345673,
-    0.032994
+    0.332011,
+    0.040741
    ],
    "y_min": [
-    0.422966,
-    -0.024116
+    0.424411,
+    -0.031148
    ],
    "y_max": [
-    0.768768,
-    -0.028107
+    0.770016,
+    -0.037466
    ]
   },
   "unshrunk": {
-   "x_min": 0.11958,
-   "x_max": 0.3651,
-   "y_min": 0.41706,
-   "y_max": 0.76189
+   "x_min": 0.10884,
+   "x_max": 0.35596,
+   "y_min": 0.41718,
+   "y_max": 0.76131
   },
   "shrink_mm": {
-   "x_min": 4.93,
-   "x_max": 5.67,
-   "y_min": 3.02,
-   "y_max": 3.38
+   "x_min": 5.57,
+   "x_max": 6.96,
+   "y_min": 3.84,
+   "y_max": 4.63
   },
   "inset_mm": 2.0,
-  "turn_deg": -1.628,
+  "turn_deg": -2.026,
   "inner_size_m": [
-   0.23092,
-   0.33442
+   0.2306,
+   0.33166
   ],
-  "depth_m": 0.11685,
+  "depth_m": 0.11733,
   "rim_points": [
    [
-    0.38471,
-    0.48449,
-    0.10019
+    0.37504,
+    0.58215,
+    0.10017
    ],
    [
-    0.26983,
-    0.77905,
-    0.10002
+    0.24627,
+    0.77831,
+    0.10079
    ],
    [
-    0.10152,
-    0.6312,
-    0.10034
+    0.09171,
+    0.59022,
+    0.10037
    ],
    [
-    0.34892,
-    0.39013,
-    0.10011
+    0.21954,
+    0.39917,
+    0.10052
    ]
   ],
   "contact_mm": [
