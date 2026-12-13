@@ -34,6 +34,7 @@ from forgis import tool as _tool
 from forgis.inspector import Inspector, MockInspector
 from forgis.kit_state import (
     STAGE1_PROMPT,
+    BlockInspectionState,
     InspectionVerdict,
     KitStateManager,
     RouteAction,
@@ -47,6 +48,10 @@ DEFAULT_EPISODE_OPEN_M = 0.140
 DEFAULT_EPISODE_CLOSED_M = 0.0
 DEFAULT_DEMO_DURATION_S = 600.0  # 10-minute live demo clock
 VALID_STAGE_MODES = ("learned", "scripted")
+VALID_FLIP_MODES = ("rim", "tilt")
+DEFAULT_FLIP_MODE = "rim"
+VALID_RIM_WALLS = ("near", "east", "west")
+DEFAULT_RIM_WALL = "near"
 # Offline simulated telemetry default home pose (matches config/poses.json "home").
 DEFAULT_HOME_JOINTS_DEG = (-134.89, -110.01, 105.48, -85.73, -89.86, -44.93)
 DEFAULT_HOME_TCP_POSE = (0.2175, 0.4631, 0.4448, -1.0, -0.0004, -0.0033, 0.0002)
@@ -181,6 +186,7 @@ class DryRunPolicyRunner:
         self._subtitle = "idle at home"
         self._color_hint: str | None = None
         self._telemetry = RobotTelemetry(connected=False, mode="dry-run")
+        self.stage2_calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
 
     def _sleep_interruptible(self, seconds: float, stop_event: threading.Event) -> bool:
@@ -242,13 +248,30 @@ class DryRunPolicyRunner:
         frame = self.capture_frame("cam2") or frame
         return verdict, frame
 
-    def run_stage2(self, prompt: str, decision: RouteDecision, stop_event: threading.Event) -> StageResult:
+    def run_stage2(
+        self,
+        prompt: str,
+        decision: RouteDecision,
+        stop_event: threading.Event,
+        *,
+        expected_color: str | None = None,
+        from_staging: bool = False,
+    ) -> StageResult:
         t0 = time.monotonic()
         idx = self._pick_count
         self._pick_count += 1
+        where = " (from staging)" if from_staging else ""
         with self._lock:
-            self._subtitle = f"stage 2 ({decision.value}): {prompt}"
-            self._telemetry.mode = f"dry-run (stage 2 -> {decision.value})"
+            self.stage2_calls.append(
+                {
+                    "decision": decision,
+                    "from_staging": bool(from_staging),
+                    "expected_color": expected_color,
+                    "prompt": prompt,
+                }
+            )
+            self._subtitle = f"stage 2 ({decision.value}{where}): {prompt}"
+            self._telemetry.mode = f"dry-run (stage 2 -> {decision.value}{where})"
         if not self._sleep_interruptible(self.step_delay_s, stop_event):
             return StageResult(ok=False, reason="stopped during stage 2", error_kind="stopped",
                                elapsed_s=time.monotonic() - t0)
@@ -266,7 +289,7 @@ class DryRunPolicyRunner:
             self._telemetry.gripper_width_mm = 138.4
         return StageResult(
             ok=True,
-            reason="simulated place complete",
+            reason=f"simulated {decision.value}{where} complete",
             min_gripper_width_m=held_width_m,
             last_gripper_width_m=0.1384,
             steps=24,
@@ -1237,6 +1260,8 @@ class KittingOrchestrator:
         instruction: str = "2 blue, 2 black, 1 beige",
         min_confidence: float = 0.85,
         require_open_face: bool = True,
+        require_both_faces: bool = False,
+        max_flip_attempts: int = 3,
         max_cycles: int = 30,
         max_grasp_retries: int = 2,
         demo_duration_s: float = DEFAULT_DEMO_DURATION_S,
@@ -1249,19 +1274,29 @@ class KittingOrchestrator:
         auto_recover_protective_stop: bool = False,
         inspect_log_dir: Path | str | None = "data/inspect",
         hover_only: bool = False,
+        flip_mode: str = DEFAULT_FLIP_MODE,
+        rim_wall: str = DEFAULT_RIM_WALL,
     ) -> None:
         if stage1_mode not in VALID_STAGE_MODES or stage2_mode not in VALID_STAGE_MODES:
             raise ValueError(f"stage modes must be in {VALID_STAGE_MODES}")
+        if flip_mode not in VALID_FLIP_MODES:
+            raise ValueError(f"flip_mode must be in {VALID_FLIP_MODES}, got {flip_mode!r}")
+        if rim_wall not in VALID_RIM_WALLS:
+            raise ValueError(f"rim_wall must be in {VALID_RIM_WALLS}, got {rim_wall!r}")
         self.runner = runner  # primary runner (learned when LiveCellPolicyRunner, or dry-run)
         self.fallback_runner: PolicyRunner = fallback_runner or runner
         self.stage1_mode = stage1_mode
         self.stage2_mode = stage2_mode
+        self.flip_mode = str(flip_mode)
+        self.rim_wall = str(rim_wall)
         self.color_conditioned_stage1 = bool(color_conditioned_stage1)
         self.inspector: Inspector = inspector or MockInspector()
         self.kit = KitStateManager(
             instruction=instruction,
             min_confidence=min_confidence,
             require_open_face=require_open_face,
+            require_both_faces=require_both_faces,
+            max_flip_attempts=max_flip_attempts,
         )
         self.max_cycles = int(max_cycles)
         self.max_grasp_retries = int(max_grasp_retries)
@@ -1297,10 +1332,18 @@ class KittingOrchestrator:
         self._recovery_log: list[dict[str, Any]] = []
 
     def _save_inspect_image(
-        self, runner: Any, jpeg: bytes | None, verdict: Any, cand: Any, cycle: int, attempt: int
+        self,
+        runner: Any,
+        jpeg: bytes | None,
+        verdict: Any,
+        cand: Any,
+        cycle: int,
+        attempt: int,
+        *,
+        pass_tag: str = "",
     ) -> Path | None:
         """Keep each hover close-up for the inspector (WS C): <inspect_log_dir>/<YYYYMMDD>/<time>_c<cycle>a<attempt>_
-        <target colour>.jpg plus a line in index.jsonl beside it. The label is read live from
+        [<pass_tag>_]<target colour>.jpg plus a line in index.jsonl beside it. The label is read live from
         <inspect_log_dir>/label.txt ("good", "defect", ...), so an operator can mark a window in which only known
         good or only known defective blocks are in the bin. Dry runs save nothing. Never raises into the cycle."""
         if not jpeg or self.inspect_log_dir is None:
@@ -1312,9 +1355,17 @@ class KittingOrchestrator:
             local = time.localtime(now)
             day = self.inspect_log_dir / time.strftime("%Y%m%d", local)
             day.mkdir(parents=True, exist_ok=True)
-            target = str(getattr(cand, "color", None) or "unknown")
-            name = f"{time.strftime('%H%M%S', local)}_{int(now * 1000) % 1000:03d}_c{cycle}a{attempt}_{target}.jpg"
+            verdict_color = verdict.normalized_color() if hasattr(verdict, "normalized_color") else None
+            target = str(getattr(cand, "color", None) or verdict_color or "unknown")
+            tag_part = f"_{pass_tag}" if pass_tag else ""
+            stem = f"{time.strftime('%H%M%S', local)}_{int(now * 1000) % 1000:03d}_c{cycle}a{attempt}{tag_part}_{target}"
+            name = f"{stem}.jpg"
             path = day / name
+            suffix = 2
+            while path.exists():
+                name = f"{stem}_{suffix}.jpg"
+                path = day / name
+                suffix += 1
             path.write_bytes(jpeg)
             label_p = self.inspect_log_dir / "label.txt"
             label = label_p.read_text(encoding="utf-8").strip() if label_p.is_file() else ""
@@ -1324,6 +1375,7 @@ class KittingOrchestrator:
                 "time": time.strftime("%Y-%m-%dT%H:%M:%S", local),
                 "cycle": cycle,
                 "attempt": attempt,
+                "pass": pass_tag or "initial",
                 "target_color": target,
                 "target_uv": uv,
                 "label": label or "unlabelled",
@@ -1384,7 +1436,7 @@ class KittingOrchestrator:
         self._estop_latched.clear()
         self._recovery_confirmed.clear()
         for r in (self.runner, self.fallback_runner):
-            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target", "reset_drop_counts"):
+            for fn_name in ("clear_estop_latch", "clear_soft_stop", "clear_target", "reset_drop_counts", "reset_flip_state"):
                 fn = getattr(r, fn_name, None)
                 if callable(fn):
                     fn()
@@ -1461,7 +1513,7 @@ class KittingOrchestrator:
                         fn()
             self._stop_event.clear()
             for r in (self.runner, self.fallback_runner):
-                for fn_name in ("clear_soft_stop", "clear_target"):
+                for fn_name in ("clear_soft_stop", "clear_target", "reset_flip_state"):
                     fn = getattr(r, fn_name, None)
                     if callable(fn):
                         fn()
@@ -1673,18 +1725,28 @@ class KittingOrchestrator:
         return res, primary
 
     def _run_stage2_with_fallback(
-        self, prompt: str, decision: RouteDecision, cycle: int, expected_color: str | None = None
+        self,
+        prompt: str,
+        decision: RouteDecision,
+        cycle: int,
+        expected_color: str | None = None,
+        from_staging: bool = False,
     ) -> StageResult:
-        # FLIP is always scripted (PLAN.md §2.1).
-        use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP
+        # FLIP and staging-pad re-picks are always scripted (PLAN.md §2.1 & §5.3).
+        use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP and not from_staging
         primary = self.runner if use_learned else self.fallback_runner
         src = "learned" if use_learned else "scripted"
         stage_enum = Stage.FLIPPING if decision == RouteDecision.FLIP else Stage.STAGE2_PLACE
         self._set_state(stage_enum, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
         try:
-            res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
+            res = primary.run_stage2(
+                prompt, decision, self._stop_event, expected_color=expected_color, from_staging=from_staging
+            )  # type: ignore[call-arg]
         except TypeError:
-            res = primary.run_stage2(prompt, decision, self._stop_event)
+            try:
+                res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
+            except TypeError:
+                res = primary.run_stage2(prompt, decision, self._stop_event)
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":
@@ -1699,6 +1761,103 @@ class KittingOrchestrator:
             self._lift_straight_up(0.25)
         return res
 
+    def _check_stage2_grasp_width(self, width_m: float | None, color: str | None) -> tuple[bool, str]:
+        """Verify held gripper width using calibrated GripperCalibration width_map when loaded, else legacy bands."""
+        grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
+        if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
+            from forgis.fallback_pick import check_grasp_width as _cal_check_grasp_width
+
+            return _cal_check_grasp_width(width_m, gripper_calib=grip_cal, color=color)
+        return check_grasp_width(width_m)
+
+    def _is_stage2_reopened_ok(self, last_width_m: float | None, color: str | None) -> bool:
+        """Verify post-release gripper opening (calibrated min(0.08, reading(flat_w+4mm)) so beige 54.9mm passes)."""
+        if last_width_m is None:
+            return True
+        thresh_fn = getattr(self.fallback_runner, "_reopen_threshold_m", None)
+        if callable(thresh_fn):
+            thresh = float(thresh_fn(color))
+            return float(last_width_m) >= thresh - 1e-6
+        grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
+        if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
+            from forgis.fallback_pick import flat_grasp_width_mm
+
+            flat_w = flat_grasp_width_mm(color)
+            thresh = min(0.08, float(grip_cal.reading_m_for_actual_mm(flat_w + 4.0)))
+            return float(last_width_m) >= thresh - 1e-6
+        return float(last_width_m) >= 0.08
+
+    def _inspect_and_decide(
+        self,
+        inspect_runner: PolicyRunner,
+        cycle: int,
+        block_state: BlockInspectionState,
+        *,
+        label: str = "cam2 close-up",
+        pass_tag: str = "",
+        judge_dropped_override: bool | None = None,
+    ) -> tuple[InspectionVerdict | None, bytes | None, RouteAction | None, bool]:
+        """Run hold_and_inspect() (with optional SECOND_LOOK for scarce uncertain blocks), log hover close-up, and route."""
+        attempt = 1
+        verdict: InspectionVerdict | None = None
+        inspect_jpeg: bytes | None = None
+        action: RouteAction | None = None
+        judge_dropped = bool(judge_dropped_override) if judge_dropped_override is not None else False
+        while attempt <= 2:
+            self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting {label} (attempt {attempt})...")
+            verdict, inspect_jpeg = inspect_runner.hold_and_inspect(self._stop_event, self.inspector.inspect)
+            if self._stop_event.is_set() or self._estop_latched.is_set():
+                return None, inspect_jpeg, None, judge_dropped
+            cand = getattr(inspect_runner, "_target_candidate", None)
+            self._save_inspect_image(inspect_runner, inspect_jpeg, verdict, cand, cycle, attempt, pass_tag=pass_tag)
+            if judge_dropped_override is None:
+                judge_dropped = bool(getattr(cand, "newly_appeared", False))
+            short_clock = self.demo_remaining_s() < self.short_clock_s
+            with self._lock:
+                action = self.kit.decide_route(
+                    verdict,
+                    attempt=attempt,
+                    faces_seen=block_state,
+                    short_clock=short_clock,
+                    judge_dropped=judge_dropped,
+                )
+                self._last_verdict = verdict.to_dict()
+                self._last_action = action.to_dict()
+                if inspect_jpeg:
+                    self._last_inspect_jpeg = inspect_jpeg
+            if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
+                self._log_recovery("second_look", action.reason)
+                attempt += 1
+                continue
+            break
+        return verdict, inspect_jpeg, action, judge_dropped
+
+    def _handle_stage2_failure(self, s2: StageResult) -> str:
+        """Handle a non-ok Stage-2 result; returns 'continue' (auto-recovered protective stop) or 'return'."""
+        if self.recorder is not None:
+            self.recorder.end_cycle(success=False)
+        with self._lock:
+            self.kit.clear_active_block()
+        if self._stop_event.is_set() or self._estop_latched.is_set():
+            self._set_state(Stage.STOPPED, f"Stopped ({s2.reason})", "", "")
+            return "return"
+        if s2.error_kind == "protective_stop":
+            if self._recover_protective_stop(s2.reason):
+                if self.auto_recover_protective_stop:
+                    return "continue"
+                self._set_state(
+                    Stage.STOPPED,
+                    "Recovered & homed after protective stop — click Start to resume",
+                    "",
+                    "",
+                )
+                return "return"
+        if s2.error_kind == "gripper_fault":
+            self._set_state(Stage.ERROR, f"Stage 2 gripper fault (moved to safe pose): {s2.reason}", "", "")
+            return "return"
+        self._set_state(Stage.ERROR, f"Stage 2 failed: {s2.reason}", "", "")
+        return "return"
+
     def _run_loop(self) -> None:
         try:
             if self.auto_home_on_start:
@@ -1707,7 +1866,6 @@ class KittingOrchestrator:
 
             consecutive_misses = 0
             empty_surveys = 0
-            flip_counts: dict[str, int] = {}
 
             for cycle in range(1, self.max_cycles + 1):
                 if self._stop_event.is_set() or self._estop_latched.is_set():
@@ -1764,43 +1922,21 @@ class KittingOrchestrator:
                     return
                 empty_surveys = 0
 
-                # Inspection (with optional SECOND_LOOK for uncertain scarce blocks per §5.3)
-                attempt = 1
-                verdict: InspectionVerdict | None = None
-                inspect_jpeg: bytes | None = None
-                action: RouteAction | None = None
-                while attempt <= 2:
-                    self._set_state(Stage.INSPECTING, f"Cycle {cycle}: inspecting cam2 close-up (attempt {attempt})...")
-                    verdict, inspect_jpeg = active_runner.hold_and_inspect(self._stop_event, self.inspector.inspect)
-                    if self._stop_event.is_set():
-                        if self.recorder is not None:
-                            self.recorder.end_cycle(success=False)
-                        self._set_state(Stage.STOPPED, "Stopped during inspection", "", "")
-                        return
-                    cand = getattr(active_runner, "_target_candidate", None)
-                    self._save_inspect_image(active_runner, inspect_jpeg, verdict, cand, cycle, attempt)
-                    judge_dropped = bool(getattr(cand, "newly_appeared", False))
-                    color_key = verdict.normalized_color() or "unknown"
-                    short_clock = self.demo_remaining_s() < self.short_clock_s
-                    with self._lock:
-                        action = self.kit.decide(
-                            verdict,
-                            attempt=attempt,
-                            flip_count=flip_counts.get(color_key, 0),
-                            short_clock=short_clock,
-                            judge_dropped=judge_dropped,
-                        )
-                        self._last_verdict = verdict.to_dict()
-                        self._last_action = action.to_dict()
-                        if inspect_jpeg:
-                            self._last_inspect_jpeg = inspect_jpeg
-                    if not self.hover_only and action.decision == RouteDecision.SECOND_LOOK and attempt == 1:
-                        self._log_recovery("second_look", action.reason)
-                        attempt += 1
-                        continue
-                    break
+                with self._lock:
+                    block_state = self.kit.begin_block()
 
-                assert verdict is not None and action is not None
+                # Pass 1 inspection (with optional SECOND_LOOK for uncertain scarce blocks per §5.3)
+                verdict, inspect_jpeg, action, judge_dropped = self._inspect_and_decide(
+                    active_runner, cycle, block_state, label="cam2 close-up"
+                )
+                if verdict is None or action is None:
+                    if self.recorder is not None:
+                        self.recorder.end_cycle(success=False)
+                    with self._lock:
+                        self.kit.clear_active_block()
+                    self._set_state(Stage.STOPPED, "Stopped during inspection", "", "")
+                    return
+
                 if self.recorder is not None:
                     self.recorder.log_skill("approach_inspect", stage=1, start_s=s1_start, prompt=s1_prompt)
 
@@ -1820,7 +1956,11 @@ class KittingOrchestrator:
                             grasp_note="hover_only (stage 2 skipped)",
                             placed_ok=True,
                             has_crop=bool(inspect_jpeg),
+                            faces_seen=sorted(block_state.faces_seen),
+                            flipped=False,
+                            flip_attempts=0,
                         )
+                        self.kit.clear_active_block()
                         if inspect_jpeg:
                             self._block_crops[ev.seq] = inspect_jpeg
                     if self.recorder is not None:
@@ -1839,7 +1979,11 @@ class KittingOrchestrator:
                         ev = self.kit.record_outcome(
                             verdict, action, grasp_ok=None, grasp_note="skipped", placed_ok=True,
                             has_crop=bool(inspect_jpeg),
+                            faces_seen=sorted(block_state.faces_seen),
+                            flipped=False,
+                            flip_attempts=0,
                         )
+                        self.kit.clear_active_block()
                         if inspect_jpeg:
                             self._block_crops[ev.seq] = inspect_jpeg
                     if self.recorder is not None:
@@ -1849,64 +1993,256 @@ class KittingOrchestrator:
                         return
                     continue
 
-                # Stage 2: KIT / REJECT / FLIP
+                if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
+                    block_state.record_clean_face(verdict.normalized_face())
+                    if block_state.initial_color is None:
+                        block_state.initial_color = verdict.normalized_color()
+
+                # PLAN.md §5.3 flip handling:
+                #   - flip_mode == "rim" (default): pure-vertical rim ledge flip back into source bin -> end cycle
+                #     cleanly and re-survey bin next cycle (no staging-pad re-inspect).
+                #   - flip_mode == "tilt" (opt-in): staging-pad tilt-release + post-flip staging re-inspect loop.
+                on_staging = False
+                flip_aborted_cycle = False
+                flip_completed_cycle = False
+                while action.decision == RouteDecision.FLIP:
+                    assert action.prompt is not None
+                    s2_flip_start = self.recorder.mark_skill_start() if self.recorder else 0.0
+                    s2_flip = self._run_stage2_with_fallback(
+                        action.prompt,
+                        RouteDecision.FLIP,
+                        cycle,
+                        expected_color=verdict.normalized_color(),
+                        from_staging=on_staging,
+                    )
+                    if not s2_flip.ok:
+                        if s2_flip.error_kind in ("missed_grasp", "dropped_on_lift", "dropped_before_flip"):
+                            with self._lock:
+                                ev = self.kit.record_outcome(
+                                    verdict,
+                                    action,
+                                    grasp_ok=False,
+                                    grasp_note=s2_flip.reason,
+                                    placed_ok=False,
+                                    note=f"flip aborted ({s2_flip.error_kind})",
+                                    has_crop=bool(inspect_jpeg),
+                                    faces_seen=sorted(block_state.faces_seen),
+                                    flipped=(block_state.flip_attempts > 0),
+                                    flip_attempts=block_state.flip_attempts,
+                                )
+                                self.kit.clear_active_block()
+                                if inspect_jpeg:
+                                    self._block_crops[ev.seq] = inspect_jpeg
+                            if self.recorder is not None:
+                                self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
+                                self.recorder.end_cycle(success=False)
+                            consecutive_misses += 1
+                            self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {s2_flip.reason}")
+                            if consecutive_misses > self.max_grasp_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_misses} consecutive missed grasps ({s2_flip.reason})",
+                                    "",
+                                    "",
+                                )
+                                return
+                            flip_aborted_cycle = True
+                            break
+                        outcome_ctrl = self._handle_stage2_failure(s2_flip)
+                        if outcome_ctrl == "continue":
+                            flip_aborted_cycle = True
+                            break
+                        return
+
+                    self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking flip grasp & release...")
+                    flip_grasp_ok, flip_grasp_note = self._check_stage2_grasp_width(
+                        s2_flip.min_gripper_width_m, verdict.normalized_color()
+                    )
+                    flip_reopened_ok = self._is_stage2_reopened_ok(
+                        s2_flip.last_gripper_width_m, verdict.normalized_color()
+                    )
+                    flip_placed_ok = bool(flip_grasp_ok and flip_reopened_ok)
+                    if flip_grasp_ok and not flip_reopened_ok:
+                        flip_grasp_note = (
+                            f"{flip_grasp_note}; gripper did not reopen ({s2_flip.last_gripper_width_m * 1000:.1f} mm)"
+                        )
+                    if self.recorder is not None:
+                        self.recorder.log_skill("flip", stage=2, start_s=s2_flip_start, prompt=action.prompt)
+
+                    if not flip_placed_ok:
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=flip_grasp_ok,
+                                grasp_note=flip_grasp_note,
+                                placed_ok=False,
+                                note="flip grasp/release check failed",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        if not flip_grasp_ok:
+                            consecutive_misses += 1
+                            self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {flip_grasp_note}")
+                            if consecutive_misses > self.max_grasp_retries:
+                                self._set_state(
+                                    Stage.ERROR,
+                                    f"Aborted after {consecutive_misses} consecutive missed grasps ({flip_grasp_note})",
+                                    "",
+                                    "",
+                                )
+                                return
+                        flip_aborted_cycle = True
+                        break
+
+                    block_state.flip_attempts += 1
+                    block_state.picked = True
+                    consecutive_misses = 0
+
+                    if self.flip_mode == "rim":
+                        # Rim ledge flip drops the flipped block back into the source bin: record flip outcome
+                        # (which increments kit.flipped += 1), end cycle cleanly, and re-survey bin next cycle!
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=flip_grasp_ok,
+                                grasp_note=flip_grasp_note,
+                                placed_ok=True,
+                                note=f"rim ledge flipped ({self.rim_wall} wall); re-surveying bin",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=True,
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=True)
+                        self._set_state(
+                            Stage.VERIFYING,
+                            f"Cycle {cycle}: flipped block over source bin rim ({self.rim_wall}); re-surveying next cycle",
+                            "",
+                        )
+                        flip_completed_cycle = True
+                        break
+
+                    on_staging = True
+                    with self._lock:
+                        self.kit.flipped += 1
+
+                    # Position cam2 at exact post-flip inspection hover over platform top plane (z = pad_top_z)
+                    # and re-survey/re-centre on the tumbled block before re-inspection (PLAN.md §5.3).
+                    prep_fn = getattr(self.fallback_runner, "prepare_post_flip_inspection", None)
+                    if callable(prep_fn):
+                        try:
+                            prep_fn(self._stop_event, expected_color=verdict.normalized_color())
+                        except Exception as exc:
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            if self._stop_event.is_set() or self._estop_latched.is_set():
+                                self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            else:
+                                self.emergency_stop()
+                                self._set_state(Stage.ERROR, f"Post-flip hover failed: {exc}", "", "")
+                            return
+                        if self._stop_event.is_set() or self._estop_latched.is_set():
+                            if self.recorder is not None:
+                                self.recorder.end_cycle(success=False)
+                            with self._lock:
+                                self.kit.clear_active_block()
+                            self._set_state(Stage.STOPPED, "Stopped during post-flip hover", "", "")
+                            return
+
+                    # Re-inspect opposite face at staging_above using hold_and_inspect() (saves post-flip close-up too)
+                    verdict, inspect_jpeg, action, _ = self._inspect_and_decide(
+                        self.fallback_runner,
+                        cycle,
+                        block_state,
+                        label=f"post-flip #{block_state.flip_attempts} at staging_above",
+                        pass_tag=f"flip{block_state.flip_attempts}",
+                        judge_dropped_override=judge_dropped,
+                    )
+                    if verdict is None or action is None:
+                        if self.recorder is not None:
+                            self.recorder.end_cycle(success=False)
+                        with self._lock:
+                            self.kit.clear_active_block()
+                        self._set_state(Stage.STOPPED, "Stopped during post-flip inspection", "", "")
+                        return
+                    if action.decision in (RouteDecision.FLIP, RouteDecision.KIT):
+                        block_state.record_clean_face(verdict.normalized_face())
+
+                if flip_aborted_cycle or flip_completed_cycle:
+                    continue
+
+                # Stage 2: KIT / REJECT (either directly from source on immediate defect, or from staging pad post-flip)
                 assert action.prompt is not None
                 s2_start = self.recorder.mark_skill_start() if self.recorder else 0.0
                 s2 = self._run_stage2_with_fallback(
-                    action.prompt, action.decision, cycle, expected_color=verdict.normalized_color()
+                    action.prompt,
+                    action.decision,
+                    cycle,
+                    expected_color=verdict.normalized_color(),
+                    from_staging=on_staging,
                 )
                 if not s2.ok:
-                    if self.recorder is not None:
-                        self.recorder.end_cycle(success=False)
-                    if self._stop_event.is_set() or self._estop_latched.is_set():
-                        self._set_state(Stage.STOPPED, f"Stopped ({s2.reason})", "", "")
-                        return
-                    if s2.error_kind == "protective_stop":
-                        if self._recover_protective_stop(s2.reason):
-                            if self.auto_recover_protective_stop:
-                                continue
+                    if s2.error_kind in ("missed_grasp", "dropped_on_lift"):
+                        with self._lock:
+                            ev = self.kit.record_outcome(
+                                verdict,
+                                action,
+                                grasp_ok=False,
+                                grasp_note=s2.reason,
+                                placed_ok=False,
+                                note=f"stage 2 aborted ({s2.error_kind})",
+                                has_crop=bool(inspect_jpeg),
+                                faces_seen=sorted(block_state.faces_seen),
+                                flipped=(block_state.flip_attempts > 0),
+                                flip_attempts=block_state.flip_attempts,
+                            )
+                            self.kit.clear_active_block()
+                            if inspect_jpeg:
+                                self._block_crops[ev.seq] = inspect_jpeg
+                        if self.recorder is not None:
+                            self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
+                            self.recorder.end_cycle(success=False)
+                        consecutive_misses += 1
+                        self._log_recovery("missed_grasp", f"miss #{consecutive_misses}: {s2.reason}")
+                        if consecutive_misses > self.max_grasp_retries:
                             self._set_state(
-                                Stage.STOPPED,
-                                "Recovered & homed after protective stop — click Start to resume",
+                                Stage.ERROR,
+                                f"Aborted after {consecutive_misses} consecutive missed grasps ({s2.reason})",
                                 "",
                                 "",
                             )
                             return
-                    if s2.error_kind == "gripper_fault":
-                        self._set_state(Stage.ERROR, f"Stage 2 gripper fault (moved to safe pose): {s2.reason}", "", "")
-                        return
-                    self._set_state(Stage.ERROR, f"Stage 2 failed: {s2.reason}", "", "")
+                        continue
+                    outcome_ctrl = self._handle_stage2_failure(s2)
+                    if outcome_ctrl == "continue":
+                        continue
                     return
 
                 self._set_state(Stage.VERIFYING, f"Cycle {cycle}: checking grasp & gripper release...")
-                grip_cal = getattr(self.fallback_runner, "gripper_calib", None) or getattr(self.runner, "gripper_calib", None)
-                if grip_cal is not None and getattr(grip_cal, "has_width_map", False):
-                    from forgis.fallback_pick import (
-                        check_grasp_width as _cal_check_grasp_width,
-                        flat_grasp_width_mm as _flat_w_mm,
-                    )
-
-                    grasp_ok, grasp_note = _cal_check_grasp_width(
-                        s2.min_gripper_width_m,
-                        gripper_calib=grip_cal,
-                        color=verdict.normalized_color(),
-                    )
-                    reopen_cut_m = min(
-                        0.08,
-                        grip_cal.reading_m_for_actual_mm(_flat_w_mm(verdict.normalized_color()) + 4.0),
-                    )
-                else:
-                    grasp_ok, grasp_note = check_grasp_width(s2.min_gripper_width_m)
-                    reopen_cut_m = 0.08
-                reopened_ok = s2.last_gripper_width_m is None or s2.last_gripper_width_m >= reopen_cut_m
+                grasp_ok, grasp_note = self._check_stage2_grasp_width(
+                    s2.min_gripper_width_m, verdict.normalized_color()
+                )
+                reopened_ok = self._is_stage2_reopened_ok(
+                    s2.last_gripper_width_m, verdict.normalized_color()
+                )
                 placed_ok = bool(grasp_ok and reopened_ok)
                 if grasp_ok and not reopened_ok:
                     grasp_note = f"{grasp_note}; gripper did not reopen ({s2.last_gripper_width_m * 1000:.1f} mm)"
-                if action.decision == RouteDecision.FLIP:
-                    color_key = verdict.normalized_color() or "unknown"
-                    flip_counts[color_key] = flip_counts.get(color_key, 0) + 1
-                else:
-                    flip_counts.clear()
 
                 with self._lock:
                     ev = self.kit.record_outcome(
@@ -1917,13 +2253,16 @@ class KittingOrchestrator:
                         placed_ok=placed_ok,
                         note="" if placed_ok else "not counted as placed (grasp/release check failed)",
                         has_crop=bool(inspect_jpeg),
+                        faces_seen=sorted(block_state.faces_seen),
+                        flipped=(block_state.flip_attempts > 0),
+                        flip_attempts=block_state.flip_attempts,
                     )
+                    self.kit.clear_active_block()
                     if inspect_jpeg:
                         self._block_crops[ev.seq] = inspect_jpeg
 
                 if self.recorder is not None:
-                    skill_name = "flip" if action.decision == RouteDecision.FLIP else "pick_place"
-                    self.recorder.log_skill(skill_name, stage=2, start_s=s2_start, prompt=action.prompt)
+                    self.recorder.log_skill("pick_place", stage=2, start_s=s2_start, prompt=action.prompt)
                     self.recorder.end_cycle(success=grasp_ok)
 
                 if not grasp_ok:
@@ -1941,6 +2280,7 @@ class KittingOrchestrator:
                     consecutive_misses = 0
 
             with self._lock:
+                self.kit.clear_active_block()
                 if self.kit.is_complete():
                     self.kit.mark_try_succeeded()
                     self._stage = Stage.COMPLETE
@@ -1961,6 +2301,8 @@ class KittingOrchestrator:
                     self._status_message = f"Reached cycle limit ({self.max_cycles}) before completing kit."
         except Exception as exc:
             self.emergency_stop()
+            with self._lock:
+                self.kit.clear_active_block()
             self._set_state(Stage.ERROR, f"Unhandled orchestrator error: {exc}", "", "")
 
     def wait(self, timeout: float | None = None) -> None:
@@ -2019,6 +2361,8 @@ class KittingOrchestrator:
                 "stage": self._stage.value,
                 "stage1_mode": self.stage1_mode,
                 "stage2_mode": self.stage2_mode,
+                "flip_mode": self.flip_mode,
+                "rim_wall": self.rim_wall,
                 "hover_only": self.hover_only,
                 "active_stage_source": self._active_stage_source,
                 "color_conditioned_stage1": self.color_conditioned_stage1,
