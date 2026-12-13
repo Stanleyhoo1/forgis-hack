@@ -24,6 +24,7 @@ Implements PLAN.md §2.2 item 5 & §6:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -53,6 +54,7 @@ from forgis.orchestrator import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
 CAM2_CALIB_PATH = ROOT / "config" / "calibration" / "cam2.json"
 FLOOR_CONFIG_PATH = ROOT / "config" / "floor.json"
 GRIPPER_CONFIG_PATH = ROOT / "config" / "gripper.json"
@@ -163,8 +165,11 @@ STUCK_OPEN_MARGIN_M = 0.005                   # gross stuck-open check after clo
 #     + ~0.4 s settle; read encoder width: width_held = (reading_m > empty_close_m + 0.008).
 #   Finish lifting straight up to transit_z (>= +15 cm so floor-left blocks clear SLOT_CORE) and combine width_held + cam2:
 #     - "held"      iff width_held is True  AND cam2 == "held"
-#     - "empty"     iff width_held is False AND cam2 == "empty" -> open wide & return recoverable missed_grasp/dropped_on_lift
-#     - "uncertain" on ANY disagreement, cam2 == "uncertain", or unreadable width -> KEEP JAWS CLOSED & halt cam2_verify_failed.
+#     - At ~0 mm closed tips (n_valid < min_valid_px or w_raw <= max(0.015, empty_close_m + 2mm)), NEVER accept cam2
+#       "empty" as proof at transit height: check inner+outer/top closed-tip contact -> occupied/hooked halts fatal
+#       cam2_verify_failed (jaws stay closed, 0 opens); clean 0 mm miss lowers back to phase2_z (+2 cm over bin),
+#       opens ONLY low over the bin (wide=False), lifts back to transit_z, and returns missed_grasp/dropped_on_lift.
+#     - "uncertain" on ANY disagreement, tip contact, cam2 == "uncertain", or unreadable width -> KEEP JAWS CLOSED & halt cam2_verify_failed.
 CLOSE_FORCE_SHORT_N = 60.0                    # RS PRO short (46.5 mm) force-limited close
 CLOSE_FORCE_LONG_N = 50.0                     # RS PRO long (60.0 mm) force-limited close
 CLOSE_FORCE_WTN4_N = 50.0                     # Wieland WTN 4 (beige/grey, 40.9 mm) force-limited close
@@ -2451,6 +2456,116 @@ def _check_pink_tip_contact(
     return True, f"empty_jaws(tips={len(wins)}, tip_contact=clear)", len(wins)
 
 
+def _check_closed_pink_tip_exterior(
+    cur_bgr: np.ndarray,
+    color: str | None = None,
+) -> tuple[bool, str]:
+    """Check ALL sides (inner seam, left/right outer faces, top pinch zone) of closed ~0 mm pink fingertips.
+
+    `_open_tip_windows_with_labels` only inspects inner faces of wide-open tips and misses blocks hooked on the
+    outside of touching 0 mm tips or thin pinches protruding from the closed seam. Always inspects all 3 block
+    colours so any hooked or pinched block is caught regardless of target colour.
+    """
+    inner_ok, inner_note, _ = _check_pink_tip_contact(
+        cur_bgr,
+        None,
+        require_two_tips=False,
+        min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
+    )
+    if not inner_ok:
+        return False, inner_note
+
+    h, w = cur_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return False, "closed_tip_exterior=empty_image"
+    scale = (w * h) / (1024.0 * 768.0)
+    sx, sy = w / 1024.0, h / 768.0
+    hsv = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2HSV)
+    ch, cs, cv_ = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+
+    pink_m = (((ch >= 150) | (ch <= 7)) & (cs > 100) & (cv_ > 90)).astype(np.uint8)
+    pink_m[: int(0.4 * h)] = 0
+    k_open_sz = max(3, int(round(7.0 * min(sx, sy))) | 1)
+    pink_m = cv2.morphologyEx(pink_m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open_sz, k_open_sz)))
+    n_cc, lbl_p, stats, _ = cv2.connectedComponentsWithStats(pink_m)
+    min_tip_area = max(60, int(round(1500.0 * scale)))
+    tip_ids = sorted(
+        [i for i in range(1, n_cc) if int(stats[i, cv2.CC_STAT_AREA]) > min_tip_area],
+        key=lambda i: -int(stats[i, cv2.CC_STAT_AREA]),
+    )[:2]
+    if not tip_ids:
+        return True, "closed_tip_exterior=no_tips"
+
+    tips_mask = np.isin(lbl_p, tip_ids).astype(np.uint8) * 255
+    ys_t, xs_t = np.nonzero(tips_mask)
+    bx0, bx1 = int(xs_t.min()), int(xs_t.max()) + 1
+    by0, by1 = int(ys_t.min()), int(ys_t.max()) + 1
+    bh_t = max(1, by1 - by0)
+
+    x0 = max(0, bx0 - int(round(115.0 * sx)))
+    x1 = min(w, bx1 + int(round(115.0 * sx)))
+    y0 = max(0, by0 - int(round(95.0 * sy)))
+    # Stay strictly above the black aluminum 2F-140 finger bases/linkages below the pink foam tips (matches _open_tip_windows_with_labels).
+    y1 = min(h, by0 + int(round(0.6 * bh_t)))
+    if x1 <= x0 or y1 <= y0:
+        return True, "closed_tip_exterior=empty_roi"
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_c = max(15, int(round(21.0 * min(sx, sy))) | 1)
+    k_c_el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_c, k_c))
+
+    pink_raw = (((ch >= 150) | (ch <= 7)) & (cs >= 75) & (cv_ >= 75)).astype(np.uint8) * 255
+    pink_dil = cv2.dilate(pink_raw, k5) > 0
+    pink_pad = cv2.dilate(pink_dil.astype(np.uint8) * 255, k7) > 0
+    contact_win = cv2.dilate(tips_mask, k_c_el)[y0:y1, x0:x1] > 0
+
+    glare = (cv_ > 250) & (cs < 16)
+    strong_blue = (ch >= 92) & (ch <= 138) & (cs >= 110) & (cv_ >= 22) & ~glare & ~pink_dil
+    col_masks = {
+        "blue": (ch >= 92) & (ch <= 138) & (cs >= POST_RELEASE_TIP_BLUE_MIN_SAT) & (cv_ >= 22) & ~glare & ~pink_dil,
+        # Widen matte black to V<=60 (real LED-lit matte black reaches V=40..60) paired with min_g90=20.0 so
+        # textured hooked/pinched black blocks are caught while smooth shaded grey walls (V=38..60, g90<10) stay clear.
+        "black": (cv_ <= 60) & (cs <= 95) & ~strong_blue & ~glare & ~pink_dil,
+        "beige": (ch >= 8) & (ch <= 40) & (cs >= 14) & (cs <= 140) & (cv_ >= 60) & ~glare & ~pink_dil,
+    }
+    gray = cv2.GaussianBlur(cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    grad = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    g_win = grad[y0:y1, x0:x1]
+    pad_win = pink_pad[y0:y1, x0:x1]
+
+    min_contact_px = max(10, int(round(25.0 * scale)))
+    min_col_area = max(80, int(round(600.0 * scale)))
+    min_blk_area = max(120, int(round(900.0 * scale)))
+
+    for cname in ("blue", "black", "beige"):
+        sub = col_masks[cname][y0:y1, x0:x1].astype(np.uint8) * 255
+        # Close with k5 (matches _check_pink_tip_contact) to bridge 2-3 px metallic ribs on black terminal blocks.
+        sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, k5)
+        sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, k3)
+        n_c, lbl, cst, _ = cv2.connectedComponentsWithStats(sub)
+        min_a = min_blk_area if cname == "black" else min_col_area
+        min_g90 = 20.0 if cname == "black" else (30.0 if cname == "beige" else 25.0)
+        for i in range(1, n_c):
+            comp = lbl == i
+            contact_px = int(np.count_nonzero(comp & contact_win))
+            if contact_px < min_contact_px:
+                continue
+            area = int(cst[i, cv2.CC_STAT_AREA])
+            if area < min_a:
+                continue
+            g_vals = g_win[comp & (~pad_win)]
+            g90 = float(np.percentile(g_vals, 90)) if g_vals.size > 16 else 0.0
+            if g90 >= min_g90:
+                return (
+                    False,
+                    f"closed_tip_exterior({cname} area={area}>={min_a}, contact={contact_px}>={min_contact_px}, "
+                    f"g90={g90:.1f}>={min_g90:.0f})",
+                )
+    return True, "closed_tip_exterior=clear"
+
+
 def _pink_tip_gap_norm(bgr: np.ndarray) -> float | None:
     """Return normalized horizontal gap `(right_tip_x - left_tip_right_x) / w` between the 2 pink tips, or None."""
     h, w = bgr.shape[:2]
@@ -2607,7 +2722,13 @@ def _slot_has_ambiguous_occupancy(
     """Return non-empty reason if `SLOT_CORE` or pink tips show ambiguous/occupied signal (must NOT treat as empty; M1/#198)."""
     min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
     if slot.n_valid < min_valid_px:
-        return None
+        # 0 mm closed pink tips fill SLOT_CORE: NEVER treat as confirmed "empty" without checking closed-tip
+        # perimeter/exterior contact, and NEVER return None ("empty") for an occluded 0 mm slot (Yubo 11:31 MEDIUM)!
+        if cur_bgr is not None:
+            ext_clear, ext_note = _check_closed_pink_tip_exterior(cur_bgr, target_color)
+            if not ext_clear:
+                return f"closed_tip_contact({ext_note})"
+        return f"closed_slot_occluded_by_tips(n_valid={slot.n_valid} < {min_valid_px})"
     if slot.color == "black":
         # Shadowed bin walls reach black frac=0.21..0.38 on clean empty lifts; require held-scale dark coverage >= 0.45.
         if (
@@ -6499,13 +6620,8 @@ class FallbackPolicyRunner:
             slot_any = assess_held_slot_cam2(bgr, None, stage="before_release")
             min_valid_px = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
             if slot_any.n_valid < min_valid_px:
-                # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE); still check outer pink tip contact (#221 H.2).
-                tip_clear, tip_note, _ = _check_pink_tip_contact(
-                    bgr,
-                    None,
-                    require_two_tips=False,
-                    min_color_px_1024=HELD_CLOSED_TIP_CONTACT_COLOR_PX_1024X768,
-                )
+                # 0 mm closed empty jaws (touching pink tips fill SLOT_CORE); check inner + outer/top closed-tip contact.
+                tip_clear, tip_note = _check_closed_pink_tip_exterior(bgr, None)
                 if not tip_clear:
                     return (
                         False,
@@ -6533,13 +6649,22 @@ class FallbackPolicyRunner:
                     )
                 amb = _slot_has_ambiguous_occupancy(slot_any, bgr, target_color=None, stage="before_release")
                 if amb is not None:
-                    fkind = "tip_contact" if "pink_contact(" in amb else "slot_occupied"
+                    fkind = "tip_contact" if ("pink_contact(" in amb or "closed_tip_contact(" in amb) else "slot_occupied"
                     return (
                         False,
                         f"refused to open jaws over {context}: ambiguous object in closed jaws ({amb}, width={w_s}); "
                         "clear jaws manually",
                         fkind,
                     )
+                if w_m is not None and w_m <= max(0.015, float(self.gripper_calib.empty_close_m) + 0.002):
+                    ext_ok, ext_note = _check_closed_pink_tip_exterior(bgr, None)
+                    if not ext_ok:
+                        return (
+                            False,
+                            f"refused to open jaws over {context}: block hooked on closed tip ({ext_note}, width={w_s}); "
+                            "clear jaws manually",
+                            "tip_contact",
+                        )
             else:
                 # Partially open jaws (assume_open_jaws=True or 82 < w_m < 85 mm with open tip_gap >= 0.19): use
                 # held-scale SLOT_CORE check so shadowed bin walls (<= 0.38) & floor blocks (<= 0.26) pass while wedged blocks (>= 0.45) flag.
@@ -8975,6 +9100,7 @@ class FallbackPolicyRunner:
                     w_lift = gs_b.get("width") if isinstance(gs_b, dict) else None
                     wh_lift, wh_lift_note = self.is_two_phase_width_held(w_lift)
                     lift_bgr = self._capture_cam2_held_bgr(stop_event)
+                    lift_slot = assess_held_slot_cam2(lift_bgr, target_color, stage="after_lift")
                     cam_status, cam2_note = classify_held_block_cam2(
                         bottom_slot, lift_bgr, target_color, stage="after_lift"
                     )
@@ -8988,6 +9114,32 @@ class FallbackPolicyRunner:
                         width_held = wh_lift
                         width_note = wh_lift_note if wh_p2 == wh_lift else f"p2={wh_p2_note}->lift={wh_lift_note}"
 
+                    # Yubo 11:31 MEDIUM: at ~0 mm closed tips (n_valid < min_valid_px or w_raw <= max(0.015, empty_close_m + 2mm)),
+                    # NEVER accept cam2 "empty" as proof to wide-open at transit height! Always run closed-tip exterior
+                    # contact check; on contact -> fatal cam2_verify_failed (keep jaws closed); on clean 0 mm miss ->
+                    # lower low over the bin (phase2_z) and open ONLY low over the bin floor!
+                    min_valid_px_2p = int(round(HELD_MIN_VALID_FRAC * HELD_CANONICAL_CORE_WH[0] * HELD_CANONICAL_CORE_WH[1]))
+                    closed_zero_raw_thr_m = max(0.015, float(self.gripper_calib.empty_close_m) + 0.002)
+                    w_at_zero_mm = (
+                        w_lift is not None
+                        and math.isfinite(float(w_lift))
+                        and float(w_lift) <= closed_zero_raw_thr_m
+                    )
+                    is_zero_mm_closed = (not lift_slot.readable) or (lift_slot.n_valid < min_valid_px_2p) or w_at_zero_mm
+                    ext_clear = True
+                    ext_note = ""
+                    if (is_zero_mm_closed or width_held is False) and lift_slot.readable and lift_bgr is not None and cam_status != "held":
+                        ext_clear, ext_note = _check_closed_pink_tip_exterior(lift_bgr, target_color)
+                        if not ext_clear:
+                            cam_status = "uncertain"
+                            cam2_note = f"uncertain: closed_tip_contact({ext_note}) at after_lift"
+                        elif is_zero_mm_closed and cam_status == "empty":
+                            cam_status = "uncertain"
+                            cam2_note = (
+                                f"uncertain: closed_0mm_unverified_at_transit("
+                                f"n_valid={lift_slot.n_valid}; {cam2_note})"
+                            )
+
                     final_status, combined_note = combine_two_phase_held_verdict(
                         width_held, cam_status, width_note=width_note, cam2_note=cam2_note
                     )
@@ -8997,8 +9149,78 @@ class FallbackPolicyRunner:
                     ckpt_a = f"close={w_close_s}(ref_frac={bottom_slot.frac:.2f})"
                     ckpt_b = f"p2={w_p2_s},lift_cam2={cam2_note}(w={w_lift_s})"
 
+                    clean_zero_mm_miss = (
+                        final_status == "uncertain"
+                        and width_held is False
+                        and is_zero_mm_closed
+                        and lift_slot.readable
+                        and not lift_slot.occupied
+                        and ext_clear
+                        and (
+                            "closed_slot_occluded_by_tips(" in cam2_note
+                            or "closed_0mm_unverified_at_transit(" in cam2_note
+                        )
+                    )
+                    if clean_zero_mm_miss:
+                        # Clean 0 mm closed-tip miss: cam2 cannot prove empty through touching pink tips at transit Z,
+                        # so NEVER wide-open at transit! Lower safely back to phase2_z (low over the bin), open to
+                        # preopen_mm ONLY low over the bin, then lift straight back up to transit_z.
+                        if phase2_z < lift_target_z - 1e-4:
+                            self._safe_move_l(
+                                phase2_xyz,
+                                grasp_quat,
+                                stop_event,
+                                check_walls=pick_check_walls,
+                                opening_mm=preopen_mm,
+                                color=target_color,
+                                monotonic_z_dir="down",
+                                label="0mm-miss low reopen descend",
+                                gripper_tip_rise_m=0.0,
+                                min_fingertip_floor_m=None,
+                                should_stop=should_stop,
+                            )
+                        if _stopped():
+                            return StageResult(
+                                ok=False,
+                                reason="stopped before low-over-bin 0mm-miss reopen",
+                                error_kind="stopped",
+                                min_gripper_width_m=w_lift,
+                                last_gripper_width_m=w_lift,
+                                steps=6,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+                        self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                        if phase2_z < lift_target_z - 1e-4:
+                            self._safe_move_l(
+                                lift,
+                                grasp_quat,
+                                stop_event,
+                                check_walls=pick_check_walls,
+                                opening_mm=preopen_mm,
+                                color=target_color,
+                                monotonic_z_dir="up",
+                                label="0mm-miss post-reopen lift",
+                                gripper_tip_rise_m=lift_tip_rise,
+                                min_fingertip_floor_m=lift_tip_floor,
+                                should_stop=should_stop,
+                            )
+                        err_k = "missed_grasp" if not bottom_slot.occupied else "dropped_on_lift"
+                        valid_ws_z = [float(w_v) for w_v in (w_phase2, w_lift) if w_v is not None]
+                        return StageResult(
+                            ok=False,
+                            reason=(
+                                f"{err_k} at 0mm closed jaws (lowered to z={phase2_z:.3f}m and reopened low over bin; "
+                                f"never wide-opened at transit; {combined_note}): {ckpt_a}, {ckpt_b}"
+                            ),
+                            error_kind=err_k,
+                            min_gripper_width_m=min(valid_ws_z) if valid_ws_z else w_close,
+                            last_gripper_width_m=w_lift,
+                            steps=7,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+
                     if final_status == "uncertain":
-                        # Yubo 04:05 + 00:34 safety invariant: NEVER open high over the bin on disagreement or uncertain!
+                        # Yubo 04:05 + 00:34 safety invariant: NEVER open high over the bin on disagreement, hook, or uncertain!
                         valid_ws_u = [float(w_v) for w_v in (w_close, w_phase2, w_lift) if w_v is not None]
                         return StageResult(
                             ok=False,
@@ -9013,17 +9235,59 @@ class FallbackPolicyRunner:
                             elapsed_s=time.monotonic() - t0,
                         )
                     if final_status != "held":
-                        # Both width_held=False AND cam2=="empty" -> safe to open WIDE at transit_z (well above rim)!
-                        self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=True)
+                        # Non-0mm closed miss (width_held=False, visible open-slot cam2=="empty", exterior clear):
+                        # still lower to phase2_z and reopen ONLY low over the bin (NEVER wide-open at transit height!).
+                        if phase2_z < lift_target_z - 1e-4:
+                            self._safe_move_l(
+                                phase2_xyz,
+                                grasp_quat,
+                                stop_event,
+                                check_walls=pick_check_walls,
+                                opening_mm=preopen_mm,
+                                color=target_color,
+                                monotonic_z_dir="down",
+                                label="0mm-miss low reopen descend",
+                                gripper_tip_rise_m=0.0,
+                                min_fingertip_floor_m=None,
+                                should_stop=should_stop,
+                            )
+                        if _stopped():
+                            return StageResult(
+                                ok=False,
+                                reason="stopped before low-over-bin two-phase miss reopen",
+                                error_kind="stopped",
+                                min_gripper_width_m=w_lift,
+                                last_gripper_width_m=w_lift,
+                                steps=6,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+                        self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                        if phase2_z < lift_target_z - 1e-4:
+                            self._safe_move_l(
+                                lift,
+                                grasp_quat,
+                                stop_event,
+                                check_walls=pick_check_walls,
+                                opening_mm=preopen_mm,
+                                color=target_color,
+                                monotonic_z_dir="up",
+                                label="0mm-miss post-reopen lift",
+                                gripper_tip_rise_m=lift_tip_rise,
+                                min_fingertip_floor_m=lift_tip_floor,
+                                should_stop=should_stop,
+                            )
                         err_k = "missed_grasp" if not bottom_slot.occupied else "dropped_on_lift"
                         valid_ws_e = [float(w_v) for w_v in (w_phase2, w_lift) if w_v is not None]
                         return StageResult(
                             ok=False,
-                            reason=f"{err_k} confirmed by two-phase width+cam2 after lift ({combined_note}): {ckpt_a}, {ckpt_b}",
+                            reason=(
+                                f"{err_k} confirmed by two-phase width+cam2 after lift "
+                                f"(lowered to z={phase2_z:.3f}m and reopened low over bin; {combined_note}): {ckpt_a}, {ckpt_b}"
+                            ),
                             error_kind=err_k,
                             min_gripper_width_m=min(valid_ws_e) if valid_ws_e else w_close,
                             last_gripper_width_m=w_lift,
-                            steps=6,
+                            steps=7,
                             elapsed_s=time.monotonic() - t0,
                         )
 
@@ -9132,6 +9396,228 @@ class FallbackPolicyRunner:
                 )
 
             # LEGACY / DRY-RUN PATH (explicit use_cam2_grasp_verify=False or dry_run_motions=True).
+            if self.use_two_phase_close and not self.dry_run_motions:
+                # Yubo 11:31 Low 1: do NOT silently skip Phase 2 when use_cam2_grasp_verify=False!
+                # Log explicitly and run width-gated Phase 2 safely, opening ONLY low over the bin on miss/slip.
+                logger.warning(
+                    "use_two_phase_close=True with use_cam2_grasp_verify=False: running width-gated Phase 2 "
+                    "without cam2 verification (reopens low over bin on miss/slip)"
+                )
+                preopen_ref_m = (
+                    self.gripper_calib.reading_m_for_actual_mm(preopen_mm)
+                    if self.gripper_calib.has_width_map
+                    else self.gripper_calib.actual_mm_to_command_m(preopen_mm)
+                )
+                w_close_unreadable = verify_grasp and (w_close is None or not math.isfinite(float(w_close)))
+                w_close_s = f"{float(w_close) * 1000:.1f}mm" if w_close is not None else "None"
+                ckpt_a = f"close={w_close_s}(cam2_verify=disabled)"
+                if w_close_unreadable:
+                    return StageResult(
+                        ok=False,
+                        reason=f"two-phase width unreadable at Phase 1 (cam2_verify=disabled): {ckpt_a}",
+                        error_kind="cam2_verify_failed",
+                        min_gripper_width_m=w_close,
+                        last_gripper_width_m=w_close,
+                        steps=4,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                stuck_open_nw = verify_grasp and w_close is not None and float(w_close) > preopen_ref_m - STUCK_OPEN_MARGIN_M
+                if stuck_open_nw:
+                    self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                    return StageResult(
+                        ok=False,
+                        reason=f"missed grasp after close (two-phase width-only, cam2_verify=disabled): {ckpt_a} (stuck open)",
+                        error_kind="missed_grasp",
+                        min_gripper_width_m=w_close,
+                        last_gripper_width_m=w_close,
+                        steps=4,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if _stopped():
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before phase-2 lift (cam2_verify=disabled)",
+                        error_kind="stopped",
+                        min_gripper_width_m=w_close,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                self._safe_move_l(
+                    phase2_xyz,
+                    grasp_quat,
+                    stop_event,
+                    speed=self.two_phase_lift_speed_m_s,
+                    check_walls=pick_check_walls,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    monotonic_z_dir="up",
+                    label="post-grasp +2cm free-air lift",
+                    gripper_tip_rise_m=lift_tip_rise,
+                    min_fingertip_floor_m=lift_tip_floor,
+                    should_stop=should_stop,
+                )
+                if _stopped():
+                    return StageResult(
+                        ok=False,
+                        reason="stopped before phase-2 close (cam2_verify=disabled)",
+                        error_kind="stopped",
+                        min_gripper_width_m=w_close,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                self._check_not_stopped(stop_event)
+                self.cell.gripper_move(full_close_cmd_m, close_force)
+                if self.two_phase_settle_s > 0.0:
+                    deadline_p2 = time.monotonic() + self.two_phase_settle_s
+                    while time.monotonic() < deadline_p2:
+                        if _stopped():
+                            return StageResult(
+                                ok=False,
+                                reason="stopped during phase-2 close settle (cam2_verify=disabled)",
+                                error_kind="stopped",
+                                min_gripper_width_m=w_close,
+                                elapsed_s=time.monotonic() - t0,
+                            )
+                        time.sleep(min(0.02, max(0.0, deadline_p2 - time.monotonic())))
+                gs_p2 = self.cell.gripper_state()
+                w_phase2 = gs_p2.get("width") if isinstance(gs_p2, dict) else None
+                wh_p2, wh_p2_note = self.is_two_phase_width_held(w_phase2)
+                w_p2_s = f"{float(w_phase2) * 1000:.1f}mm" if w_phase2 is not None else "None"
+                if verify_grasp and wh_p2 is None:
+                    return StageResult(
+                        ok=False,
+                        reason=f"two-phase width unreadable at Phase 2 (cam2_verify=disabled, {wh_p2_note}): {ckpt_a}",
+                        error_kind="cam2_verify_failed",
+                        min_gripper_width_m=w_close,
+                        last_gripper_width_m=w_phase2,
+                        steps=5,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if verify_grasp and not wh_p2:
+                    # Already low over the bin at phase2_z -> open ONLY low, then lift straight up to transit_z!
+                    self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                    if phase2_z < lift_target_z - 1e-4:
+                        self._safe_move_l(
+                            lift,
+                            grasp_quat,
+                            stop_event,
+                            check_walls=pick_check_walls,
+                            opening_mm=preopen_mm,
+                            color=target_color,
+                            monotonic_z_dir="up",
+                            label="0mm-miss post-reopen lift",
+                            gripper_tip_rise_m=lift_tip_rise,
+                            min_fingertip_floor_m=lift_tip_floor,
+                            should_stop=should_stop,
+                        )
+                    return StageResult(
+                        ok=False,
+                        reason=(
+                            f"missed grasp at Phase 2 width-only (cam2_verify=disabled; reopened low over bin "
+                            f"z={phase2_z:.3f}m; {wh_p2_note}): {ckpt_a}, p2={w_p2_s}"
+                        ),
+                        error_kind="missed_grasp",
+                        min_gripper_width_m=w_phase2,
+                        last_gripper_width_m=w_phase2,
+                        steps=6,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if phase2_z < lift_target_z - 1e-4:
+                    self._safe_move_l(
+                        lift,
+                        grasp_quat,
+                        stop_event,
+                        check_walls=pick_check_walls,
+                        opening_mm=preopen_mm,
+                        color=target_color,
+                        monotonic_z_dir="up",
+                        label="post-grasp lift",
+                        gripper_tip_rise_m=0.0,
+                        min_fingertip_floor_m=None,
+                        should_stop=should_stop,
+                    )
+                gs_b = self.cell.gripper_state()
+                w_lift = gs_b.get("width") if isinstance(gs_b, dict) else None
+                wh_lift, wh_lift_note = self.is_two_phase_width_held(w_lift)
+                w_lift_s = f"{float(w_lift) * 1000:.1f}mm" if w_lift is not None else "None"
+                ckpt_b = f"p2={w_p2_s},lift_w={w_lift_s}(cam2_verify=disabled)"
+                if verify_grasp and wh_lift is None:
+                    return StageResult(
+                        ok=False,
+                        reason=f"two-phase width unreadable after lift (cam2_verify=disabled, {wh_lift_note}): {ckpt_a}, {ckpt_b}",
+                        error_kind="cam2_verify_failed",
+                        min_gripper_width_m=w_phase2 if w_phase2 is not None else w_close,
+                        last_gripper_width_m=w_lift,
+                        steps=6,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                if verify_grasp and not wh_lift:
+                    # Dropped during transit lift -> lower low over the bin before reopening (NEVER wide-open at transit)!
+                    if phase2_z < lift_target_z - 1e-4:
+                        self._safe_move_l(
+                            phase2_xyz,
+                            grasp_quat,
+                            stop_event,
+                            check_walls=pick_check_walls,
+                            opening_mm=preopen_mm,
+                            color=target_color,
+                            monotonic_z_dir="down",
+                            label="0mm-miss low reopen descend",
+                            gripper_tip_rise_m=0.0,
+                            min_fingertip_floor_m=None,
+                            should_stop=should_stop,
+                        )
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason="stopped before low-over-bin width-only reopen (cam2_verify=disabled)",
+                            error_kind="stopped",
+                            min_gripper_width_m=w_lift,
+                            last_gripper_width_m=w_lift,
+                            steps=6,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=False)
+                    if phase2_z < lift_target_z - 1e-4:
+                        self._safe_move_l(
+                            lift,
+                            grasp_quat,
+                            stop_event,
+                            check_walls=pick_check_walls,
+                            opening_mm=preopen_mm,
+                            color=target_color,
+                            monotonic_z_dir="up",
+                            label="0mm-miss post-reopen lift",
+                            gripper_tip_rise_m=lift_tip_rise,
+                            min_fingertip_floor_m=lift_tip_floor,
+                            should_stop=should_stop,
+                        )
+                    return StageResult(
+                        ok=False,
+                        reason=(
+                            f"dropped block on transit lift width-only (cam2_verify=disabled; lowered to z={phase2_z:.3f}m "
+                            f"and reopened low over bin; {wh_lift_note}): {ckpt_a}, {ckpt_b}"
+                        ),
+                        error_kind="dropped_on_lift",
+                        min_gripper_width_m=w_lift,
+                        last_gripper_width_m=w_lift,
+                        steps=7,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                self._last_grasp_checkpoints = (ckpt_a, ckpt_b, w_close, w_lift)
+                valid_ws = [float(w_v) for w_v in (w_close, w_phase2, w_lift) if w_v is not None]
+                return StageResult(
+                    ok=True,
+                    reason=(
+                        f"grasped and lifted {target_color or 'block'}{side_tag} to transit z={lift_target_z:.3f}m "
+                        f"(two-phase width-only; cam2_verify=disabled; {ckpt_a}, {ckpt_b})"
+                    ),
+                    min_gripper_width_m=min(valid_ws) if valid_ws else w_close,
+                    last_gripper_width_m=w_lift,
+                    steps=6,
+                    elapsed_s=time.monotonic() - t0,
+                    verified_by_camera=False,
+                )
+
             if self.dry_run_motions or not verify_grasp:
                 ok_a, note_a = True, "dry-run ok"
             else:
@@ -9480,8 +9966,27 @@ class FallbackPolicyRunner:
             else:
                 gs_c = self.cell.gripper_state()
                 w_pre_rel = gs_c.get("width") if isinstance(gs_c, dict) else None
-                ok_c, note_c = self.check_grasp_width(w_pre_rel, color=target_color)
-                ckpt_c = f"pre_release={_fmt_w(w_pre_rel, ok_c)}"
+                if self.use_two_phase_close:
+                    wh_c, note_c = self.is_two_phase_width_held(w_pre_rel)
+                    if wh_c is None:
+                        w_pre_s = f"{float(w_pre_rel) * 1000:.1f}mm" if w_pre_rel is not None else "None"
+                        ckpt_c = f"pre_release={w_pre_s}(unreadable)"
+                        ckpt_summary = f"{ckpt_a}, {ckpt_b}, {ckpt_c}"
+                        held_vals = [float(v) for v in (w_close, w_lift3, w_pre_rel) if v is not None]
+                        held_width = min(held_vals) if held_vals else w_close
+                        return StageResult(
+                            ok=False,
+                            reason=f"two-phase width unreadable at {dest_pose} (cam2_verify=disabled, {note_c}): {ckpt_summary}",
+                            error_kind="cam2_verify_failed",
+                            min_gripper_width_m=held_width,
+                            last_gripper_width_m=w_pre_rel,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    ok_c = bool(wh_c)
+                    ckpt_c = f"pre_release={_fmt_w(w_pre_rel, ok_c)}"
+                else:
+                    ok_c, note_c = self.check_grasp_width(w_pre_rel, color=target_color)
+                    ckpt_c = f"pre_release={_fmt_w(w_pre_rel, ok_c)}"
 
             ckpt_summary = f"{ckpt_a}, {ckpt_b}, {ckpt_c}"
             held_vals = [float(v) for v in (w_close, w_lift3, w_pre_rel) if v is not None]
