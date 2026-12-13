@@ -4241,6 +4241,666 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 self.assertEqual(rw.s1_calls, 1)
                 self.assertEqual(lift_called, 0, "must NOT lift after Stop fired in wrap-up")
 
+    def test_empty_and_corrupt_cam2_hold_and_inspect_fail_closed_without_estop(self) -> None:
+        from forgis.orchestrator import StageResult
+
+        # Verify BOTH LiveCellPolicyRunner and FallbackPolicyRunner fail closed WITHOUT latching E-STOP
+        # during KittingOrchestrator._run_loop when cam2 returns an empty frame or inspect_fn raises (e.g. cv2.error).
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        floor_cfg = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        valid_img = np.full((480, 640, 3), (180, 180, 180), dtype=np.uint8)
+        cv2.rectangle(valid_img, (295, 135), (345, 185), (210, 60, 20), -1)  # blue block for survey
+        _, valid_jpg_arr = cv2.imencode(".jpg", valid_img)
+        valid_jpg = valid_jpg_arr.tobytes()
+
+        # 1a. LiveCellPolicyRunner: empty cam2 frame -> fail-closed verdict, inspect_fn NEVER called, NO E-STOP latch
+        class _LiveEmptyCamCell:
+            def __init__(self, img_bytes: bytes) -> None:
+                self.img_bytes = img_bytes
+                self.stop_calls = 0
+
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [-0.20, 0.60, 0.25, 1, 0, 0, 0], "mode": "ready", "moving": False}
+
+            def gripper_state(self):
+                return {"width": 0.138}
+
+            def image(self, _cam: str):
+                return self.img_bytes
+
+            def servo(self, _t, _p):
+                pass
+
+            def servo_stop(self):
+                return "ok"
+
+            def stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+            def gripper_stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+        inspect_called_on_empty = 0
+
+        class _CountingInspector:
+            def inspect(self, data: bytes) -> InspectionVerdict:
+                nonlocal inspect_called_on_empty
+                inspect_called_on_empty += 1
+                return InspectionVerdict("blue", True, 0.99, "", "mock", 0.0, face="open")
+
+        live_empty_cell = _LiveEmptyCamCell(b"")
+        live_empty_runner = LiveCellPolicyRunner(cell=live_empty_cell, fk_checker=lambda _p: (True, "ok"))
+        # Stub Stage 1 success so _run_loop reaches hold_and_inspect cleanly
+        live_empty_runner.run_stage1 = lambda _p, _se, **_kw: StageResult(ok=True, reason="hovered")  # type: ignore[method-assign]
+        orch_le = KittingOrchestrator(
+            runner=live_empty_runner,
+            fallback_runner=live_empty_runner,
+            inspector=_CountingInspector(),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_le.start()
+        orch_le.wait(timeout=5.0)
+        st_le = orch_le.snapshot()
+        self.assertEqual(inspect_called_on_empty, 0)
+        self.assertFalse(st_le["estopped"])
+        self.assertFalse(st_le["estop_latched"])
+        self.assertEqual(live_empty_cell.stop_calls, 0)
+        self.assertFalse(st_le["last_verdict"]["intact"])
+        self.assertEqual(st_le["last_verdict"]["confidence"], 0.0)
+        self.assertEqual(st_le["last_verdict"]["face"], "unknown")
+        self.assertIn("empty cam2 frame", st_le["last_verdict"]["defect_reason"])
+
+        # 1b. LiveCellPolicyRunner: corrupt JPEG is decode-rejected BEFORE inspect_fn (0 inspect_fn calls, NO E-STOP)
+        corrupt_inspect_calls = 0
+
+        class _CorruptGuardInspector:
+            def inspect(self, _data: bytes) -> InspectionVerdict:
+                nonlocal corrupt_inspect_calls
+                corrupt_inspect_calls += 1
+                return InspectionVerdict("blue", True, 0.99, "", "mock", 0.0, face="open")
+
+        live_corrupt_cell = _LiveEmptyCamCell(b"\xff\xd8corrupt-bytes")
+        live_corrupt_runner = LiveCellPolicyRunner(cell=live_corrupt_cell, fk_checker=lambda _p: (True, "ok"))
+        live_corrupt_runner.run_stage1 = lambda _p, _se, **_kw: StageResult(ok=True, reason="hovered")  # type: ignore[method-assign]
+        orch_lc = KittingOrchestrator(
+            runner=live_corrupt_runner,
+            fallback_runner=live_corrupt_runner,
+            inspector=_CorruptGuardInspector(),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_lc.start()
+        orch_lc.wait(timeout=5.0)
+        st_lc = orch_lc.snapshot()
+        self.assertEqual(corrupt_inspect_calls, 0)
+        self.assertFalse(st_lc["has_inspect_image"])
+        self.assertFalse(st_lc["estopped"])
+        self.assertFalse(st_lc["estop_latched"])
+        self.assertEqual(live_corrupt_cell.stop_calls, 0)
+        self.assertFalse(st_lc["last_verdict"]["intact"])
+        self.assertEqual(st_lc["last_verdict"]["confidence"], 0.0)
+        self.assertEqual(st_lc["last_verdict"]["face"], "unknown")
+        self.assertEqual(st_lc["last_verdict"]["source"], "camera")
+        self.assertIn("corrupt/unreadable cam2 frame", st_lc["last_verdict"]["defect_reason"])
+
+        # 1c. LiveCellPolicyRunner: valid JPEG + raising inspect_fn -> fail-closed verdict, NO E-STOP latch
+        class _RaisingInspector:
+            def inspect(self, _data: bytes) -> InspectionVerdict:
+                raise cv2.error("inspector decode failure on valid jpeg")
+
+        live_raise_cell = _LiveEmptyCamCell(valid_jpg)
+        live_raise_runner = LiveCellPolicyRunner(cell=live_raise_cell, fk_checker=lambda _p: (True, "ok"))
+        live_raise_runner.run_stage1 = lambda _p, _se, **_kw: StageResult(ok=True, reason="hovered")  # type: ignore[method-assign]
+        orch_lr = KittingOrchestrator(
+            runner=live_raise_runner,
+            fallback_runner=live_raise_runner,
+            inspector=_RaisingInspector(),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_lr.start()
+        orch_lr.wait(timeout=5.0)
+        st_lr = orch_lr.snapshot()
+        self.assertFalse(st_lr["estopped"])
+        self.assertFalse(st_lr["estop_latched"])
+        self.assertEqual(live_raise_cell.stop_calls, 0)
+        self.assertFalse(st_lr["last_verdict"]["intact"])
+        self.assertEqual(st_lr["last_verdict"]["confidence"], 0.0)
+        self.assertEqual(st_lr["last_verdict"]["face"], "unknown")
+        self.assertEqual(st_lr["last_verdict"]["source"], "inspector-error")
+        self.assertIn("inspector error", st_lr["last_verdict"]["defect_reason"])
+
+        # 1d. Learned Stage 1 + Scripted Stage 2 (hover_only=False): empty cam2 during inspection + recovering cam2
+        #     on Stage 2 MUST NOT blindly grasp/reject the uninspected block (fail-closed lock via inspect_jpeg=b"").
+        recover_img = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+        beige_bgr_px = cv2.cvtColor(np.array([[[22, 60, 185]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+        cv2.rectangle(
+            recover_img, (295, 215), (345, 265),
+            (int(beige_bgr_px[0]), int(beige_bgr_px[1]), int(beige_bgr_px[2])), -1,
+        )
+        _, recover_jpg_arr = cv2.imencode(".jpg", recover_img)
+        recover_jpg = recover_jpg_arr.tobytes()
+
+        class _RecoveringCamCell:
+            def __init__(self) -> None:
+                self.img_calls = 0
+                self.stop_calls = 0
+
+            def state(self):
+                return {"position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": [-0.20, 0.60, 0.271, 1.0, 0.0, 0.0, 0.0], "moving": False, "mode": "ready"}
+
+            def gripper_state(self):
+                return {"width": 0.138}
+
+            def image(self, _cam: str):
+                self.img_calls += 1
+                # First call (hold_and_inspect) is empty; subsequent calls (Stage 2) recover with a good beige block!
+                return b"" if self.img_calls == 1 else recover_jpg
+
+            def servo_stop(self):
+                return "ok"
+
+            def stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+            def gripper_stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+        rec_cell = _RecoveringCamCell()
+        live_s1_rec = LiveCellPolicyRunner(cell=rec_cell, fk_checker=lambda _p: (True, "ok"))
+        live_s1_rec.run_stage1 = lambda _p, _se, **_kw: StageResult(ok=True, reason="learned hover")  # type: ignore[method-assign]
+        fb_s2_rec = FallbackPolicyRunner(
+            cell=rec_cell, calib=pinhole_calib, floor=floor_cfg,
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True, settle_s=0.0,
+        )
+        orch_rec = KittingOrchestrator(
+            runner=live_s1_rec,
+            fallback_runner=fb_s2_rec,
+            inspector=_CountingInspector(),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=False,
+        )
+        orch_rec.start()
+        orch_rec.wait(timeout=5.0)
+        st_rec = orch_rec.snapshot()
+        self.assertFalse(st_rec["estopped"])
+        self.assertFalse(st_rec["estop_latched"])
+        self.assertEqual(rec_cell.stop_calls, 0)
+        self.assertEqual(st_rec["kit"]["rejected"], 0)
+        self.assertEqual(
+            fb_s2_rec._planned_motions,
+            [f"dry-run: lift straight up to z >= {fb_s2_rec._effective_transit_z_m():.3f} m"],
+            f"must only lift safely and never grasp uninspected block: {fb_s2_rec._planned_motions}",
+        )
+        self.assertIn("empty inspect_jpeg", st_rec["status_message"])
+
+        # 2a. FallbackPolicyRunner: empty cam2 frame during hold_and_inspect -> fail-closed, inspect_fn NEVER called, NO E-STOP
+        class _FallbackCamCell:
+            def __init__(self, hover_bytes: bytes) -> None:
+                self.calls = 0
+                self.hover_bytes = hover_bytes
+                self.stop_calls = 0
+
+            def state(self):
+                return {"position": [0.0] * 6, "tcp_pose": [-0.20, 0.60, 0.35, 1.0, 0.0, 0.0, 0.0], "moving": False, "mode": "ready"}
+
+            def image(self, _cam: str):
+                self.calls += 1
+                # Survey + hover re-centre (calls 1..2) succeed; hold_and_inspect calls return hover_bytes
+                return valid_jpg if self.calls <= 2 else self.hover_bytes
+
+            def stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+            def gripper_stop(self):
+                self.stop_calls += 1
+                return "ok"
+
+        fb_empty_called = 0
+
+        class _FbCountingInspector:
+            def inspect(self, _data: bytes) -> InspectionVerdict:
+                nonlocal fb_empty_called
+                fb_empty_called += 1
+                return InspectionVerdict("blue", True, 0.99, "", "mock", 0.0, face="open")
+
+        fb_empty_cell = _FallbackCamCell(b"")
+        fb_empty = FallbackPolicyRunner(
+            cell=fb_empty_cell, calib=pinhole_calib, floor=floor_cfg,
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True, settle_s=0.0,
+        )
+        orch_fe = KittingOrchestrator(
+            runner=fb_empty,
+            fallback_runner=fb_empty,
+            inspector=_FbCountingInspector(),
+            stage1_mode="scripted",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_fe.start()
+        orch_fe.wait(timeout=5.0)
+        st_fe = orch_fe.snapshot()
+        self.assertEqual(fb_empty_called, 0)
+        self.assertFalse(st_fe["estopped"])
+        self.assertFalse(st_fe["estop_latched"])
+        self.assertEqual(fb_empty_cell.stop_calls, 0)
+        self.assertFalse(st_fe["last_verdict"]["intact"])
+        self.assertEqual(st_fe["last_verdict"]["face"], "unknown")
+        self.assertIn("empty cam2 frame", st_fe["last_verdict"]["defect_reason"])
+
+        # 2b. FallbackPolicyRunner: corrupt JPEG bytes in capture_settled_cam2 -> fail-closed (no cv2.error bubble, NO E-STOP)
+        fb_corrupt_cell = _FallbackCamCell(b"\xff\xd8corrupt-jpeg")
+        fb_corrupt = FallbackPolicyRunner(
+            cell=fb_corrupt_cell, calib=pinhole_calib, floor=floor_cfg,
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True, settle_s=0.0,
+        )
+        orch_fc = KittingOrchestrator(
+            runner=fb_corrupt,
+            fallback_runner=fb_corrupt,
+            inspector=_RaisingInspector(),
+            stage1_mode="scripted",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_fc.start()
+        orch_fc.wait(timeout=5.0)
+        st_fc = orch_fc.snapshot()
+        self.assertFalse(st_fc["estopped"])
+        self.assertFalse(st_fc["estop_latched"])
+        self.assertEqual(fb_corrupt_cell.stop_calls, 0)
+        self.assertFalse(st_fc["last_verdict"]["intact"])
+        self.assertEqual(st_fc["last_verdict"]["face"], "unknown")
+
+        # 2c. FallbackPolicyRunner: valid frame + raising inspect_fn -> fail-closed verdict, NO E-STOP latch
+        fb_raise_cell = _FallbackCamCell(valid_jpg)
+        fb_raise = FallbackPolicyRunner(
+            cell=fb_raise_cell, calib=pinhole_calib, floor=floor_cfg,
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True, settle_s=0.0,
+        )
+        orch_fr = KittingOrchestrator(
+            runner=fb_raise,
+            fallback_runner=fb_raise,
+            inspector=_RaisingInspector(),
+            stage1_mode="scripted",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=True,
+        )
+        orch_fr.start()
+        orch_fr.wait(timeout=5.0)
+        st_fr = orch_fr.snapshot()
+        self.assertFalse(st_fr["estopped"])
+        self.assertFalse(st_fr["estop_latched"])
+        self.assertEqual(fb_raise_cell.stop_calls, 0)
+        self.assertFalse(st_fr["last_verdict"]["intact"])
+        self.assertEqual(st_fr["last_verdict"]["face"], "unknown")
+        self.assertIn("inspector error", st_fr["last_verdict"]["defect_reason"])
+
+        # 2d. Normal kitting cycle (hover_only=False): empty cam2 frame fails closed to REJECT without E-STOP latch
+        fb_rej_cell = _FallbackCamCell(b"")
+        fb_rej = FallbackPolicyRunner(
+            cell=fb_rej_cell, calib=pinhole_calib, floor=floor_cfg,
+            gripper_calib=GripperCalibration(source="gripper.json"),
+            dry_run_motions=True, settle_s=0.0,
+        )
+        orch_rej = KittingOrchestrator(
+            runner=fb_rej,
+            fallback_runner=fb_rej,
+            inspector=_FbCountingInspector(),
+            stage1_mode="scripted",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+            hover_only=False,
+        )
+        orch_rej.start()
+        orch_rej.wait(timeout=5.0)
+        st_rej = orch_rej.snapshot()
+        self.assertFalse(st_rej["estopped"])
+        self.assertFalse(st_rej["estop_latched"])
+        self.assertEqual(fb_rej_cell.stop_calls, 0)
+        self.assertEqual(st_rej["last_action"]["decision"], "reject")
+        self.assertEqual(st_rej["kit"]["rejected"], 1)
+
+    def test_inspected_block_equals_grasped_block_neighbour_swap_guard(self) -> None:
+        import sys
+        import types
+        from forgis.orchestrator import StageResult
+
+        # Pinhole calibration where at tcp_z=0.271, plane=0.005 + h_c(0.016)=0.021 -> dz=0.250 m -> 0.50 mm/px!
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        floor_cfg = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        tcp_hover = [-0.200, 0.600, 0.271, 1.0, 0.0, 0.0, 0.0]
+
+        def _make_jpg(rects: list[tuple[int, int, int, int, tuple[int, int, int]]]) -> bytes:
+            img = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+            for cx, cy, rw, rh, bgr in rects:
+                cv2.rectangle(img, (cx - rw // 2, cy - rh // 2), (cx + rw // 2, cy + rh // 2), bgr, -1)
+            ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            self.assertTrue(ok)
+            return enc.tobytes()
+
+        class _StaticHoverCell:
+            def __init__(self, live_jpg: bytes) -> None:
+                self.live_jpg = live_jpg
+
+            def state(self):
+                return {"position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": list(tcp_hover), "moving": False, "mode": "ready"}
+
+            def image(self, _cam: str):
+                return self.live_jpg
+
+        BLUE = (210, 60, 20)
+        BLACK = (14, 14, 16)
+
+        def _make_runner(live_jpg: bytes) -> FallbackPolicyRunner:
+            return FallbackPolicyRunner(
+                cell=_StaticHoverCell(live_jpg),
+                calib=pinhole_calib,
+                floor=floor_cfg,
+                gripper_calib=GripperCalibration(source="gripper.json"),
+                dry_run_motions=True,
+                settle_s=0.0,
+            )
+
+        # 1. Two same-colour neighbouring blocks:
+        #    Block A (smaller 40x40, near centre u=310 -> x=-0.205) + Block B (larger 60x60, neighbour u=420 -> x=-0.150)
+        #    Must grasp inspected Block A (-0.205), NOT larger neighbour Block B (-0.150)!
+        two_blue_jpg = _make_jpg([(310, 240, 40, 40, BLUE), (420, 240, 60, 60, BLUE)])
+        r_two = _make_runner(two_blue_jpg)
+        hit_two = r_two._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=two_blue_jpg)
+        self.assertIsNotNone(hit_two, r_two._last_hover_acquire_error)
+        self.assertAlmostEqual(float(hit_two[0]), -0.205, delta=0.004)
+        self.assertAlmostEqual(float(hit_two[1]), 0.600, delta=0.004)
+
+        # 2. Same two-block scene WITH forgis.defect.find_block active, where find_block inspected Block A at u=260
+        #    (x=-0.230, 30 mm from centre, yaw=30 deg) while a CLOSER AND LARGER neighbour Block B sits at u=350
+        #    (x=-0.185, only 15 mm from centre, 60x60): must lock onto Block A (-0.230, angle=30 deg), NEVER swap to B!
+        closer_nbr_jpg = _make_jpg([(260, 240, 40, 40, BLUE), (350, 240, 60, 60, BLUE)])
+        crop_x0 = (640 - int(640 * 0.65)) // 2  # 112
+        crop_y0 = (480 - int(480 * 0.65)) // 2  # 84
+        fake_cnt = np.array([[[260 - crop_x0 - 20, 240 - crop_y0 - 20]], [[260 - crop_x0 + 20, 240 - crop_y0 - 20]],
+                             [[260 - crop_x0 + 20, 240 - crop_y0 + 20]], [[260 - crop_x0 - 20, 240 - crop_y0 + 20]]], dtype=np.int32)
+        fake_blk = types.SimpleNamespace(
+            color="blue",
+            color_conf=0.98,
+            contour=fake_cnt,
+            mask=np.zeros((312, 416), dtype=np.uint8),
+            center=(float(260 - crop_x0), float(240 - crop_y0)),
+            rect=((float(260 - crop_x0), float(240 - crop_y0)), (44.0, 38.0), 30.0),
+        )
+        fake_defect_mod = types.ModuleType("forgis.defect")
+        fake_defect_mod.find_block = lambda _crop: fake_blk  # type: ignore[attr-defined]
+        import forgis as _forgis_pkg
+
+        with mock.patch.dict(sys.modules, {"forgis.defect": fake_defect_mod}):
+            had_attr = hasattr(_forgis_pkg, "defect")
+            old_attr = getattr(_forgis_pkg, "defect", None)
+            _forgis_pkg.defect = fake_defect_mod  # type: ignore[attr-defined]
+            try:
+                r_def = _make_runner(closer_nbr_jpg)
+                hit_def = r_def._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=closer_nbr_jpg)
+                self.assertIsNotNone(hit_def, r_def._last_hover_acquire_error)
+                self.assertAlmostEqual(float(hit_def[0]), -0.230, delta=0.004)
+                self.assertIsNotNone(r_def._target_candidate)
+                self.assertAlmostEqual(r_def._target_candidate.angle_deg, 30.0, places=3)
+            finally:
+                if had_attr:
+                    _forgis_pkg.defect = old_attr  # type: ignore[attr-defined]
+                elif hasattr(_forgis_pkg, "defect"):
+                    delattr(_forgis_pkg, "defect")
+
+        # 3. Refuses off-centre inspected block (> 48 mm / ~1 block width: +104 px = +52 mm > 48 mm)
+        off_center_jpg = _make_jpg([(424, 240, 40, 40, BLUE)])
+        r_off = _make_runner(off_center_jpg)
+        self.assertIsNone(r_off._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=off_center_jpg))
+        self.assertIn("off-centre", r_off._last_hover_acquire_error)
+
+        # 4. Refuses colour mismatch (verdict expected black, inspect_jpeg has blue)
+        centred_blue_jpg = _make_jpg([(320, 240, 44, 44, BLUE)])
+        r_col = _make_runner(centred_blue_jpg)
+        self.assertIsNone(r_col._acquire_hover_target(threading.Event(), expected_color="black", inspect_jpeg=centred_blue_jpg))
+        self.assertIn("colour mismatch", r_col._last_hover_acquire_error)
+
+        # 5. Refuses drifted live hover frame (> 25 mm: live block shifted +64 px = +32 mm)
+        drifted_live_jpg = _make_jpg([(384, 240, 44, 44, BLUE)])
+        r_drift = _make_runner(drifted_live_jpg)
+        self.assertIsNone(r_drift._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=centred_blue_jpg))
+        self.assertIn("drifted", r_drift._last_hover_acquire_error)
+
+        # 6. Refuses ambiguous live hover frame (2 distinct blue blobs both within 25 mm of inspected centroid)
+        ambig_live_jpg = _make_jpg([(290, 240, 24, 30, BLUE), (350, 240, 24, 30, BLUE)])
+        r_amb = _make_runner(ambig_live_jpg)
+        self.assertIsNone(r_amb._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=centred_blue_jpg))
+        self.assertIn("ambiguous", r_amb._last_hover_acquire_error)
+
+        # 7. Refuses live colour swap (black block appeared right on top of inspected blue position)
+        swapped_black_jpg = _make_jpg([(320, 240, 44, 44, BLACK)])
+        r_swap = _make_runner(swapped_black_jpg)
+        self.assertIsNone(r_swap._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=centred_blue_jpg))
+
+        # 8. End-to-end KittingOrchestrator (learned Stage 1 + scripted Stage 2) forwards exact inspect_jpeg to run_stage2
+        received_jpegs: list[bytes | None] = []
+        fb_e2e = _make_runner(two_blue_jpg)
+        orig_s2 = fb_e2e.run_stage2
+
+        def _spy_s2(prompt, decision, stop_event, expected_color=None, inspect_jpeg=None):
+            received_jpegs.append(inspect_jpeg)
+            return orig_s2(prompt, decision, stop_event, expected_color=expected_color, inspect_jpeg=inspect_jpeg)
+
+        fb_e2e.run_stage2 = _spy_s2  # type: ignore[method-assign]
+
+        class _LearnedStage1Stub(DryRunPolicyRunner):
+            def run_stage1(self, prompt, stop_event, **_kw):
+                return StageResult(ok=True, reason="learned hover")
+
+            def hold_and_inspect(self, stop_event, inspect_fn):
+                return inspect_fn(two_blue_jpg), two_blue_jpg
+
+        class _BlueGoodInspector:
+            def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", True, 0.96, "", "mock", 0.0, face="open", outline_ok=True)
+
+        orch_e2e = KittingOrchestrator(
+            runner=_LearnedStage1Stub(step_delay_s=0.0),
+            fallback_runner=fb_e2e,
+            inspector=_BlueGoodInspector(),
+            instruction="2 blue, 2 black, 1 beige",
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_e2e.start()
+        orch_e2e.wait(timeout=5.0)
+        self.assertEqual(len(received_jpegs), 1)
+        self.assertEqual(received_jpegs[0], two_blue_jpg)
+        # Verify planned dry-run grasp motion aimed at Block A (-0.205), NOT larger neighbour Block B (-0.150)
+        self.assertTrue(any("-0.205" in m or "-0.204" in m or "-0.206" in m for m in fb_e2e._planned_motions), fb_e2e._planned_motions)
+        self.assertFalse(any("-0.150" in m for m in fb_e2e._planned_motions), fb_e2e._planned_motions)
+
+        # 9. Single block where detect_blocks and forgis.defect.find_block centroids differ by ~16 mm (e.g. thin-walled
+        #    beige open face under 5-8 px jitter) MUST NOT trigger false ambiguity or false drift!
+        def _fake_blk_at(u_full: float, v_full: float, color: str = "blue"):
+            cx_c, cy_c = u_full - crop_x0, v_full - crop_y0
+            cnt = np.array(
+                [[[int(cx_c - 20), int(cy_c - 20)]], [[int(cx_c + 20), int(cy_c - 20)]],
+                 [[int(cx_c + 20), int(cy_c + 20)]], [[int(cx_c - 20), int(cy_c + 20)]]],
+                dtype=np.int32,
+            )
+            return types.SimpleNamespace(
+                color=color, color_conf=0.97, contour=cnt, mask=np.zeros((312, 416), dtype=np.uint8),
+                center=(float(cx_c), float(cy_c)), rect=((float(cx_c), float(cy_c)), (40.0, 40.0), 0.0),
+            )
+
+        # Case 9a: find_block sees live block at +4 mm (u=328), detect_blocks sees single blob at +20 mm (u=360) -> 16 mm apart
+        #          Must NOT merge into 2 blobs and falsely refuse as "ambiguous"!
+        call_idx_9a = [0]
+        live_9a_jpg = _make_jpg([(360, 240, 40, 40, BLUE)])
+
+        def _find_9a(_crop):
+            call_idx_9a[0] += 1
+            return _fake_blk_at(320.0, 240.0) if call_idx_9a[0] == 1 else _fake_blk_at(328.0, 240.0)
+
+        # Case 9b: find_block sees live block at +16 mm (u=352 <= 25 mm), detect_blocks sees single blob at +26 mm (u=372 > 25 mm)
+        #          Must confirm via find_block and NOT falsely refuse as "drifted 26 mm"!
+        call_idx_9b = [0]
+        live_9b_jpg = _make_jpg([(372, 240, 40, 40, BLUE)])
+
+        def _find_9b(_crop):
+            call_idx_9b[0] += 1
+            return _fake_blk_at(320.0, 240.0) if call_idx_9b[0] == 1 else _fake_blk_at(352.0, 240.0)
+
+        for label, live_jpg_9, find_fn_9 in [
+            ("16mm_offset_no_false_ambiguity", live_9a_jpg, _find_9a),
+            ("16mm_vs_26mm_no_false_drift", live_9b_jpg, _find_9b),
+        ]:
+            mod_9 = types.ModuleType("forgis.defect")
+            mod_9.find_block = find_fn_9  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"forgis.defect": mod_9}):
+                had_attr = hasattr(_forgis_pkg, "defect")
+                old_attr = getattr(_forgis_pkg, "defect", None)
+                _forgis_pkg.defect = mod_9  # type: ignore[attr-defined]
+                try:
+                    r_9 = _make_runner(live_jpg_9)
+                    hit_9 = r_9._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=centred_blue_jpg)
+                    self.assertIsNotNone(hit_9, f"{label} failed: {r_9._last_hover_acquire_error}")
+                    self.assertAlmostEqual(float(hit_9[0]), -0.200, delta=0.004)
+                finally:
+                    if had_attr:
+                        _forgis_pkg.defect = old_attr  # type: ignore[attr-defined]
+                    elif hasattr(_forgis_pkg, "defect"):
+                        delattr(_forgis_pkg, "defect")
+
+        # 10a. Merged-footprint guard in hover lock: blob > 75x58 mm (164x90 px @ 0.5 mm/px -> 82x45 mm, aspect 1.82 <= 2.2) refused fail-closed!
+        merged_jpg = _make_jpg([(320, 240, 164, 90, BLUE)])
+        r_merged = _make_runner(merged_jpg)
+        self.assertIsNone(r_merged._acquire_hover_target(threading.Event(), expected_color="blue", inspect_jpeg=merged_jpg))
+        self.assertIn("merged target", r_merged._last_hover_acquire_error)
+
+        # 10b. Rim-flip path ALSO forwards exact inspect_jpeg (on_staging=False) and locks onto inspected Block A!
+        flip_jpegs: list[bytes | None] = []
+        fb_flip = _make_runner(two_blue_jpg)
+        orig_flip_s2 = fb_flip.run_stage2
+
+        def _spy_flip_s2(prompt, decision, stop_event, expected_color=None, from_staging=False, inspect_jpeg=None):
+            flip_jpegs.append(inspect_jpeg)
+            return orig_flip_s2(
+                prompt,
+                decision,
+                stop_event,
+                expected_color=expected_color,
+                from_staging=from_staging,
+                inspect_jpeg=inspect_jpeg,
+            )
+
+        fb_flip.run_stage2 = _spy_flip_s2  # type: ignore[method-assign]
+
+        class _ClosedBlueInspector:
+            def inspect(self, _jpeg: bytes) -> InspectionVerdict:
+                return InspectionVerdict("blue", True, 0.96, "", "mock", 0.0, face="closed", outline_ok=True)
+
+        orch_flip = KittingOrchestrator(
+            runner=_LearnedStage1Stub(step_delay_s=0.0),
+            fallback_runner=fb_flip,
+            inspector=_ClosedBlueInspector(),
+            instruction="2 blue, 2 black, 1 beige",
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            flip_mode="rim",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_flip.start()
+        orch_flip.wait(timeout=5.0)
+        self.assertEqual(flip_jpegs, [two_blue_jpg])
+        self.assertTrue(
+            any("-0.205" in m or "-0.204" in m or "-0.206" in m for m in fb_flip._planned_motions),
+            fb_flip._planned_motions,
+        )
+        self.assertFalse(any("-0.150" in m for m in fb_flip._planned_motions), fb_flip._planned_motions)
+
+        # 10c. _run_stage2_with_fallback uses inspect.signature and NEVER swallows an internal TypeError in run_stage2!
+        buggy_s2_calls = 0
+
+        class _BuggyStage2Runner(DryRunPolicyRunner):
+            def run_stage2(self, prompt, decision, stop_event, expected_color=None, from_staging=False, inspect_jpeg=None):
+                nonlocal buggy_s2_calls
+                buggy_s2_calls += 1
+                raise TypeError("internal bug inside run_stage2")
+
+        orch_bug_s2 = KittingOrchestrator(
+            runner=_LearnedStage1Stub(step_delay_s=0.0),
+            fallback_runner=_BuggyStage2Runner(step_delay_s=0.0),
+            inspector=_BlueGoodInspector(),
+            instruction="5 blue",
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            max_cycles=1,
+            inspect_log_dir=None,
+        )
+        orch_bug_s2.start()
+        orch_bug_s2.wait(timeout=5.0)
+        self.assertEqual(buggy_s2_calls, 1, "must NOT catch internal TypeError and retry run_stage2")
+        self.assertEqual(orch_bug_s2.snapshot()["stage"], Stage.ERROR.value)
+
 
 class TestFlipEveryBlockAndTiltRelease(unittest.TestCase):
     """Tests for PLAN.md §5.3 (PR #27): flip-every-block gate, two-face orchestrator loop,

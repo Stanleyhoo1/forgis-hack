@@ -1440,6 +1440,7 @@ class LiveCellPolicyRunner:
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
         """Capture full-res cam2 (retrying transient RPC drops, #221 #6) and inspect asynchronously while holding."""
+        t0 = time.monotonic()
         frame = b""
         for attempt in range(3):
             if stop_event.is_set():
@@ -1453,15 +1454,41 @@ class LiveCellPolicyRunner:
                 break
             if attempt + 1 < 3:
                 time.sleep(0.05)
+        if stop_event.is_set():
+            self._safe_servo_stop()
+            return (
+                InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
+                frame or None,
+            )
         if not frame:
             return (
                 InspectionVerdict(
                     color=None,
                     intact=False,
                     confidence=0.0,
-                    defect_reason="cam2_unavailable: failed to capture cam2 frame after retries",
+                    defect_reason="cam2_unavailable: empty cam2 frame (failed after retries)",
                     source="cam2_unavailable",
-                    latency_s=0.0,
+                    latency_s=round(time.monotonic() - t0, 3),
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
+        try:
+            import cv2
+
+            decoded = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except Exception:
+            decoded = None
+        if decoded is None or decoded.size == 0:
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason="corrupt/unreadable cam2 frame (fail-closed)",
+                    source="camera",
+                    latency_s=round(time.monotonic() - t0, 3),
                     face="unknown",
                     outline_ok=False,
                 ),
@@ -1488,10 +1515,25 @@ class LiveCellPolicyRunner:
                 if stop_event.is_set():
                     self._safe_servo_stop()
                     return (
-                        InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0),
+                        InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
                         frame,
                     )
-                return fut.result(), frame
+                try:
+                    return fut.result(), frame
+                except Exception as exc:
+                    return (
+                        InspectionVerdict(
+                            color=None,
+                            intact=False,
+                            confidence=0.0,
+                            defect_reason=f"inspector error (fail-closed): {type(exc).__name__}: {exc}",
+                            source="inspector-error",
+                            latency_s=round(time.monotonic() - t0, 3),
+                            face="unknown",
+                            outline_ok=False,
+                        ),
+                        frame,
+                    )
         finally:
             self._servoing = False
 
@@ -2130,6 +2172,7 @@ class KittingOrchestrator:
         cycle: int,
         expected_color: str | None = None,
         from_staging: bool = False,
+        inspect_jpeg: bytes | None = None,
     ) -> StageResult:
         # FLIP and staging-pad re-picks are always scripted (PLAN.md §2.1 & §5.3).
         use_learned = self.stage2_mode == "learned" and decision != RouteDecision.FLIP and not from_staging
@@ -2141,15 +2184,23 @@ class KittingOrchestrator:
                 safe_stop()
         stage_enum = Stage.FLIPPING if decision == RouteDecision.FLIP else Stage.STAGE2_PLACE
         self._set_state(stage_enum, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
+        import inspect as _inspect
+
+        optional_kwargs: dict[str, Any] = {
+            "expected_color": expected_color,
+            "from_staging": from_staging,
+            "inspect_jpeg": inspect_jpeg,
+        }
+        call_kwargs: dict[str, Any] = {}
         try:
-            res = primary.run_stage2(
-                prompt, decision, self._stop_event, expected_color=expected_color, from_staging=from_staging
-            )  # type: ignore[call-arg]
-        except TypeError:
-            try:
-                res = primary.run_stage2(prompt, decision, self._stop_event, expected_color=expected_color)  # type: ignore[call-arg]
-            except TypeError:
-                res = primary.run_stage2(prompt, decision, self._stop_event)
+            _params = _inspect.signature(primary.run_stage2).parameters
+            has_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values())
+            for k, v in optional_kwargs.items():
+                if has_var_kw or (k in _params and _params[k].kind != _inspect.Parameter.POSITIONAL_ONLY):
+                    call_kwargs[k] = v
+        except (TypeError, ValueError):
+            call_kwargs = {}
+        res = primary.run_stage2(prompt, decision, self._stop_event, **call_kwargs)  # type: ignore[call-arg]
         if res.ok or self._stop_event.is_set() or self._estop_latched.is_set():
             return res
         if res.error_kind == "gripper_fault":
@@ -2523,6 +2574,7 @@ class KittingOrchestrator:
                         cycle,
                         expected_color=verdict.normalized_color(),
                         from_staging=on_staging,
+                        inspect_jpeg=None if on_staging else (b"" if inspect_jpeg is None else inspect_jpeg),
                     )
                     if not s2_flip.ok:
                         if self._stop_event.is_set() or self._estop_latched.is_set():
@@ -2735,6 +2787,7 @@ class KittingOrchestrator:
                     cycle,
                     expected_color=verdict.normalized_color(),
                     from_staging=on_staging,
+                    inspect_jpeg=None if on_staging else (b"" if inspect_jpeg is None else inspect_jpeg),
                 )
                 if not s2.ok or s2.error_kind == "block_stuck_on_tip":
                     if self._stop_event.is_set() or self._estop_latched.is_set():

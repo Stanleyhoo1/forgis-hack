@@ -2072,6 +2072,117 @@ def detect_blocks(
     return detections
 
 
+def _normalize_block_color(color: str | None) -> str | None:
+    """Normalize a block colour label (e.g. 'grey'/'gray' -> 'beige') via InspectionVerdict."""
+    if not color:
+        return None
+    return InspectionVerdict(color=str(color), intact=False, confidence=0.0).normalized_color()
+
+
+def _detect_inspected_block_in_bgr(
+    bgr: np.ndarray,
+    *,
+    crop_frac: float = 0.65,
+    calib: FisheyeCalibration | None = None,
+) -> tuple[BlockDetection | None, bool]:
+    """Run the inspector's own block detector (`forgis.defect.find_block`) on the central crop of `bgr`.
+
+    Uses the exact same `repair_torn_rows` + central `crop_frac` crop (0.65) as `CompositeInspector` and maps the
+    detected centroid/bbox back to full-frame pixel coordinates so Stage 2 grasps the exact block that was inspected.
+    Falls back gracefully to `detect_blocks` on the same central crop when `forgis.defect` is not importable.
+    Returns `(detection_or_none, used_forgis_defect)`.
+    """
+    if bgr is None or bgr.size == 0:
+        return None, False
+    bgr_clean, _ = repair_torn_rows(bgr)
+    h, w = bgr_clean.shape[:2]
+    frac = float(crop_frac)
+    if 0.1 <= frac < 1.0:
+        cw, ch = max(1, int(w * frac)), max(1, int(h * frac))
+        x0, y0 = (w - cw) // 2, (h - ch) // 2
+    else:
+        cw, ch, x0, y0 = w, h, 0, 0
+    crop = bgr_clean[y0 : y0 + ch, x0 : x0 + cw]
+
+    find_block_fn = None
+    try:
+        import forgis.defect as _defect_mod  # type: ignore[import-not-found]
+
+        cand_fn = getattr(_defect_mod, "find_block", None)
+        if callable(cand_fn):
+            find_block_fn = cand_fn
+    except ImportError:
+        find_block_fn = None
+
+    if find_block_fn is not None:
+        try:
+            blk = find_block_fn(crop)
+        except Exception:
+            return None, True
+        if blk is None:
+            return None, True
+        try:
+            cx_c, cy_c = blk.center
+            u_full = float(cx_c) + float(x0)
+            v_full = float(cy_c) + float(y0)
+        except Exception:
+            return None, True
+        if not (math.isfinite(u_full) and math.isfinite(v_full)):
+            return None, True
+        if calib is not None and not calib.within_valid_radius(u_full, v_full, w, h):
+            return None, True
+        rect = getattr(blk, "rect", None)
+        corners_full: tuple[tuple[float, float], ...] = ()
+        if rect is not None and len(rect) == 3:
+            (_, _), (rw, rh), angle = rect
+            rw_f, rh_f, ang_f = float(rw), float(rh), float(angle)
+            angle_deg = float(ang_f if rw_f >= rh_f else ang_f + 90.0)
+            try:
+                raw_corners = cv2.boxPoints(rect)
+                corners_full = tuple((float(pt[0] + x0), float(pt[1] + y0)) for pt in raw_corners)
+            except Exception:
+                corners_full = ()
+        else:
+            rw_f, rh_f, angle_deg = 0.0, 0.0, 0.0
+        cnt = getattr(blk, "contour", None)
+        if cnt is not None and len(cnt) > 0:
+            area_px = float(cv2.contourArea(cnt))
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            bbox = (int(bx + x0), int(by + y0), int(bw), int(bh))
+        else:
+            area_px = float(max(0.0, rw_f * rh_f))
+            bbox = (
+                int(round(u_full - rw_f / 2.0)),
+                int(round(v_full - rh_f / 2.0)),
+                int(round(rw_f)),
+                int(round(rh_f)),
+            )
+        norm_color = _normalize_block_color(getattr(blk, "color", None))
+        if norm_color is None:
+            return None, True
+        return (
+            BlockDetection(
+                color=norm_color,
+                u=u_full,
+                v=v_full,
+                area_px=area_px,
+                angle_deg=angle_deg,
+                bbox=bbox,
+                box_corners_px=corners_full,
+            ),
+            True,
+        )
+
+    # Graceful fallback when forgis.defect is unavailable: detect_blocks on the same central crop (y capped <= 0.68
+    # to keep bottom Robotiq 2F-140 fingers excluded), picking the blob nearest optical centre within 0.35 * min(cw, ch).
+    crop_roi = (x0 / float(w), y0 / float(h), (x0 + cw) / float(w), min(0.68, (y0 + ch) / float(h)))
+    dets = detect_blocks(bgr_clean, roi=crop_roi, calib=calib)
+    max_dist_px = 0.35 * min(cw, ch)
+    near = [d for d in dets if math.hypot(d.u - w / 2.0, d.v - h / 2.0) <= max_dist_px]
+    near.sort(key=lambda d: math.hypot(d.u - w / 2.0, d.v - h / 2.0))
+    return (near[0] if near else None), False
+
+
 @dataclass(frozen=True)
 class GraspPlan:
     """Block-aligned flat-grasp plan (short or long axis, up to ±30 deg yaw relaxation with widened pre-open)."""
@@ -3073,6 +3184,7 @@ class FallbackPolicyRunner:
         self._target_short_yaw_rad: float | None = None
         self._kit_drop_count: int = 0
         self._reject_drop_count: int = 0
+        self._last_hover_acquire_error: str = ""
         self._last_grasp_hit_xy: tuple[float, float] | None = None
         self._last_grasp_tcp_z_m: float | None = None
         self._last_grasp_floor_z_m: float | None = None
@@ -3142,6 +3254,7 @@ class FallbackPolicyRunner:
         self._staging_target_xyz = None
         self._target_candidate = None
         self._target_short_yaw_rad = None
+        self._last_hover_acquire_error = ""
 
     def reset_drop_counts(self) -> None:
         self._kit_drop_count = 0
@@ -5949,6 +6062,8 @@ class FallbackPolicyRunner:
                 if attempt + 1 < n_tries:
                     time.sleep(0.05)
                 continue
+            if not raw:
+                continue
             bgr = _decode_jpeg_safe(raw)
             if bgr is None:
                 continue
@@ -7326,9 +7441,33 @@ class FallbackPolicyRunner:
     def hold_and_inspect(
         self, stop_event: threading.Event, inspect_fn: Callable[[bytes], InspectionVerdict]
     ) -> tuple[InspectionVerdict, bytes | None]:
-        bgr, raw, _ = self.capture_settled_cam2(stop_event, retries=3)
+        t0 = time.monotonic()
+        try:
+            bgr, raw, _ = self.capture_settled_cam2(stop_event, retries=3)
+        except Exception as exc:
+            if stop_event.is_set():
+                return (
+                    InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
+                    None,
+                )
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason=f"cam2_unavailable: empty/unreadable cam2 frame (fail-closed): {type(exc).__name__}",
+                    source="cam2_unavailable",
+                    latency_s=round(time.monotonic() - t0, 3),
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
         if stop_event.is_set():
-            return InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0), raw
+            return (
+                InspectionVerdict(None, False, 0.0, "stopped during inspection", "aborted", 0.0, face="unknown"),
+                raw or None,
+            )
         if bgr is None and self.cell is not None:
             # #221 #6: Transient cam2 RPC failure during hold_and_inspect -> recoverable cam2_unavailable
             # (orchestrator skips & re-surveys instead of throwing an uninspected good block into REJECT!).
@@ -7337,43 +7476,286 @@ class FallbackPolicyRunner:
                     color=None,
                     intact=False,
                     confidence=0.0,
-                    defect_reason="cam2_unavailable: failed to capture cam2 frame after retries",
+                    defect_reason="cam2_unavailable: empty cam2 frame (failed after retries)",
                     source="cam2_unavailable",
-                    latency_s=0.0,
+                    latency_s=round(time.monotonic() - t0, 3),
                     face="unknown",
                     outline_ok=False,
                 ),
                 None,
             )
         if bgr is not None:
-            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            if ok:
-                raw = enc.tobytes()
-        return inspect_fn(raw), raw
+            try:
+                ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                if ok:
+                    raw = enc.tobytes()
+            except Exception:
+                pass
+        if not raw:
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason="empty cam2 frame (fail-closed)",
+                    source="camera",
+                    latency_s=round(time.monotonic() - t0, 3),
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                None,
+            )
+        try:
+            return inspect_fn(raw), raw
+        except Exception as exc:
+            return (
+                InspectionVerdict(
+                    color=None,
+                    intact=False,
+                    confidence=0.0,
+                    defect_reason=f"inspector error (fail-closed): {type(exc).__name__}: {exc}",
+                    source="inspector-error",
+                    latency_s=round(time.monotonic() - t0, 3),
+                    face="unknown",
+                    outline_ok=False,
+                ),
+                raw,
+            )
 
     def _acquire_hover_target(
         self,
         stop_event: threading.Event,
         expected_color: str | None = None,
         max_offset_m: float = HOVER_VERDICT_MAX_CENTER_OFFSET_M,
+        inspect_jpeg: bytes | None = None,
+        max_inspect_center_offset_m: float = 0.048,
+        max_live_agree_m: float = 0.025,
+        inspect_crop_frac: float = 0.65,
     ) -> np.ndarray | None:
         """Acquire a fresh target inside source_bin directly under the current hover pose (used after learned Stage 1).
 
-        #221 #5: Enforces `max_offset_m` (default 15 mm) from the hover/inspected centre so Stage 2 NEVER grabs an
-        uninspected neighbour B on excluded/drifted block A's verdict; sets `_last_hover_acquire_error_kind =
-        "hover_target_mismatch"` so the orchestrator cleanly lifts and re-inspects instead of misrouting!
+        When `inspect_jpeg` (the exact close-up scored by the inspector) is supplied, runs the inspector's own
+        `forgis.defect.find_block` detector (falling back to `detect_blocks` if unavailable) on that exact image,
+        verifies colour match, optical-centre proximity (<= `max_inspect_center_offset_m`, ~1 block width), source_bin
+        + wall clearance, and live hover frame agreement (<= `max_live_agree_m`, refusing drift or neighbour swap).
+        Without `inspect_jpeg`, enforces `max_offset_m` (default 15 mm, #221 #5) from hover centre and sets
+        `_last_hover_acquire_error_kind = "hover_target_mismatch"` so Stage 2 NEVER grabs an uninspected neighbour B.
         """
         self._last_hover_acquire_error = ""
         self._last_hover_acquire_error_kind = ""
         if self.cell is None:
+            self._last_hover_acquire_error = "no cell connected for hover target acquisition"
             return None
+
+        norm_expected = _normalize_block_color(expected_color) if expected_color else None
+
+        if inspect_jpeg is not None:
+            if not inspect_jpeg:
+                self._last_hover_acquire_error = "empty inspect_jpeg passed to hover target lock (fail-closed)"
+                return None
+            try:
+                bgr_insp = cv2.imdecode(np.frombuffer(inspect_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            except Exception as exc:
+                self._last_hover_acquire_error = f"corrupt inspect_jpeg ({type(exc).__name__}); refusing hover grasp"
+                return None
+            if bgr_insp is None or bgr_insp.size == 0:
+                self._last_hover_acquire_error = "unreadable inspect_jpeg; refusing hover grasp"
+                return None
+
+            inspected_det, used_defect = _detect_inspected_block_in_bgr(
+                bgr_insp, crop_frac=inspect_crop_frac, calib=self.calib
+            )
+            if inspected_det is None:
+                self._last_hover_acquire_error = "no block detected in inspected cam2 close-up (fail-closed)"
+                return None
+            if norm_expected is not None and inspected_det.color != norm_expected:
+                self._last_hover_acquire_error = (
+                    f"inspected block colour mismatch: detector saw {inspected_det.color!r}, "
+                    f"verdict expected {norm_expected!r}"
+                )
+                return None
+
+            bgr_live, _, st_live = self.capture_settled_cam2(stop_event)
+            if bgr_live is None or "tcp_pose" not in st_live:
+                self._last_hover_acquire_error = "failed to capture live hover cam2 frame/pose for cross-check"
+                return None
+
+            insp_h, insp_w = bgr_insp.shape[:2]
+            proj_insp = self.calib.pixel_to_plane_base(
+                inspected_det.u,
+                inspected_det.v,
+                insp_w,
+                insp_h,
+                st_live["tcp_pose"],
+                floor=self.floor,
+                z_offset_m=self.h_c_m,
+            )
+            if proj_insp is None or not self.workspace.contains(proj_insp):
+                self._last_hover_acquire_error = "inspected block centroid projects outside workspace"
+                return None
+            if self.floor.source_bin is not None:
+                sb = self.floor.source_bin
+                if not (sb.x_min <= float(proj_insp[0]) <= sb.x_max and sb.y_min <= float(proj_insp[1]) <= sb.y_max):
+                    self._last_hover_acquire_error = (
+                        f"inspected block ({float(proj_insp[0]):.3f}, {float(proj_insp[1]):.3f}) outside source_bin"
+                    )
+                    return None
+
+            cam_center = self.calib.pixel_to_plane_base(
+                insp_w / 2.0,
+                insp_h / 2.0,
+                insp_w,
+                insp_h,
+                st_live["tcp_pose"],
+                floor=self.floor,
+                z_offset_m=self.h_c_m,
+            )
+            ref_xy = (
+                (float(cam_center[0]), float(cam_center[1]))
+                if cam_center is not None
+                else (float(st_live["tcp_pose"][0]), float(st_live["tcp_pose"][1]))
+            )
+            center_off = math.hypot(float(proj_insp[0]) - ref_xy[0], float(proj_insp[1]) - ref_xy[1])
+            if center_off > float(max_inspect_center_offset_m):
+                self._last_hover_acquire_error = (
+                    f"inspected block off-centre ({center_off * 1000:.1f} mm > "
+                    f"{float(max_inspect_center_offset_m) * 1000:.0f} mm from cam2 optical centre)"
+                )
+                return None
+
+            # Cross-check live hover frame: confirm inspected block is still present within max_live_agree_m
+            # without drift, ambiguity, or a neighbour colour swap.
+            live_h, live_w = bgr_live.shape[:2]
+            l_frac = float(inspect_crop_frac)
+            if 0.1 <= l_frac < 1.0:
+                lcw, lch = max(1, int(live_w * l_frac)), max(1, int(live_h * l_frac))
+                lx0, ly0 = (live_w - lcw) // 2, (live_h - lch) // 2
+                live_roi = (
+                    lx0 / float(live_w),
+                    ly0 / float(live_h),
+                    (lx0 + lcw) / float(live_w),
+                    min(0.68, (ly0 + lch) / float(live_h)),
+                )
+            else:
+                live_roi = (0.16, 0.08, 0.84, 0.68)
+            live_dets = detect_blocks(bgr_live, roi=live_roi, calib=self.calib)
+            same_projs: list[np.ndarray] = []
+            other_projs: list[tuple[str, np.ndarray]] = []
+            for ld in live_dets:
+                lp = self.calib.pixel_to_plane_base(
+                    ld.u, ld.v, live_w, live_h, st_live["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
+                )
+                if lp is None:
+                    continue
+                if ld.color == inspected_det.color:
+                    same_projs.append(lp)
+                else:
+                    other_projs.append((ld.color, lp))
+
+            agree_m = float(max_live_agree_m)
+            # Check multi-blob ambiguity strictly on detect_blocks's single-detector list (never merge two detectors,
+            # whose centroids on the same physical block can differ by >15 mm under thin-walled beige masks).
+            det_same_dists = [
+                (math.hypot(float(p[0]) - float(proj_insp[0]), float(p[1]) - float(proj_insp[1])), p)
+                for p in same_projs
+            ]
+            det_close_same = [(d, p) for d, p in det_same_dists if d <= agree_m]
+            if len(det_close_same) > 1:
+                self._last_hover_acquire_error = (
+                    f"live hover cross-check ambiguous: {len(det_close_same)} {inspected_det.color} blobs within "
+                    f"{agree_m * 1000:.0f} mm of inspected centroid"
+                )
+                return None
+
+            best_same_d: float | None = None
+            nearest_miss: float = min((d for d, _ in det_same_dists), default=float("inf"))
+            if used_defect:
+                live_def, _ = _detect_inspected_block_in_bgr(bgr_live, crop_frac=inspect_crop_frac, calib=self.calib)
+                if live_def is not None:
+                    lp_def = self.calib.pixel_to_plane_base(
+                        live_def.u,
+                        live_def.v,
+                        live_w,
+                        live_h,
+                        st_live["tcp_pose"],
+                        floor=self.floor,
+                        z_offset_m=self.h_c_m,
+                    )
+                    if lp_def is not None:
+                        d_def = math.hypot(float(lp_def[0]) - float(proj_insp[0]), float(lp_def[1]) - float(proj_insp[1]))
+                        if live_def.color != inspected_det.color:
+                            if d_def <= agree_m:
+                                self._last_hover_acquire_error = (
+                                    f"live hover colour swap at inspected position: {live_def.color!r} blob at "
+                                    f"{d_def * 1000:.1f} mm"
+                                )
+                                return None
+                        elif d_def <= agree_m:
+                            best_same_d = d_def
+                        else:
+                            nearest_miss = min(nearest_miss, d_def)
+            if best_same_d is None and det_close_same:
+                best_same_d = det_close_same[0][0]
+            if best_same_d is None:
+                detail = (
+                    f"nearest {inspected_det.color} block drifted {nearest_miss * 1000:.1f} mm (> {agree_m * 1000:.0f} mm)"
+                    if math.isfinite(nearest_miss)
+                    else f"no matching {inspected_det.color} block found in live hover frame"
+                )
+                self._last_hover_acquire_error = f"live hover cross-check failed: {detail}"
+                return None
+            for other_c, op in other_projs:
+                od = math.hypot(float(op[0]) - float(proj_insp[0]), float(op[1]) - float(proj_insp[1]))
+                if od <= agree_m and od < best_same_d:
+                    self._last_hover_acquire_error = (
+                        f"live hover colour swap at inspected position: {other_c!r} blob at {od * 1000:.1f} mm"
+                    )
+                    return None
+
+            axes_insp = self._block_axes_base_xy(inspected_det, insp_w, insp_h, st_live["tcp_pose"])
+            if axes_insp is not None and not axes_insp[3]:
+                self._last_hover_acquire_error = (
+                    f"inspected blob exceeds single-block 3D footprint "
+                    f"({axes_insp[1] * 1000:.1f}x{axes_insp[2] * 1000:.1f} mm); refusing merged target"
+                )
+                return None
+            insp_short_yaw = axes_insp[0] if axes_insp is not None else None
+
+            if not self.dry_run_motions:
+                w3_err = self.check_wrist3_cable_guard(st_live)
+                if w3_err:
+                    self._last_hover_acquire_error = w3_err
+                    return None
+            cur_w3_acq = (
+                float(st_live["position"][5])
+                if isinstance(st_live.get("position"), (list, tuple, np.ndarray)) and len(st_live["position"]) >= 6
+                else None
+            )
+            _, wall_ok, wall_reason = self.select_grasp_plan(
+                float(proj_insp[0]),
+                float(proj_insp[1]),
+                st_live["tcp_pose"][3:7],
+                z=None,
+                opening_mm=None,
+                color=inspected_det.color,
+                block_angle_deg=inspected_det.angle_deg,
+                block_short_yaw_rad=insp_short_yaw,
+                current_wrist3_rad=cur_w3_acq,
+            )
+            if not wall_ok:
+                self._last_hover_acquire_error = f"inspected block fails bin-wall clearance: {wall_reason}"
+                return None
+            self._target_candidate = inspected_det
+            self._target_short_yaw_rad = insp_short_yaw
+            return proj_insp
+
+        # Backward-compatible live-only acquisition when no inspect_jpeg was provided
         bgr_h, _, st_h = self.capture_settled_cam2(stop_event)
         if bgr_h is None or "tcp_pose" not in st_h:
             return None
-        norm_exp = _normalize_held_color(expected_color)
-        dets_h = detect_blocks(bgr_h, calib=self.calib, target_color=norm_exp)
-        if norm_exp:
-            dets_h = [d for d in dets_h if d.color == norm_exp]
+        dets_h = detect_blocks(bgr_h, calib=self.calib, target_color=norm_expected)
+        if norm_expected:
+            dets_h = [d for d in dets_h if d.color == norm_expected]
         if not dets_h:
             return None
         # Reference XY = where cam2 optical centre projects onto the bin floor
@@ -7436,7 +7818,7 @@ class FallbackPolicyRunner:
                 best_yaw = det_short_yaw
             elif dist > max_offset_m and dist < nearest_far_dist:
                 nearest_far_dist = dist
-        if best is not None:
+        if best is not None and best_det is not None:
             self._target_candidate = best_det
             self._target_short_yaw_rad = best_yaw
             return best
@@ -7669,6 +8051,7 @@ class FallbackPolicyRunner:
         verify_grasp: bool = True,
         prompt: str = "",
         should_stop: Callable[[], bool] | None = None,
+        inspect_jpeg: bytes | None = None,
     ) -> StageResult:
         """Grasp-only step with dual-axis (`short 46.5 mm -> long 60.0 mm`) + `<= 30 deg` widened-preopen wall-safe
         grasp planning, live-proven `w_block - 20 mm @ 40 N` squeeze, and gripper-masked wrist-`cam2` held verification.
@@ -7797,19 +8180,21 @@ class FallbackPolicyRunner:
             else:
                 hit = self._target_xyz
                 if hit is None:
-                    # Learned Stage 1 + Scripted Stage 2: acquire fresh target directly under hover
-                    hit = self._acquire_hover_target(stop_event, expected_color=expected_color)
+                    # Learned Stage 1 + Scripted Stage 2: lock onto the exact inspected block beneath hover (never swap!)
+                    hit = self._acquire_hover_target(
+                        stop_event, expected_color=expected_color, inspect_jpeg=inspect_jpeg
+                    )
                     acquired_fresh = True
                     if hit is None:
                         self.lift_straight_up(0.25, stop_event=stop_event)
                         err_kind = self._last_hover_acquire_error_kind or "no_target"
-                        err_msg = (
+                        reason = (
                             self._last_hover_acquire_error
                             or "no fresh target under hover inside source_bin for scripted stage 2"
                         )
                         return StageResult(
                             ok=False,
-                            reason=err_msg,
+                            reason=reason,
                             error_kind=err_kind,
                             elapsed_s=time.monotonic() - t0,
                         )
@@ -8351,6 +8736,7 @@ class FallbackPolicyRunner:
         expected_color: str | None = None,
         from_staging: bool = False,
         should_stop: Callable[[], bool] | None = None,
+        inspect_jpeg: bytes | None = None,
     ) -> StageResult:
         """Pre-open via width map, guarded descent, step-by-step grasp verification, lift above rim, place/flip."""
         t0 = time.monotonic()
@@ -8444,6 +8830,7 @@ class FallbackPolicyRunner:
                 verify_grasp=True,
                 prompt=prompt,
                 should_stop=should_stop,
+                inspect_jpeg=inspect_jpeg,
             )
             if not grasp_res.ok:
                 return grasp_res
