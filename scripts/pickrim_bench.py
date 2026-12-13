@@ -7,7 +7,8 @@ Order (Stanley: clear whatever we can first): looks open side up (silver busbar 
 closed; isolated before touching; a block found closed side up is skipped while other candidates remain and flipped
 last. A block touching another of its colour: KIT stands (a cut outline only looks worse); REJECT/unreadable -> set
 down on its own (same side up), inspected right there and finished in the same cycle.
---repeat 0: until the bin is empty (stops after 3 failed cycles in a row). --mode capture --label
+--repeat 0: until the bin is empty (stops after 3 failed cycles in a row). A Stop, E-stop, protective stop, lost
+cell, STILL STUCK or a block lost before its release ends the run with no further motion (restart it by hand). --mode capture --label
 blue_good_2_open: labelled inspector shots of one known block (4 hover positions) into data/inspector/live/.
 Other main mode: --mode pickrim = bin pick + RIM-LEDGE FLIP, fully unattended with --auto (worked live
 2026-12-13 00:36: held open side up, landed closed side up).
@@ -300,6 +301,59 @@ def pick_and_flip(cell, runner, stop, args, n: int) -> bool:
 RIM_X = 0.24  # middle of the near wall, away from the corners (inner floor x 0.127..0.357)
 
 
+class RunAborted(BaseException):
+    """A Stop (cell monitor / Ctrl-C), an E-stop, a protective stop or a lost connection: the whole run ends, with no
+    further motion; the operator restarts it. A BaseException like Ctrl-C's, so no `except RuntimeError` pick retry
+    and no `except Exception` in the runner can turn it into another try."""
+
+
+# in a move's CellError or the arm's mode: a stop of some kind, never a pick failure (a pose refusal has none of these)
+HALT_TOKENS = ("stop", "emergency", "estop", "e-stop", "protective", "safeguard", "fault", "violation")
+
+
+def _halt_like(text) -> bool:
+    t = str(text or "").lower()
+    return any(k in t for k in HALT_TOKENS)
+
+
+def retryable(cell, stop, e: BaseException) -> None:
+    """First thing in every pick-retry handler: raises RunAborted unless `e` is a genuine pick failure - no stop
+    requested, no earlier halt, no Stop / E-stop / protective stop / lost connection anywhere in its chain, and the arm
+    'ready' right now. Only then may the caller try again."""
+    from cell_api import CellError
+    from cell_api.client import NoAnswer
+    why = None
+    if stop is not None and stop.is_set():
+        why = "stop requested"
+    elif getattr(cell, "halted", None):
+        why = cell.halted
+    else:
+        x, seen = e, set()
+        while x is not None and id(x) not in seen and why is None:
+            seen.add(id(x))
+            if isinstance(x, NoAnswer):
+                why = f"no answer from the cell ({x})"
+            elif isinstance(x, CellError) and _halt_like(x):
+                why = f"the cell stopped ({x})"
+            x = x.__cause__ or x.__context__
+    if why is None:
+        mode = cell.state().get("mode")
+        if mode != "ready":
+            why = f"arm mode {mode!r} after: {e}"
+    if why is not None:
+        if hasattr(cell, "halt"):
+            cell.halt(why)
+        raise RunAborted(why) from e
+
+
+def end_run(cell, why: str):
+    """A block stuck on a tip, or one no longer held before its release: someone has to reach in, so the run ends here
+    like a stop (never the next cycle's moves while they do)."""
+    if hasattr(cell, "halt"):
+        cell.halt(why)
+    raise RunAborted(why)
+
+
 class ResilientCell:
     """The cell, riding out Wi-Fi drops and random timeouts for up to budget_s (cell_api: Unreachable = nothing sent;
     NoAnswer = sent, unanswered; a motion left unanswered gets a stop from the client first).
@@ -316,6 +370,46 @@ class ResilientCell:
 
     def __init__(self, cell, budget_s: float = 180.0):
         self._c, self._budget = cell, float(budget_s)
+        self.halted: str | None = None  # once set (a stop, E-stop, protective stop, lost cell): no motion at all
+
+    def halt(self, why: str) -> None:
+        if self.halted is None:
+            self.halted = str(why)
+            print(f"\n   !! HALT: {why}: no further motion this run (restart it once the cell is safe)", flush=True)
+
+    def _guard(self, name: str) -> None:
+        if self.halted is not None:
+            raise RunAborted(f"{name} not sent: the run halted earlier ({self.halted})")
+
+    def start_watch(self, every_s: float = 0.5) -> None:
+        """Polls the arm's mode in the background (cell_api: one socket per call, so it runs beside a move): an
+        E-stop or protective stop seen while nothing is moving still halts the run, even if the cell is reset before
+        the next move."""
+        def watch():
+            while self.halted is None:
+                try:
+                    mode = self._c.state().get("mode")
+                except Exception:  # noqa: BLE001 - the moves ride out / end on a lost connection themselves
+                    mode = None
+                if mode is not None and _halt_like(mode):
+                    self.halt(f"arm mode {mode!r}")
+                time.sleep(every_s)
+        threading.Thread(target=watch, name="cell-mode-watch", daemon=True).start()
+
+    def _halt_on(self, name: str, e: Exception) -> None:
+        """A CellError the cell gave for a motion: a stop of any kind (or the arm no longer 'ready') ends the run;
+        anything else (a pose refusal, say) goes back to the caller as before."""
+        why = f"{name}: {e}" if _halt_like(e) else None
+        if why is None:
+            try:
+                mode = self._c.state().get("mode")
+            except Exception as se:  # noqa: BLE001
+                mode = f"unknown ({se})"
+            if mode != "ready":
+                why = f"{name}: {e} (arm mode {mode!r})"
+        if why is not None:
+            self.halt(why)
+            raise RunAborted(why) from e
 
     def __getattr__(self, name):
         attr = getattr(self._c, name)
@@ -327,7 +421,11 @@ class ResilientCell:
             return lambda *a, **k: self._move(name, attr, a, k)
         if name in self.GRIPS:
             return lambda *a, **k: self._grip(name, attr, a, k)
-        return attr
+
+        def guarded(*a, **k):  # any other command (servo, freedrive, enable, ...): never after a halt
+            self._guard(name)
+            return attr(*a, **k)
+        return guarded
 
     def _state_when_back(self, why: str, t0: float) -> dict:
         from cell_api.client import NoAnswer
@@ -341,7 +439,8 @@ class ResilientCell:
             except NoAnswer as e:
                 waited = time.monotonic() - t0
                 if waited > self._budget:
-                    raise NoAnswer(f"no connection to the cell for {waited:.0f} s ({e})") from None
+                    self.halt(f"no connection to the cell for {waited:.0f} s")
+                    raise RunAborted(f"no connection to the cell for {waited:.0f} s ({e})") from None
                 if waited - last >= 10.0:
                     print(f"   .. still no answer ({waited:.0f} s)", flush=True)
                     last = waited
@@ -355,11 +454,21 @@ class ResilientCell:
                 return fn(*a, **k)
             except NoAnswer as e:
                 if time.monotonic() - t0 > self._budget:
-                    raise
+                    self.halt(f"{name}: no answer from the cell")
+                    raise RunAborted(f"{name}: no answer from the cell ({e})") from e
                 self._state_when_back(f"{name}: {e}", t0)
 
     def _grip(self, name, fn, a, k):
-        return self._retry(name, fn, a, k)  # absolute targets: sending again is the same command
+        from cell_api import CellError
+        from cell_api.client import NoAnswer
+        self._guard(name)
+        try:
+            return self._retry(name, fn, a, k)  # absolute targets: sending again is the same command
+        except NoAnswer:
+            raise
+        except CellError as e:
+            self._halt_on(name, e)
+            raise
 
     @staticmethod
     def _reached(name: str, target, st: dict) -> bool:
@@ -374,32 +483,41 @@ class ResilientCell:
         return dpos < 0.002 and 2.0 * math.acos(min(1.0, dot)) < math.radians(1.0)
 
     def _move(self, name, fn, a, k):
+        from cell_api import CellError
         from cell_api.client import NoAnswer, Unreachable
         target = list(a[0]) if a else list(k.get("pose") or k.get("joints"))
         t0 = time.monotonic()
         while True:
+            self._guard(name)
             try:
                 return fn(*a, **k)
             except Unreachable as e:  # nothing sent: send it again once the cell answers
                 if time.monotonic() - t0 > self._budget:
-                    raise
+                    self.halt(f"{name}: cell unreachable")
+                    raise RunAborted(f"{name}: cell unreachable ({e})") from e
                 self._state_when_back(f"{name} not sent: {e}", t0)
             except NoAnswer as e:  # sent but unanswered: the client stopped the arm (or tried to)
                 if time.monotonic() - t0 > self._budget:
-                    raise
+                    self.halt(f"{name}: no answer from the cell")
+                    raise RunAborted(f"{name}: no answer from the cell ({e})") from e
                 st = self._state_when_back(f"{name} unanswered: {e}", t0)
                 t1 = time.monotonic()
                 while st.get("moving") is True and time.monotonic() - t1 < 30.0:
                     time.sleep(0.5)
                     st = self._retry("state", self._c.state, (), {})
                 if st.get("moving") is True:
-                    raise RuntimeError(f"{name}: the arm is still moving 30 s after reconnecting: not resuming")
+                    self.halt(f"{name}: the arm is still moving 30 s after reconnecting")
+                    raise RunAborted(f"{name}: the arm is still moving 30 s after reconnecting: not resuming")
                 if st.get("mode") != "ready":
-                    raise RuntimeError(f"{name}: arm mode {st.get('mode')!r} after reconnecting: not resuming")
+                    self.halt(f"{name}: arm mode {st.get('mode')!r} after reconnecting")
+                    raise RunAborted(f"{name}: arm mode {st.get('mode')!r} after reconnecting: not resuming")
                 if self._reached(name, target, st):
                     print(f"   !! {name} had already arrived", flush=True)
                     return "reached (answer lost)"
                 print(f"   !! resuming {name} to the same target from where it stopped", flush=True)
+            except CellError as e:  # the cell's own answer: a stop ends the run, a refusal goes to the caller
+                self._halt_on(name, e)
+                raise
 
 
 def quat_from_R(R) -> list[float]:
@@ -1990,8 +2108,7 @@ def isolate_in_bin(cell, runner, stop, part: dict, colour: str, q, tcp_over_unde
     move_l(runner, [dest[0], dest[1], transit], q, stop, check_walls=True, opening_mm=pre, monotonic_z_dir="up",
            label="isolate:up")
     if not release_check(cell, runner, stop, empty_ref):
-        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
-        return None
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
     global BIN_POINTS
     BIN_POINTS = others_than(part["pts"])  # it no longer sits at its old spot
     return dest
@@ -2018,8 +2135,7 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
     if rz < float(tcp[2]):
         move_l(runner, [rx, ry, rz], q, stop, check_walls=False, monotonic_z_dir="down", label="release descent")
     if not held_now(cell, runner, colour, ref, "before_release"):
-        print("   the block is no longer in the gripper: not releasing; stopping")
-        return False
+        end_run(cell, "the block is no longer in the gripper before its release: not releasing")
     open_to_release(runner, stop)
     time.sleep(0.8)
     if route == "KIT":
@@ -2028,8 +2144,7 @@ def place_in_box(cell, runner, stop, route: str, colour: str, ref, empty_ref: by
         runner._reject_drop_count += 1
     move_l(runner, [rx, ry, float(tcp[2])], q, stop, check_walls=False, monotonic_z_dir="up", label="release lift")
     if not release_check(cell, runner, stop, empty_ref):
-        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
-        return False
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
     STATS["kit" if route == "KIT" else "reject"] += 1
     print(f"   {route} done ({colour}); kit drops {runner._kit_drop_count}, reject drops {runner._reject_drop_count}")
     return True
@@ -2088,6 +2203,7 @@ def choose_and_inspect(cell, runner, stop, ranked: list):
         try:
             route, part, colour = inspect_at_hover(cell, runner, stop, cand)
         except (RuntimeError, ValueError) as e:
+            retryable(cell, stop, e)
             if k == len(untried) - 1:
                 raise RuntimeError(f"no candidate could be looked at ({e})") from e
             print(f"   can't look at this one ({e}): next candidate")
@@ -2132,6 +2248,7 @@ def capture_block(cell, runner, stop, args) -> bool:
         try:
             hover_over(cell, runner, stop, (p["c"][0] + dx, p["c"][1] + dy), colour, dz=dz)
         except RuntimeError as e:
+            retryable(cell, stop, e)
             print(f"   (skip a shot: {e})")
             continue
         time.sleep(0.6)
@@ -2184,6 +2301,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
             break
         except RuntimeError as e:
+            retryable(cell, stop, e)
             print(f"   pick try {attempt} failed: {e}")
             if "descent stopped" in str(e) or attempt == 6:
                 return False
@@ -2210,6 +2328,7 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 return True
             q_grasp, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, colour, part=part)
         except RuntimeError as e:
+            retryable(cell, stop, e)
             print(f"   re-pick after setting it down failed: {e} (it's on its own now; the next cycle tries again)")
             return True
     if route == "FLIP":
@@ -2267,6 +2386,7 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
             _, tcp_over_underside, ref = grasp_and_lift(cell, runner, stop, args.colour, expect=cand)
             break
         except RuntimeError as e:
+            retryable(cell, stop, e)
             print(f"   pick try {attempt} failed: {e}")
             if attempt == 2 or "clears the walls" in str(e) or "descent stopped" in str(e):
                 return False
@@ -2299,8 +2419,7 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
         move_l(runner, [float(v) for v in xyz], q, stop, speed=spd, check_walls=False, check_platform=False,
                             monotonic_z_dir=mono, label=f"rim:{label[:2]}")
     if not held_now(cell, runner, colour, ref, "before_release"):
-        print("   the block is no longer in the gripper: not releasing over the rim; stopping")
-        return False
+        end_run(cell, "the block is no longer in the gripper before its release over the rim: not releasing")
     ask("R4) OPEN over the rim")
     open_to_release(runner, stop)
     time.sleep(1.2)
@@ -2308,10 +2427,32 @@ def rim_flip_held(cell, runner, stop, args, colour: str, tcp_over_underside: flo
     move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
                         label="rim:up")
     if not release_check(cell, runner, stop, empty_ref):
-        print("   STILL STUCK after 2 knocks: the arm stays over the bin. Take the block off by hand, then rerun.")
-        return False
+        end_run(cell, "STILL STUCK after 2 knocks: the arm stays over the bin; take the block off by hand, then rerun")
     photo_landing(cell, runner, stop, "pickrim_result")
     return True  # stays over the bin: the next cycle starts there (no trip to the old staging pad)
+
+
+def kit_until_empty(cell, runner, stop, args) -> int:
+    """--mode kit --repeat 0: kit cycles until the bin is empty; 3 failed cycles in a row end it. A stop of any kind
+    (RunAborted, or a halt a cycle reported as a plain failure) ends it at once: never resumed by itself."""
+    fails, n = 0, 0
+    while n < 60:
+        n += 1
+        res = kit_cycle(cell, runner, stop, args, n)
+        print(f"   so far: kit {STATS['kit']}, reject {STATS['reject']}, flips {STATS['flip']}, "
+              f"set apart {STATS['isolate']}, nudges {STATS['nudge']}")
+        if getattr(cell, "halted", None) or stop.is_set():
+            print(f"\nstopping: {getattr(cell, 'halted', None) or 'stop requested'}")
+            return 1
+        if res == "empty":
+            print("\nDONE: the bin is empty - every block classified")
+            return 0
+        fails = 0 if res else fails + 1
+        if fails >= 3:
+            print(f"\nstopping: 3 cycles in a row failed ({IN_BIN_COUNT} block(s) still in the bin)")
+            return 1
+    print("\nstopping: 60 cycles")
+    return 1
 
 
 def main() -> int:
@@ -2383,6 +2524,7 @@ def main() -> int:
         runner.finger_pad_margin_m = float(args.air_margin)
     print(f"forgis from {WT} ({', '.join(f'{k}={v}' for k, v in rkw.items())})")
     stop = threading.Event()
+    cell.start_watch()
     st = cell.state()
     print(f"arm mode {st['mode']}, jogging {cell.jog_status().get('on')}")
     if args.mode not in ("rim", "pickrim", "kit", "capture"):  # the tilt flip (#37's planner)
@@ -2406,21 +2548,7 @@ def main() -> int:
                 print(f"not moving: {err}")
                 return 1
         if args.mode == "kit" and args.repeat == 0:  # until the bin is empty
-            fails, n = 0, 0
-            while n < 60:
-                n += 1
-                res = kit_cycle(cell, runner, stop, args, n)
-                print(f"   so far: kit {STATS['kit']}, reject {STATS['reject']}, flips {STATS['flip']}, "
-                      f"set apart {STATS['isolate']}, nudges {STATS['nudge']}")
-                if res == "empty":
-                    print("\nDONE: the bin is empty - every block classified")
-                    return 0
-                fails = 0 if res else fails + 1
-                if fails >= 3:
-                    print(f"\nstopping: 3 cycles in a row failed ({IN_BIN_COUNT} block(s) still in the bin)")
-                    return 1
-            print("\nstopping: 60 cycles")
-            return 1
+            return kit_until_empty(cell, runner, stop, args)
         if args.mode == "capture":
             return 0 if capture_block(cell, runner, stop, args) else 1
         for n in range(1, args.repeat + 1):
@@ -2428,12 +2556,16 @@ def main() -> int:
                   else pick_rim_flip(cell, runner, stop, args, n) if args.mode == "pickrim"
                   else pick_and_flip(cell, runner, stop, args, n) if args.mode == "pick"
                   else rim_flip(cell, runner, stop, args, n) if args.mode == "rim" else one_flip(cell, runner, stop, args, n))
-            if not ok:
+            if not ok or getattr(cell, "halted", None):
                 print("aborted: the arm stays where it is (jog_home.py h lifts first, then goes home)")
                 return 1
         return 0
     except KeyboardInterrupt:
         print("\nCtrl-C: STOP:", cell.stop())
+        return 1
+    except RunAborted as e:  # a stop / E-stop / protective stop / lost cell: nothing moves again in this run
+        print(f"\nRUN ABORTED: {e}  | stop(): {cell.stop()}\nthe arm stays where it is; restart the run once the "
+              "cell is safe (jog_home.py h lifts first, then goes home)")
         return 1
     except Exception as e:  # a refused or guarded move: report, stop, stay put
         print(f"\nSTOPPED: {type(e).__name__}: {e}  | stop(): {cell.stop()}")
