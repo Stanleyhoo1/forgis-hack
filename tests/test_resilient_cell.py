@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from cell_api import Cell, CellError, NoAnswer, Unreachable
 
@@ -212,15 +214,15 @@ class TestResilientCell(unittest.TestCase):
             rc.move_j([0.0] * 6)
         with self.assertRaisesRegex(CellError, "gripper fault"):
             rc.gripper_move(0.06, 40.0)
-        with self.assertRaisesRegex(CellError, "arm fault"):
-            rc.stop()
         with self.assertRaisesRegex(CellError, "jump too large"):
             rc.servo([0.1], [[0.0] * 6])
+        with self.assertRaisesRegex(CellError, "arm fault"):
+            rc.stop()
 
         self.assertEqual(raw.counts, {"state": 1, "move_l": 1, "move_j": 1, "gripper_move": 1, "stop": 1, "servo": 1})
         self.assertEqual(rc.retries, 0)
         self.assertEqual(rc.reconnects, 0)
-        self.assertIn("jump too large", rc.last_error or "")
+        self.assertIn("arm fault", rc.last_error or "")
 
     def test_unsent_move_retries_once_ready_and_refuses_non_ready(self) -> None:
         clock = _FakeClock()
@@ -1544,7 +1546,14 @@ class TestResilientCell(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ResilientCell(raw, stop_latch_path="   ")
 
-            rc = wrap_resilient_cell(raw, stop_latch_path=latch, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            start_wall = 1_700_000_100.0
+            rc = wrap_resilient_cell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: start_wall,
+            )
             self.assertEqual(rc.stop_latch_path, latch)
             self.assertFalse(rc.telemetry()["stop_latch_active"])
 
@@ -1553,8 +1562,8 @@ class TestResilientCell(unittest.TestCase):
             self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
             self.assertEqual(rc.gripper_move(0.05, 40.0)["width"], 0.05)
 
-            # Monitor writes latch file -> EVERY non-stop op fails closed immediately with StopRequested!
-            latch.write_text("monitor STOP\n", encoding="utf-8")
+            # Monitor writes fresh latch timestamp (> start_time) -> EVERY non-stop op fails closed immediately!
+            latch.write_text(f"{start_wall + 1.0:.6f}\n", encoding="utf-8")
             self.assertTrue(rc.telemetry()["stop_latch_active"])
             prev_counts = (raw.state_calls, raw.move_calls, raw.grip_calls)
             with self.assertRaisesRegex(StopRequested, "stop latch active"):
@@ -1575,11 +1584,275 @@ class TestResilientCell(unittest.TestCase):
             latch.unlink()
             raw2 = _LatchTestCell()
             raw2.fail_first_move_unreach = True
-            raw2.on_first_move_drop = lambda: latch.write_text("STOP", encoding="utf-8")
-            rc2 = ResilientCell(raw2, stop_latch_path=latch, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic)
+            raw2.on_first_move_drop = lambda: latch.write_text(f"{start_wall + 2.0:.6f}\n", encoding="utf-8")
+            rc2 = ResilientCell(
+                raw2,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: start_wall,
+            )
             with self.assertRaises(StopRequested):
                 rc2.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
             self.assertEqual(raw2.move_calls, 1)
+
+    def test_259_wrapper_stop_latches_and_blocks_all_subsequent_moves_and_unreachable_retries(self) -> None:
+        # #259 Fix (a): calling wrapper.stop() latches _stop_latched=True (and sets stop_event) BEFORE/REGARDLESS
+        # of whether the RPC raises, blocking all subsequent moves/gripper/reads/retries while allowing stop*() calls!
+        for stop_exc in (None, Unreachable("cell lost on stop"), CellError("arm fault")):
+            with self.subTest(stop_exc=type(stop_exc).__name__ if stop_exc else "ok"):
+                clk = _FakeClock()
+                stop_ev = threading.Event()
+
+                class _LatchOnStopCell:
+                    def __init__(self) -> None:
+                        self.timeout_s = 30.0
+                        self.move_calls = 0
+                        self.grip_calls = 0
+                        self.state_calls = 0
+                        self.servo_calls = 0
+                        self.stop_calls = 0
+                        self.gstop_calls = 0
+                        self.sstop_calls = 0
+                        self.jstop_calls = 0
+
+                    def state(self) -> dict[str, Any]:
+                        self.state_calls += 1
+                        return _still_state(mode="ready")
+
+                    def move_l(self, pose, **_kw) -> str:
+                        self.move_calls += 1
+                        if self.move_calls == 1:
+                            raise Unreachable("lost link before move")
+                        return "ok"
+
+                    def move_j(self, joints, **_kw) -> str:
+                        self.move_calls += 1
+                        return "ok"
+
+                    def gripper_move(self, width, force) -> dict[str, Any]:
+                        self.grip_calls += 1
+                        return {"width": width}
+
+                    def servo(self, times, positions) -> str:
+                        self.servo_calls += 1
+                        return "ok"
+
+                    def stop(self) -> str:
+                        self.stop_calls += 1
+                        if stop_exc is not None:
+                            raise stop_exc
+                        return "stopped"
+
+                    def gripper_stop(self) -> str:
+                        self.gstop_calls += 1
+                        return "stopped"
+
+                    def servo_stop(self) -> str:
+                        self.sstop_calls += 1
+                        return "stopped"
+
+                    def jog_stop(self) -> str:
+                        self.jstop_calls += 1
+                        return "stopped"
+
+                raw = _LatchOnStopCell()
+                rc = ResilientCell(
+                    raw,
+                    max_move_retries=0,
+                    stop_event=stop_ev,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                )
+                # 1. Normal servo_stop() does NOT latch wrapper stop (Stage-1 chunk end -> Stage-2 move still works!)
+                self.assertEqual(rc.servo_stop(), "stopped")
+                self.assertFalse(rc.stop_latched)
+                self.assertFalse(stop_ev.is_set())
+
+                # 2. Unreachable move_l fails -> caller triggers wrapper.stop()!
+                with self.assertRaises(Unreachable):
+                    rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+                self.assertEqual(raw.move_calls, 1)
+
+                if stop_exc is None:
+                    self.assertEqual(rc.stop(), "stopped")
+                else:
+                    with self.assertRaises(type(stop_exc)):
+                        rc.stop()
+
+                # Wrapper MUST be latched and stop_event set even when stop() raised!
+                self.assertTrue(rc.stop_latched)
+                self.assertTrue(rc.telemetry()["wrapper_stop_latched"])
+                self.assertTrue(rc.telemetry()["stop_latch_active"])
+                self.assertTrue(stop_ev.is_set())
+
+                # 3. EVERY subsequent move / gripper / read / servo refuses with StopRequested (0 hardware calls)!
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.move_j([0.0] * 6)
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.gripper_move(0.05, 40.0)
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.state()
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.servo([0.1], [[0.0] * 6])
+                self.assertEqual(raw.move_calls, 1)
+                self.assertEqual(raw.grip_calls, 0)
+                self.assertEqual(raw.state_calls, 0)
+                self.assertEqual(raw.servo_calls, 0)
+
+                # 4. All stop methods STILL run once if called again while latched!
+                if stop_exc is None:
+                    self.assertEqual(rc.stop(), "stopped")
+                else:
+                    with self.assertRaises(type(stop_exc)):
+                        rc.stop()
+                self.assertEqual(rc.gripper_stop(), "stopped")
+                self.assertEqual(rc.servo_stop(), "stopped")
+                self.assertEqual(rc.jog_stop(), "stopped")
+                self.assertEqual(raw.stop_calls, 2)
+                self.assertEqual(raw.gstop_calls, 1)
+                self.assertEqual(raw.sstop_calls, 2)
+                self.assertEqual(raw.jstop_calls, 1)
+
+        # 5. Mid-Unreachable reconnect retry aborted immediately when wrapper.stop() is called on another callback!
+        clk2 = _FakeClock()
+
+        class _MidRetryStopCell:
+            def __init__(self) -> None:
+                self.move_calls = 0
+                self.stop_calls = 0
+                self.wrapper: ResilientCell | None = None
+
+            def move_l(self, pose, **_kw) -> str:
+                self.move_calls += 1
+                raise Unreachable("dropped before send")
+
+            def state(self) -> dict[str, Any]:
+                assert self.wrapper is not None
+                self.wrapper.stop()
+                return _still_state(mode="ready")
+
+            def stop(self) -> str:
+                self.stop_calls += 1
+                return "stopped"
+
+        raw_mr = _MidRetryStopCell()
+        rc_mr = ResilientCell(raw_mr, sleep_fn=clk2.sleep, monotonic_fn=clk2.monotonic, poll_interval_s=0.1)
+        raw_mr.wrapper = rc_mr
+        with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+            rc_mr.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+        self.assertEqual(raw_mr.move_calls, 1)
+        self.assertEqual(raw_mr.stop_calls, 1)
+
+    def test_259_monitor_stop_latch_timestamp_stale_vs_fresh_env_override_and_mtime_fallback(self) -> None:
+        # #259 Fix (b): align stop_latch with PR #53 (FORGIS_STOP_LATCH / ~/.forgis/stop_latch):
+        #   - stale latch (ts <= start_time) ALLOWED
+        #   - fresh latch (ts > start_time) HALTED
+        #   - non-float / empty latch falls back to st_mtime > start_time
+        #   - FORGIS_STOP_LATCH env override & use_monitor_stop_latch=True default ~/.forgis/stop_latch
+        #   - non-FileNotFoundError OSError fails closed!
+        clk = _FakeClock()
+        start_wall = 1_700_000_500.0
+
+        class _SimpleCell:
+            def __init__(self) -> None:
+                self.move_calls = 0
+                self.stop_calls = 0
+
+            def state(self) -> dict[str, Any]:
+                return _still_state(mode="ready")
+
+            def move_l(self, pose, **_kw) -> str:
+                self.move_calls += 1
+                return "ok"
+
+            def stop(self) -> str:
+                self.stop_calls += 1
+                return "stopped"
+
+        with tempfile.TemporaryDirectory() as td:
+            latch = Path(td) / "stop_latch"
+            raw = _SimpleCell()
+
+            # 1. Stale float timestamp (< start_time) -> ALLOWED!
+            latch.write_text(f"{start_wall - 60.0:.6f}\n", encoding="utf-8")
+            rc = ResilientCell(
+                raw,
+                stop_latch_path=latch,
+                sleep_fn=clk.sleep,
+                monotonic_fn=clk.monotonic,
+                wall_time_fn=lambda: start_wall,
+            )
+            self.assertEqual(rc.start_time, start_wall)
+            self.assertFalse(rc.stop_latched)
+            self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
+            self.assertEqual(raw.move_calls, 1)
+
+            # 2. Fresh float timestamp (> start_time) -> HALTED immediately with StopRequested!
+            latch.write_text(f"{start_wall + 0.05:.6f}\n", encoding="utf-8")
+            self.assertTrue(rc.stop_latched)
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            self.assertEqual(raw.move_calls, 1)
+
+            # 3. Non-float / empty latch falls back to st_mtime: stale mtime ALLOWED, fresh mtime HALTED!
+            for content in ("", "STOP\n", "nan\n"):
+                with self.subTest(non_float_content=content):
+                    latch.write_text(content, encoding="utf-8")
+                    os.utime(latch, (start_wall - 5.0, start_wall - 5.0))
+                    self.assertFalse(rc.stop_latched)
+                    os.utime(latch, (start_wall + 5.0, start_wall + 5.0))
+                    self.assertTrue(rc.stop_latched)
+                    with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                        rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # 4. FORGIS_STOP_LATCH env override (both standalone and with use_monitor_stop_latch=True)
+            env_latch = Path(td) / "env_stop_latch"
+            env_latch.write_text(f"{start_wall + 10.0:.6f}\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"FORGIS_STOP_LATCH": str(env_latch)}, clear=False):
+                rc_env = wrap_resilient_cell(
+                    raw,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                    wall_time_fn=lambda: start_wall,
+                )
+                self.assertEqual(rc_env.stop_latch_path, env_latch)
+                self.assertTrue(rc_env.stop_latched)
+                with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                    rc_env.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+                rc_env2 = ResilientCell(
+                    raw,
+                    use_monitor_stop_latch=True,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                    wall_time_fn=lambda: start_wall,
+                )
+                self.assertEqual(rc_env2.stop_latch_path, env_latch)
+
+            # 5. use_monitor_stop_latch=True with FORGIS_STOP_LATCH unset resolves to ~/.forgis/stop_latch
+            with mock.patch.dict(os.environ, {"FORGIS_STOP_LATCH": ""}, clear=False):
+                rc_home = ResilientCell(
+                    raw,
+                    use_monitor_stop_latch=True,
+                    sleep_fn=clk.sleep,
+                    monotonic_fn=clk.monotonic,
+                    wall_time_fn=lambda: start_wall,
+                )
+                self.assertEqual(rc_home.stop_latch_path, Path.home() / ".forgis" / "stop_latch")
+
+            # 6. Non-FileNotFoundError OSError (e.g. PermissionError) fails closed!
+            with mock.patch.object(Path, "stat", side_effect=PermissionError("denied")):
+                self.assertTrue(rc.stop_latched)
+                with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                    rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+
+            # 7. Even with fresh latch active, stop() still sends one stop cleanly!
+            latch.write_text(f"{start_wall + 20.0:.6f}\n", encoding="utf-8")
+            self.assertEqual(rc.stop(), "stopped")
+            self.assertEqual(raw.stop_calls, 1)
 
 
 if __name__ == "__main__":

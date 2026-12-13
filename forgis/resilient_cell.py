@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import socket
 import threading
 import time
@@ -86,6 +87,8 @@ DEFAULT_STILL_TIMEOUT_S = 30.0
 STILL_MAX_DQ_RAD = 0.002
 STILL_MAX_DP_M = 0.001
 GRIPPER_AT_TARGET_TOL_M = 0.002
+STOP_LATCH_ENV_VAR = "FORGIS_STOP_LATCH"
+DEFAULT_MONITOR_STOP_LATCH_REL = Path(".forgis") / "stop_latch"
 
 _UNSENT_EXTRA_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionRefusedError,
@@ -241,8 +244,10 @@ class ResilientCell:
         still_max_dp_m: float = STILL_MAX_DP_M,
         stop_event: Any = None,
         stop_latch_path: str | Path | None = None,
+        use_monitor_stop_latch: bool = False,
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
+        wall_time_fn: Callable[[], float] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if cell is None:
@@ -254,7 +259,13 @@ class ResilientCell:
                 raise ValueError("stop_latch_path must be a non-empty path or None")
             self._stop_latch_path: Path | None = Path(stop_latch_path)
         else:
-            self._stop_latch_path = None
+            env_latch = os.environ.get(STOP_LATCH_ENV_VAR, "").strip()
+            if env_latch:
+                self._stop_latch_path = Path(env_latch)
+            elif use_monitor_stop_latch:
+                self._stop_latch_path = Path.home() / DEFAULT_MONITOR_STOP_LATCH_REL
+            else:
+                self._stop_latch_path = None
         self._cell = cell
         self._timeout_s = _positive_float(timeout_s, "timeout_s")
         self._move_timeout_s = _positive_float(move_timeout_s, "move_timeout_s")
@@ -282,10 +293,13 @@ class ResilientCell:
         self._stop_event = stop_event
         self._sleep_fn = sleep_fn
         self._monotonic = monotonic_fn or time.monotonic
+        self._wall_time = wall_time_fn or time.time
+        self._start_time = float(self._wall_time())
         self._log = logger or logging.getLogger(__name__)
 
         self._lock = threading.RLock()
         self._active_stops = 0
+        self._stop_latched = False
 
         # Telemetry counters
         self._retries = 0
@@ -340,6 +354,20 @@ class ResilientCell:
         return self._stop_latch_path
 
     @property
+    def start_time(self) -> float:
+        return self._start_time
+
+    @property
+    def stop_latched(self) -> bool:
+        return self._is_stop_latched()
+
+    def clear_stop_latch(self) -> None:
+        """Clear wrapper-local STOP latch and advance start_time (explicit operator reset only)."""
+        with self._lock:
+            self._stop_latched = False
+            self._start_time = float(self._wall_time())
+
+    @property
     def retries(self) -> int:
         with self._lock:
             return self._retries
@@ -357,6 +385,7 @@ class ResilientCell:
     def telemetry(self) -> dict[str, Any]:
         """Thread-safe snapshot of resilience counters for UI / logging."""
         with self._lock:
+            wrapper_latched = self._stop_latched
             return {
                 "retries": self._retries,
                 "read_retries": self._read_retries,
@@ -370,19 +399,61 @@ class ResilientCell:
                 "stop_timeout_s": self._stop_timeout_s,
                 "max_stop_retries": self._max_stop_retries,
                 "allow_unanswered_move_resume": self._allow_unanswered_move_resume,
-                "stop_latch_active": self._is_stop_latched(),
+                "wrapper_stop_latched": wrapper_latched,
+                "stop_latch_active": wrapper_latched or self._is_stop_latch_file_tripped(),
                 "max_auto_resume_outage_s": self._max_auto_resume_outage_s,
             }
 
     # ----- stop_event & timing helpers
 
-    def _is_stop_latched(self) -> bool:
-        if self._stop_latch_path is None:
+    def _latch_wrapper_stop(self) -> None:
+        """Latch internal STOP immediately (and set stop_event if present) before/regardless of stop() RPC outcome."""
+        with self._lock:
+            self._stop_latched = True
+        ev = self._stop_event
+        if ev is not None:
+            set_fn = getattr(ev, "set", None)
+            if callable(set_fn):
+                try:
+                    set_fn()
+                except Exception:
+                    pass
+
+    def _is_stop_latch_file_tripped(self) -> bool:
+        """Return True iff the monitor stop-latch file exists with timestamp > ``_start_time`` (or unreadable)."""
+        path = self._stop_latch_path
+        if path is None:
             return False
         try:
-            return self._stop_latch_path.exists()
+            st = path.stat()
+        except FileNotFoundError:
+            return False
         except OSError:
-            return True  # fail closed if latch file cannot be stat'd
+            return True  # fail closed on permission / I/O errors
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # fail closed on unreadable latch
+        latch_ts: float | None = None
+        if raw:
+            first_line = raw.splitlines()[0].strip()
+            try:
+                parsed = float(first_line)
+                if math.isfinite(parsed):
+                    latch_ts = parsed
+            except ValueError:
+                latch_ts = None
+        if latch_ts is None:
+            latch_ts = float(st.st_mtime)
+        return latch_ts > self._start_time
+
+    def _is_stop_latched(self) -> bool:
+        with self._lock:
+            if self._stop_latched:
+                return True
+        return self._is_stop_latch_file_tripped()
 
     def _is_stopped(self) -> bool:
         if self._is_stop_latched():
@@ -398,7 +469,11 @@ class ResilientCell:
         return bool(ev)
 
     def _check_not_stopped(self, action: str) -> None:
-        if self._is_stop_latched():
+        with self._lock:
+            wrapper_latched = self._stop_latched
+        if wrapper_latched:
+            raise StopRequested(f"wrapper stop latched: aborted {action}")
+        if self._is_stop_latch_file_tripped():
             raise StopRequested(f"stop latch active ({self._stop_latch_path}): aborted {action}")
         if self._is_stopped():
             raise StopRequested(f"stop requested: aborted {action}")
@@ -470,7 +545,7 @@ class ResilientCell:
         if name in self.READ_METHODS:
             return lambda *a, **kw: self._retry_read(name, attr, a, kw)
         if name in self.STOP_METHODS:
-            return lambda *a, **kw: self._retry_stop(name, attr, a, kw)
+            return lambda *a, **kw: self._retry_stop(name, attr, a, kw, latch_stop=(name == "stop"))
         if name in self.MOVE_METHODS:
             return lambda *a, **kw: self._resilient_move(
                 name, attr, a, kw, allow_unanswered_resume=self._allow_unanswered_move_resume
@@ -557,7 +632,17 @@ class ResilientCell:
                     if self._active_stops == 0:
                         self._cell.timeout_s = self._timeout_s
 
-    def _retry_stop(self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    def _retry_stop(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        latch_stop: bool = False,
+    ) -> Any:
+        if latch_stop:
+            self._latch_wrapper_stop()
         t0 = self._monotonic()
         attempts = 0
         while True:
@@ -1015,6 +1100,7 @@ def wrap_resilient_cell(
     *,
     stop_event: Any = None,
     stop_latch_path: str | Path | None = None,
+    use_monitor_stop_latch: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     move_timeout_s: float = DEFAULT_MOVE_TIMEOUT_S,
     stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
@@ -1046,6 +1132,7 @@ def wrap_resilient_cell(
         confirm_resume_fn=confirm_resume_fn,
         stop_event=stop_event,
         stop_latch_path=stop_latch_path,
+        use_monitor_stop_latch=use_monitor_stop_latch,
         **kwargs,
     )
 
@@ -1056,6 +1143,7 @@ __all__ = [
     "DEFAULT_MAX_AUTO_RESUME_OUTAGE_S",
     "DEFAULT_MAX_MOVE_RETRIES",
     "DEFAULT_MAX_STOP_RETRIES",
+    "DEFAULT_MONITOR_STOP_LATCH_REL",
     "DEFAULT_MOVE_TIMEOUT_S",
     "DEFAULT_STOP_BUDGET_S",
     "DEFAULT_STOP_TIMEOUT_S",
@@ -1063,6 +1151,7 @@ __all__ = [
     "GRIPPER_AT_TARGET_TOL_M",
     "STILL_MAX_DP_M",
     "STILL_MAX_DQ_RAD",
+    "STOP_LATCH_ENV_VAR",
     "ResilientCell",
     "is_real_cell_error",
     "is_transient_error",
