@@ -1104,6 +1104,9 @@ class LiveCellPolicyRunner:
                         ):
                             time.sleep(0.02)
                         obs, width_m, mode = self._observe_for_policy()
+                        if "protective" in mode.lower():
+                            return StageResult(ok=False, reason=f"arm in {mode}", error_kind="protective_stop",
+                                               steps=steps, elapsed_s=time.monotonic() - t0)
                     done, why = self._stage1_done(obs, prompt)
                     if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
                         break
