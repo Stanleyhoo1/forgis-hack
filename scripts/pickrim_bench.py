@@ -2100,7 +2100,9 @@ def decide(res: dict, colour: str) -> str:
     return "KIT" if intact else "REJECT"
 
 
-KIT_MARGIN = 0.85  # --kit-margin: a KIT needs every inspector score under this x tau (else a second look)
+KIT_MARGIN = 1.0  # --kit-margin: a KIT needs every inspector score under this x tau (else a second look). Off (1.0,
+                  # the inspector's own line) since Yubo's run 07:40: 0.85 rejected a GOOD blue (0.96 / 0.94), and the
+                  # defect it was meant for (black 1, missing screw) scores ~0.67: it never caught anything
 
 
 def worst_ratio(res: dict) -> float:
@@ -2601,8 +2603,9 @@ def main() -> int:
                     "auto: long, else short. Beige (square) either way.")
     ap.add_argument("--squeeze", type=float, default=20.0, help="close target this many mm inside the block's width")
     ap.add_argument("--grip-force", type=float, default=50.0, help="gripper force, N (long grip)")
-    ap.add_argument("--kit-margin", type=float, default=0.85, help="kit mode: KIT only with every inspector score "
-                    "under this x tau, else a second look; still borderline -> REJECT (1.0: the inspector's own line)")
+    ap.add_argument("--kit-margin", type=float, default=1.0, help="kit mode: KIT only with every inspector score "
+                    "under this x tau, else a second look; still borderline -> REJECT. Default 1.0 = the inspector's own "
+                    "line (0.85 rejected a good blue, 07:40)")
     ap.add_argument("--squeeze-short", type=float, default=28.0, help="short grip: close this many mm inside the block")
     ap.add_argument("--grip-force-short", type=float, default=60.0, help="short grip: gripper force, N")
     ap.add_argument("--reconnect-s", type=float, default=180.0,
