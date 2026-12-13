@@ -19,7 +19,7 @@
 | Jetson Frame Server | `http://192.168.252.41:5570` (`/health`, `/frames`) | Read-only ROS 2 JPEG server (`~118 ms/frame`); auth = gateway token |
 | Cell Monitor Dashboard | `http://127.0.0.1:8090` | Read-only by default (**never** run `--allow-motion` beside the bench); writes STOP latch `~/.forgis/stop_latch` in `~0.5 ms` on `main` (`cefce3b`, PR #59/#60; skipped on `--fake`). Keep camera panels closed during runs |
 | Operator Console & Judge View | `http://127.0.0.1:8080/` and `http://127.0.0.1:8080/present` | Secondary (not in the judged demo): `/` = operator controls; `/present` = read-only 1920×1080 projector view |
-| GR00T N1.7 Server (Stage 1) | `gpu-a:5560` (`run 3b` / `B3` trials, not in the judged demo) | Tunnel over SSH (`-L 5560:127.0.0.1:5560`); auth via `GROOT_API_TOKEN` |
+| GR00T N1.7 Server (`B3` opening) | `gpu-f` via port **`5581`** (Yubo's laptop, `yubo/groot-target-trial @ 9ce5cdb` + PR #75 wall fence) | Opening approach + hover segment IN the demo (`~75 s` arm time); tunnel `-L 5581:127.0.0.1:5581`; auth via `GROOT_API_TOKEN` |
 | Bin Geometry Calibration | `FLIP_WT/config/floor.json` — `git -C "$FLIP_WT" hash-object` must be **`e29c980...`** | PR #55 (`2026-12-13 06:52 CET` re-measure after `~1 cm` west bin shift) |
 | Inspector Model | Judged bench (`FORGIS_REPO = 6bc0c64`): `$FORGIS_REPO/data/inspector/model_live.json` (verify `inspector model:` startup line); `main` (`forgis/defect.py`): `data/inspector/model.json` (`FORGIS_DEFECT_MODEL`) | `main` (`forgis/defect.py`) has no auto-lookup for `model_live.json` (`operator_ui.py` uses `--anomaly-model` for legacy `BlockAnomalyScorer`); `--inspector-model` + `model_live.json` live in `pickrim_bench.py` |
 | Local STOP Latch File | `~/.forgis/stop_latch` (override: `FORGIS_STOP_LATCH`) | **Same host/WSL instance** as Cell Monitor. Written in `~0.5 ms` by `cell_monitor.py` on `main` (`cefce3b`, skipped on `--fake`); read by `pickrim_bench.py`'s built-in `ResilientCell` (`claude/bench-final` / `c66828e`, PR #53 merged) & PR #50 `forgis/resilient_cell.py` (`7174e0c`, not yet on `main`). Current `main` controllers do **not** read it yet |
@@ -88,8 +88,10 @@ Skip this step if running an all-scripted demo.
 
 > **Never launch both `~/forgis-bench/run_kit.sh` (`pickrim_bench.py`) and `operator_ui.py` at the same time.**
 
-- **Primary (Judged Demo) — Scripted Kit Bench (`~/forgis-bench/run_kit.sh --repeat 0 --fast`):**
-  - Follow **[Kit bench demo](#kit-bench-demo)** below. Demo candidate is **`claude/bench-final`** (`2361504` / final SHA from Stanley's claude, `4a08085` or later) run **with `--cam1`** (pass-only mode: `cam1` pass → kit box, anything else → normal rim flip) and **without `--black-metal-gate`** (`--grip-force 25`, `--fast` ON, `--fast-descent` OFF, `--cam1-wall 0.07`, `--rim-wall east` with west fallback, `--wall-model height`, `--air-margin 0.010`); **`c66828e`** (without `--cam1`) is the fallback. Companion pins: **`FLIP_WT = aa594ff`** + current `e29c980` `config/floor.json`, and **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + `model_live.json`). Kits intact blocks (`--colour any`) and rejects defects **until the bin is empty, only blocks it can't reach are left (`cam1` keep-out band, or 3 failed cycles in a row), or the run is stopped** — no NL order, no 5-block quota, no GR00T/Cosmos/`--detector`.
+- **Primary (Judged Demo) — Part 1 GR00T `B3` Opening (Yubo's laptop) → Part 2 Kit Bench (Stanley's laptop):**
+  - Follow **[Kit bench demo](#kit-bench-demo)** below.
+  - **Part 1 (Opening learned approach + hover, `~75 s` arm time):** Yubo's laptop (`yubo/groot-target-trial @ 9ce5cdb` with PR #75 wall fence, `B3` on port `5581`, Jetson frame server `:5570`) flies to a central block (`>= 7 cm` from walls) and returns home (web STOP = Yubo's monitor `127.0.0.1:8090`; Stanley's kit launcher NOT running).
+  - **Part 2 (Scripted kitting):** Stanley's kit launcher (**`http://127.0.0.1:8095`** → preset **`'Candidate run (bench-final)'`** / `~/forgis-bench/run_kit_candidate.sh`, running **`claude/bench-final @ 5f77d41`** **with `--cam1`** pass-only and **without `--black-metal-gate`**, `--grip-force 25`, `--fast` ON, `--fast-descent` OFF, `--cam1-wall 0.07`, `--rim-wall east` with west fallback, `--wall-model height`, `--air-margin 0.010`); **`~/forgis-bench/run_kit.sh` @ `c66828e`** (without `--cam1`) is the terminal fallback. Companion pins: **`FLIP_WT = aa594ff`** + current `e29c980` `config/floor.json`, and **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + `model_live.json`). Kits intact blocks (`--colour any`) and rejects defects **until the bin is empty, only blocks it can't reach are left (`cam1` keep-out band, or 3 failed cycles in a row), or the run is stopped** — no NL order, no 5-block quota, no Cosmos/`--detector`.
 
 - **Secondary (Not in the Judged Demo) — Operator UI + Presenter View (`scripts/operator_ui.py`):**
   - *All-scripted UI path (rim-ledge flip on PR #34 `@ d8569e6`, not in the demo pin):*
@@ -152,7 +154,34 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 
 ## Kit bench demo
 
-### 1. Setup
+### 0. Opening Segment — Learned GR00T `B3` Approach + Hover (Yubo's Laptop, `~1.5–2 min`)
+
+> **Single-controller rule:** Stanley's kit launcher (`http://127.0.0.1:8095`) and `pickrim_bench.py` MUST **NOT** be running during this segment. **Stanley stands at the physical hardware e-stop**; web STOP for the GR00T segment is **Yubo's Cell Monitor (`http://127.0.0.1:8090` on Yubo's laptop)**.
+
+Run on **Yubo's laptop** (`yubo/groot-target-trial @ 9ce5cdb` with PR #75 source-bin wall fence active, `B3` served on `gpu-f` via port **`5581`**, Jetson frame server `:5570` healthy; verified CLEAN on `13 Dec 15:36` Swiss: central black `(0.230, 0.583)` `113 mm` from wall → 9 chunks → **`14 mm` XY error**, `TCP z = 0.103 m`, 0 fence trips, 0 wall refusals, `~75 s` arm time):
+
+1. Move cleanly over the bin (`5 s`):
+   ```bash
+   venv/bin/python scripts/go_home.py --pose source_above
+   ```
+2. Read-only target selection (`3 s` — picks the most central block `>= 7 cm` from walls; **if no block qualifies, SKIP the GR00T segment** and go straight to step 5):
+   ```bash
+   venv/bin/python scripts/pick_target.py
+   ```
+3. Run learned approach + hover (`~57 s` wall / `10 s` policy motion; replace `C` and `X,Y` with step 2's output):
+   ```bash
+   venv/bin/python scripts/try_learned_stage1.py --colour C --groot-port 5581 \
+     --frame-server http://192.168.252.41:5570 --target X,Y \
+     --target-offset=0.0003,-0.0215 --slow 1.5 --steps 12 --timeout 10
+   ```
+   *(If anything looks off — fence trip, sink, timeout — press `Ctrl-C` or Yubo's Cell Monitor STOP `127.0.0.1:8090`, then run step 4. **NO hands on parts!**)*
+4. Return home (`10 s`) and confirm Yubo's process has exited before Stanley starts:
+   ```bash
+   venv/bin/python scripts/go_home.py
+   ```
+5. **Handoff to Stanley's laptop:** launch the scripted kitting bench below via **`http://127.0.0.1:8095`** → **`'Candidate run (bench-final)'`** (web STOP for kitting = **Stanley's Cell Monitor `http://127.0.0.1:8090`**).
+
+### 1. Setup (Stanley's Laptop — Scripted Kitting)
 
 - Grey source bin loaded with all blocks.
 - Green kit box and blue reject box empty.
@@ -163,18 +192,22 @@ Complete **every** item before pressing **Start** or passing `--auto`:
 - Cell monitor open (`http://127.0.0.1:8090`, **never** with `--allow-motion` beside the bench), with its **camera panels closed during runs** (and `--frame-server-url` if the Jetson frame server is running).
   - **CHECK 2 (same-WSL `STOP_LATCH`):** the cell monitor **must** run in the **same WSL instance / host** as the bench from a checkout whose `forgis/monitor/controls.py` has `STOP_LATCH` (`origin/main` `cefce3b`) — `git pull` the monitor checkout before the judged demo / rehearsal (otherwise a monitor STOP pressed while the bench is idle won't reach the bench via `~/.forgis/stop_latch`).
 
-### 2. Run command
+### 2. Run command (Stanley's Laptop)
 
-```bash
-~/forgis-bench/run_kit.sh --repeat 0 --fast 2>&1 | tee -i ~/forgis-bench/logs/kit_run_$(date +%H%M%S).log
-```
-
-- **Demo candidate:** `claude/bench-final` (`2361504` / final SHA from Stanley's claude, `4a08085` or later) run **with `--cam1`** (pass-only mode: `cam1` pass → kit box, anything else → normal rim flip; `cam1` never rejects) and **without `--black-metal-gate`**; **`c66828e`** (without `--cam1`) is the fallback.
-- `~/forgis-bench/run_kit.sh` runs the pinned detached bench worktree (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) with **`FLIP_WT = aa594ff`** (current `e29c980` `config/floor.json`), **`FORGIS_REPO = 6bc0c64`** (`defect.py` + untracked `model_live.json`), **`--grip-force 25`**, and adds `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` itself (`--fast-descent` stays **off**).
+- **Primary (Judged Demo — Kit Launcher UI):** Open **`http://127.0.0.1:8095`** and start preset **`'Candidate run (bench-final)'`** (which runs `~/forgis-bench/run_kit_candidate.sh` → **`claude/bench-final @ 5f77d41`** **with `--cam1`** in pass-only mode and **without `--black-metal-gate`**; web STOP = Stanley's Cell Monitor `http://127.0.0.1:8090`).
+  - Confirm `--cam1` is actually active on the live process right after start:
+    ```bash
+    pgrep -af pickrim_bench | grep -q -- --cam1 && echo cam1 on
+    ```
+- **Terminal fallback (without `--cam1`, pinned `c66828e`):**
+  ```bash
+  ~/forgis-bench/run_kit.sh --repeat 0 --fast 2>&1 | tee -i ~/forgis-bench/logs/kit_run_$(date +%H%M%S).log
+  ```
+- **Pin summary:** Demo build is **`claude/bench-final @ 5f77d41`** (run via `http://127.0.0.1:8095` → `'Candidate run (bench-final)'` / `~/forgis-bench/run_kit_candidate.sh`, **with `--cam1`** pass-only: `cam1` pass → kit box, anything else → normal rim flip, `cam1` never rejects; **without `--black-metal-gate`**); **`~/forgis-bench/run_kit.sh` @ `c66828e`** (without `--cam1`) is the terminal fallback. Both run a pinned detached bench worktree (nothing in `/tmp`; refuses if `pickrim_bench.py` has local edits) with **`FLIP_WT = aa594ff`** (current `e29c980` `config/floor.json`), **`FORGIS_REPO = 6bc0c64`** (`defect.py` + untracked `model_live.json`), **`--grip-force 25`**, `--mode kit --colour any --rim-wall east --auto --air-margin 0.010 --wall-model height` (`--fast-descent` stays **off**).
 - **Do NOT pass `--detector` with `c66828e`:** M1/M2 obstacle-map and veto fixes landed later in PR #67 (`ac43bec`).
 - **Verify BOTH worktree pins and current `config/floor.json` before launch:**
   ```bash
-  git -C <bench-worktree> rev-parse --short HEAD          # claude/bench-final (2361504 / 4a08085+) or fallback c66828e
+  git -C <bench-worktree> rev-parse --short HEAD          # claude/bench-final (5f77d41) or fallback c66828e
   git -C "$FLIP_WT" rev-parse --short HEAD                # must equal aa594ff
   git -C "$FLIP_WT" hash-object config/floor.json         # must start with e29c980
   ```

@@ -1,7 +1,7 @@
 # Physical-AI Pipeline & Safety Architecture — Switchgear Kitting (`UR12e_2`)
 
 **Forgis × NVIDIA Physical AI Hackathon — Challenge 3 (Switchgear Kitting)**  
-*Judged demo: scripted, calibrated kitting bench; no learned policy drives the arm. NVIDIA tools tried: GR00T N1.7, Isaac Sim, Cosmos Reason (Cosmos3-Nano), Flora.*  
+*Judged demo: opening learned approach + hover by GR00T N1.7-3B (`B3`, trained with own teleop demos + Isaac Sim), followed by the scripted, force-guarded kitting bench (`claude/bench-final @ 5f77d41`). Tried (not in demo): Flora, Cosmos Reason (`Cosmos3-Nano`), YOLO11-seg. Not used: Cosmos Transfer, Cosmos Curator, Isaac Lab, whole autonomous pipeline.*  
 *Companion docs on `main`: [docs/DEMO_RUNBOOK.md](docs/DEMO_RUNBOOK.md) (live operator procedures) · [docs/PITCH_OUTLINE.md](docs/PITCH_OUTLINE.md) (judge presentation outline).*
 
 ---
@@ -10,7 +10,9 @@
 
 Switchgear kitting on `UR12e_2` requires picking intact blue, black, and beige DIN-rail terminal blocks (RS PRO 878-7496 & Wieland WTN 4) from a jumbled grey source bin into the green kit tray while rejecting defective blocks into the blue reject bin and protecting scarce colours (**1 good beige block** in the 20-block set). End-to-end VLAs at `640×480` cannot reliably resolve 2–3 mm screw, crack, or rail-foot defects or enforce deterministic fail-closed rejection.
 
-**What actually runs in the judged demo:** The judged demo runs our **scripted, calibrated kitting bench** (`~/forgis-bench/run_kit.sh --repeat 0 --fast`), with **no natural-language order and no 5-block quota** — it inspects and kits intact blocks (`--colour any`) and rejects defects **until the bin is empty, only blocks it can't reach are left (`cam1` keep-out band, or 3 failed cycles in a row), or the run is stopped**. Learned policies (`GR00T N1.7`), `Isaac Sim`, `Cosmos Reason (Cosmos3-Nano)`, and `Flora` were **TRIED** during the hackathon (documented honestly in §4 and §5.4) and do **not** drive the arm in the judged demo.
+**What actually runs in the judged demo:** The judged demo runs in **two clean sequential segments** (single-controller handoff, no hands on parts):
+1. **Opening learned approach + hover (`~75 s` arm time / `~1.5–2 min` total, Yubo's laptop):** **GR00T N1.7-3B (`B3`)** (`yubo/groot-target-trial @ 9ce5cdb` with PR #75 source-bin wall fence active, served on `gpu-f` via port `5581`) flies from `source_above` to hover above a central block (`>= 7 cm` from walls) selected by read-only `pick_target.py`, then returns home. **`B3` drives ONLY this opening approach + hover; grasp and kitting are scripted.**
+2. **Scripted, force-guarded kitting (`Stanley's laptop`):** Stanley's kit launcher (`http://127.0.0.1:8095` → preset `'Candidate run (bench-final)'` / `~/forgis-bench/run_kit_candidate.sh`, running **`claude/bench-final @ 5f77d41`** with `--cam1` pass-only and without `--black-metal-gate`; terminal fallback `~/forgis-bench/run_kit.sh` at `c66828e` without `--cam1`), with **no natural-language order and no 5-block quota** — it inspects and kits intact blocks (`--colour any`) and rejects defects **until the bin is empty, only blocks it can't reach are left (`cam1` keep-out band, or 3 failed cycles in a row), or the run is stopped**.
 
 ### 1.1 Judged Demo Pin & Branch Status Matrix
 
@@ -18,13 +20,14 @@ To avoid operator confusion about which flags or safety features are active in t
 
 | Component / Capability | Exact Pin / Branch Status | What Is Active |
 |---|---|---|
-| **Judged demo candidate** (`~/forgis-bench/run_kit.sh --repeat 0 --fast`) | **`claude/bench-final`** (`2361504` / final SHA from Stanley's claude, `4a08085` or later; **`c66828e`** is the fallback), **`FLIP_WT = aa594ff`** + current **`e29c980`** `config/floor.json`, **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + untracked `data/inspector/model_live.json`) | `--fast` ON, `--fast-descent` OFF, `--grip-force 25`, **`--cam1` ON in pass-only mode** (`cam1` pass → kit, else rim flip; off on `c66828e` fallback), **without `--black-metal-gate`**, `--cam1-wall 0.07` (7 cm) ON, `--rim-wall east` (west fallback), `--wall-model height`, `--air-margin 0.010`, PR #53 `STOP_LATCH` & `RunAborted`. **No GR00T, Cosmos, or `--detector`**; PR #49 & PR #56 capsules are **absent** from `6bc0c64`/`aa594ff` |
+| **Judged demo opening (GR00T `B3` approach + hover)** | **`yubo/groot-target-trial @ 9ce5cdb`** (Yubo's laptop; PR #75 wall fence active; `B3` weights `HiPeople/forgis-groot-target` served on `gpu-f` port `5581`; Jetson frame server `:5570`) | Drives **ONLY** the opening approach + hover (`go_home` → `pick_target.py` → `try_learned_stage1.py` → `go_home`, `~75 s` arm time; skips cleanly if no block clears `7 cm` from walls). Web STOP = Yubo's monitor (`127.0.0.1:8090` on Yubo's laptop) |
+| **Judged demo kitting candidate** (`http://127.0.0.1:8095` → `'Candidate run (bench-final)'` / `~/forgis-bench/run_kit_candidate.sh`) | **`claude/bench-final @ 5f77d41`** (**`~/forgis-bench/run_kit.sh` @ `c66828e`** is the terminal fallback without `--cam1`), **`FLIP_WT = aa594ff`** + current **`e29c980`** `config/floor.json`, **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + untracked `data/inspector/model_live.json`) | `--fast` ON, `--fast-descent` OFF, `--grip-force 25`, **`--cam1` ON in pass-only mode** (`cam1` pass → kit, else rim flip; off on `c66828e` fallback), **without `--black-metal-gate`**, `--cam1-wall 0.07` (7 cm) ON, `--rim-wall east` (west fallback), `--wall-model height`, `--air-margin 0.010`, PR #53 `STOP_LATCH` & `RunAborted`. **No Cosmos or `--detector`**; PR #49 & PR #56 capsules are **absent** from `6bc0c64`/`aa594ff` |
 | `origin/main` (`cefce3b`) | **On `main`** (`cefce3b`, incl. PRs #49, #55, #56, #57, #59, #60, #71, #72–#74, #76) | `scripts/cell_monitor.py` (`STOP_LATCH` writer run alongside the demo), `scripts/summarize_kit_run.py` (PR #71, sums multiple `kit_run_*.log` files), presenter demo card (PR #76), `KittingOrchestrator` + `operator_ui.py` + `/present` (not in the judged demo), `forgis/fk.py` (PR #56 keep-out capsules off by default), `forgis/defect.py` (PR #49 on `main` only — not in `6bc0c64` demo pin), `scripts/jetson_frame_server.py`, `scripts/pipeline.sh`, `docs/DEMO_RUNBOOK.md` |
-| `claude/pickrim-bench` head (`39678ee`, PR #48) | **Bench development branch** (includes merged **PR #66** `b673713` opt-in `--run-status` & **PR #67** `ac43bec` `--detector` M1/M2 fixes) | Separate from the judged demo candidate `claude/bench-final` and fallback `c66828e`; do **not** pass `--detector` with `c66828e` |
-| `claude/bench-cam1` (`980ea0d`) / `yubo/cam1-inspect` | **Underlying `cam1` inspection work** (integrated pass-only into `claude/bench-final`) | `cam1` runs in **pass-only** mode on `claude/bench-final`; on fallback `c66828e`, `cam1` never presents and `MotionError` is caught and followed by a rim flip |
-| Open reviewed PRs (not in the demo pin) | **Open PRs:** `#34` (`d8569e6`), `#50` (`7174e0c`), `#54` (`1ef0e08`), `#62` (`6eb47b8`), `#75` (`4f14bda`, learned loop's source-bin wall fence — reviewed, not merged) | Reviewed engineering work outside the frozen judged demo pins |
+| `claude/pickrim-bench` head (`39678ee`, PR #48) | **Bench development branch** (includes merged **PR #66** `b673713` opt-in `--run-status` & **PR #67** `ac43bec` `--detector` M1/M2 fixes) | Separate from the judged demo build `claude/bench-final @ 5f77d41` and fallback `c66828e`; do **not** pass `--detector` with `c66828e` |
+| `claude/bench-cam1` (`980ea0d`) / `yubo/cam1-inspect` | **Underlying `cam1` inspection work** (integrated pass-only into `claude/bench-final @ 5f77d41`) | `cam1` runs in **pass-only** mode on `claude/bench-final @ 5f77d41`; on fallback `c66828e`, `cam1` never presents and `MotionError` is caught and followed by a rim flip |
+| Open reviewed PRs (not in the bench pin) | **Open PRs:** `#34` (`d8569e6`), `#50` (`7174e0c`), `#54` (`1ef0e08`), `#62` (`6eb47b8`), `#75` (`4f14bda`, learned loop's source-bin wall fence — active in Yubo's `9ce5cdb` opening segment, reviewed/not yet merged to `main`) | Reviewed engineering work outside `main` / the frozen bench pin |
 
-### 1.2 Live Kit Bench Cycle (`claude/bench-final` Candidate / `c66828e` Fallback — Judged Demo)
+### 1.2 Live Kit Bench Cycle (`claude/bench-final @ 5f77d41` / `c66828e` Fallback — Judged Demo)
 
 The judged demo executes a deterministic closed-loop cycle on `UR12e_2`:
 
@@ -53,7 +56,14 @@ Independently of the bench, `main` contains `forgis/orchestrator.py:KittingOrche
 
 ```mermaid
 flowchart LR
-    subgraph Demo["Judged Demo: Scripted Kit Bench (claude/bench-final w/ --cam1 pass-only; fallback c66828e)"]
+    subgraph Opening["Judged Demo Part 1: GR00T B3 Opening (yubo/groot-target-trial @ 9ce5cdb + PR #75 Wall Fence)"]
+        REC["Own Teleop Demos + Hand QA / build_b3.py (FINAL)"] --> CONV["mcap_to_lerobot.py (15 fps, cam1 Crop)"]
+        SIM["NVIDIA Isaac Sim 6.2 (FINAL: B/B3/B4 training + 30 sim rollouts)"] --> TRAIN
+        CONV --> TRAIN["NVIDIA GR00T N1.7-3B Post-Training (FINAL: B3 on gpu-f:5581)"]
+        TRAIN --> TRY["try_learned_stage1.py (Opening Approach + Hover ONLY: 14 mm XY rehearsal)"]
+    end
+
+    subgraph Demo["Judged Demo Part 2: Scripted Kit Bench (claude/bench-final @ 5f77d41 w/ --cam1 pass-only; fallback c66828e)"]
         SUR["Survey (cam2 cell.image + FastSAM-s)"] --> PLAN["Plan / Nudge (3 N contact, --cam1-wall 7 cm ON)"]
         PLAN --> INSPB["Hover Inspect (defect.py @ 6bc0c64 + model_live.json)"]
         INSPB --> GRIP["Guarded Grip (8 N Fz, --grip-force 25, --fast ON, --fast-descent OFF)"]
@@ -66,18 +76,13 @@ flowchart LR
         RIM --> JAW
     end
 
+    TRY -. "go_home -> single-controller handoff" .-> SUR
     MON["Cell Monitor (:8090, origin/main: writes STOP_LATCH in ~0.5 ms)"] -. "Local ~/.forgis/stop_latch" .-> Demo
 
-    subgraph Tried["Physical-AI Data Flywheel (TRIED / NOT USED — Not in the Demo)"]
-        REC["Real MCAP Demos + Hand QA / build_b3.py (TRIED)"] --> CONV["mcap_to_lerobot.py (15 fps, cam1 Crop)"]
-        CONV --> FLORA["NVIDIA Flora Rewarder (TRIED: filtered Run 2's 13 demos)"]
-        TRANS["NVIDIA Cosmos Transfer 2.5 (NOT USED)"]
-        SIM["NVIDIA Isaac Sim 6.2 (TRIED: B/B3/B4 training + 30 sim rollouts)"] --> TRAIN
-        CONV --> TRAIN["NVIDIA GR00T N1.7 3B Post-Training (TRIED: 3b, B3, B4)"]
-        TRAIN --> SERVE["scripts/groot_server.py (ZMQ + JPEG)"]
-        TRY["scripts/try_learned_stage1.py (Standalone Live Rollouts)"]
-        SERVE -. "TRIED live (3b, B3), not in the demo" .-> TRY
+    subgraph Tried["TRIED / NOT USED (Not in the Demo)"]
+        FLORA["NVIDIA Flora Rewarder (TRIED: filtered Run 2's 13 demos)"]
         CR["NVIDIA Cosmos Reason: Cosmos3-Nano (TRIED: vLLM + unmerged forgis/cosmos_reason.py)"]
+        TRANS["NVIDIA Cosmos Transfer / Curator / Isaac Lab (NOT USED)"]
     end
 ```
 
@@ -139,25 +144,28 @@ Every motion is guarded pre-execution across both the **judged demo bench pins (
 
 ---
 
-## 4. Data Flywheel & NVIDIA Stack (TRIED / NOT USED — Not in the Judged Demo)
+## 4. Data Flywheel & NVIDIA Stack (`FINAL` Opening + `TRIED` / `NOT USED`)
 
-One script (`scripts/pipeline.sh` on `main`) orchestrates training experiments on Brev **NVIDIA RTX PRO 6000 (96 GB, `sm_120`)** (`docs/BREV_QUICKSTART.md`). **None of the learned models below drive the arm in the judged demo:**
+One script (`scripts/pipeline.sh` on `main`) orchestrates training experiments on Brev **NVIDIA RTX PRO 6000 (96 GB, `sm_120`)** (`docs/BREV_QUICKSTART.md`). **GR00T N1.7-3B (`B3`), trained with our own teleop demos + Isaac Sim 6.2, drives ONLY the opening learned approach + hover segment of the judged demo; grasp, inspection, and kitting are scripted:**
 
-1. **Real Demo Recording & Conversion (`scripts/mcap_to_lerobot.py`, `scripts/qa_episodes.py` — TRIED):**
-   - Recorded real `UR12e_2` Stage-1 demos, synced from GCS, manually QA-filtered (`GCS_EXCLUDE`, label fixes in `config/episode_tasks.json`), time-warped (`build_b3.py`), and converted to 15 fps `640×480` LeRobot v2 MP4s with `cam1` crop parity (`forgis/camera_view.py`). No Cosmos Curator was used.
-2. **NVIDIA Flora Rewarder (`scripts/flora_steps.py` — TRIED):**
+1. **Own Demonstrations & Conversion (`scripts/mcap_to_lerobot.py`, `scripts/qa_episodes.py` — `FINAL` for `B3` opening):**
+   - Recorded real `UR12e_2` Stage-1 demos, synced from GCS, manually QA-filtered (`GCS_EXCLUDE`, label fixes in `config/episode_tasks.json`), time-warped (`build_b3.py`), and converted to 15 fps `640×480` LeRobot v2 MP4s with `cam1` crop parity (`forgis/camera_view.py`). **No Cosmos Curator was used.**
+2. **NVIDIA Flora Rewarder (`scripts/flora_steps.py` — `TRIED`, not in demo):**
    - Graded real Stage-1 demos against our PR #24 hover rubric (`REWARDER_RUBRICS`): 8 newer demos scored `2.7–3.9`, 6 earlier demos scored `2.3–3.5`, failed approach `172846` scored `1.0`. Rewarder filtered **Run 2's 13 demos**; not in the judged demo.
-3. **NVIDIA Isaac Sim 6.2 Digital Twin (`sim/` on `gpu-f` — TRIED):**
+3. **NVIDIA Isaac Sim 6.2 Digital Twin (`sim/` on `gpu-f` — `FINAL` for `B3` opening):**
    - Factory-calibrated `UR12e_2` twin with pink fingertips (`sim/cell.yaml`), `cam2.json` fisheye match (`0.7 px` median; `0.53 px` RMS locally), and CAD terminal blocks (`assets/cad/`).
    - Generated synthetic Stage-1 episodes used in **`B` / `B3` / `B4`** training (`28 mm/s` median vs `29 mm/s` real) and ran sim evaluation on **`B3` / `B4`** (**`30 rollouts = 10 unseen scenes × 3 colours`**; e.g., `v6` fixed descent `0/30` floor trips alongside `0/30` hits; **B4** sim-best achieved **`30/30` within `30 mm`** in sim/offline evaluation).
-4. **NVIDIA Cosmos Transfer 2.5 (`scripts/transfer_hook.py` — NOT USED):**
+4. **NVIDIA Cosmos Transfer 2.5 (`scripts/transfer_hook.py` — `NOT USED`):**
    - **NOT USED** (never ran). Integration hook/config exists in the repository (`docs/TRANSFER_RUN.md`), but neither Cosmos Transfer nor Cosmos Curator was ever run.
-5. **NVIDIA GR00T N1.7 3B Post-Training (`nvidia/GR00T-N1.7-3B` — TRIED, not in the demo):**
-   - **Run 1 / Run 2:** Initial pipeline checks (`checkpoint-2000`, `173537` MAE `0.014`; `checkpoint-3000`, 13 Flora-filtered demos, `190229` MAE `0.0139 rad` / MSE `0.00093`, `96 ms` ZMQ+JPEG median RTT, `6.6 GB` VRAM).
-   - **Run `3b` (real-only, `gpu-a:5560` — TRIED live):** Zero fence trips, smooth approach & `30 s` hover hold at TCP `z = 0.134–0.146 m` (`xy` drift `1–2 cm`), **but went to remembered spots** (no target selection).
-   - **B3 (`yubo/groot-target-trial @ 8faf2cb`, private HF weights `HiPeople/forgis-groot-target` — TRIED live):** Target-conditioned policy trained with Isaac Sim synthetic episodes (`B`/`B3`); across **3 live target placements** on `UR12e_2`, landed **`26 mm`**, **`21 mm` (after one continue)**, and **`33 mm` (still descending at `10 s` limit)** from target with **zero safety-fence trips**. **Not in the demo** (no bin-wall check yet — PR #75 `@ 4f14bda` adds the learned loop's source-bin wall fence, reviewed, not merged).
-   - **B4 (TRIED sim/offline only):** Sim-best checkpoint achieving **`30/30` within `30 mm`** across `30` sim rollouts (`10` unseen scenes × `3` colours); offline/sim only, not in the demo.
-6. **NVIDIA Cosmos Reason (`Cosmos3-Nano` — TRIED, not in the demo):**
+5. **NVIDIA GR00T N1.7 3B Post-Training (`nvidia/GR00T-N1.7-3B` — `FINAL` for opening approach + hover ONLY):**
+   - **B3 (`yubo/groot-target-trial @ 9ce5cdb` with PR #75 wall fence active, private HF weights `HiPeople/forgis-groot-target`, served on `gpu-f` port `5581` — `IN DEMO` opening segment):**
+     - **CLEAN Live Rehearsal (`13 Dec 15:36` Swiss):** read-only `pick_target.py` selected central black `(0.230, 0.583)` **`113 mm`** from nearest wall → `9` chunks → **`14 mm` XY error** (`121 -> 67 -> 27 -> ... -> 17 -> 14 mm`), settled at **`TCP z = 0.103 m`**, **zero fence trips**, **zero wall refusals**, **`~75 s` arm time** (`~1.5–2 min` with typing).
+     - Earlier 3 live placements (`8faf2cb`): **`26 mm`**, **`21 mm` (after one continue)**, and **`33 mm` (still descending at `10 s` limit)**, zero fence trips.
+     - **Scope:** Drives **ONLY** the opening approach + hover (`~1.5–2 min`); grasp, inspection, and kitting are scripted.
+   - **Run `3b` (real-only, `gpu-a:5560` — `TRIED` live, not in demo):** Zero fence trips, smooth approach & `30 s` hover hold at TCP `z = 0.134–0.146 m` (`xy` drift `1–2 cm`), **but went to remembered spots** (no target selection).
+   - **Run 1 / Run 2 (`TRIED`):** Initial pipeline checks (`checkpoint-2000`, `173537` MAE `0.014`; `checkpoint-3000`, 13 Flora-filtered demos, `190229` MAE `0.0139 rad` / MSE `0.00093`, `96 ms` ZMQ+JPEG median RTT, `6.6 GB` VRAM).
+   - **B4 (`TRIED` sim/offline only):** Sim-best checkpoint achieving **`30/30` within `30 mm`** across `30` sim rollouts (`10` unseen scenes × `3` colours); offline/sim only, not in the demo.
+6. **NVIDIA Cosmos Reason (`Cosmos3-Nano` — `TRIED`, not in demo):**
    - **`Cosmos3-Nano`** was **TRIED** for natural-language instruction parsing via **a vLLM-served Cosmos3-Nano and an unmerged client patch (`forgis/cosmos_reason.py`)**, **not** used in the judged demo.
    - The `Cosmos-Reason2-8B` UI explainer and `scripts/eval_cosmos_gate.py` gate were **NOT run** in the demo.
 
@@ -171,13 +179,13 @@ All figures below are strictly measured on `UR12e_2`, real captured frames, or B
 
 | Component | Experiment / Verification | Verified Measurement | Status / Evidence |
 |---|---|---|---|
-| **Judged Demo Calibration & Pin (`UR12e_2`)** | `touch_off.py show` inside `FLIP_WT = aa594ff`, PR #55 bin re-measure, `cell_monitor` (`origin/main` `cefce3b`) | `touch_off.py show` = **`READY`**; `config/floor.json` hash **`e29c980...`** (`2026-12-13 06:52 CET`); FK **`0.005 mm` / `0.0003°`**; `cam2` **`0.246 px` RMS**; closed tip `0.272 m` within **`0.3 mm`** (`±3 mm` soft-tip budget); Cell Monitor `STOP_LATCH` file write **`~0.5 ms`** | **IN DEMO** — `aa594ff`, `claude/bench-final` / `c66828e`, `config/floor.json`, `scripts/cell_monitor.py` |
+| **Judged Demo Opening: GR00T N1.7-3B (`B3` @ `9ce5cdb` + PR #75 Wall Fence)** | **CLEAN live rehearsal (`13 Dec 15:36` Swiss)** + 3 earlier live placements (`8faf2cb`) + `B3`/`B4` sim eval (`30 rollouts = 10 unseen scenes × 3 colours`) | **Live rehearsal (`13 Dec 15:36` Swiss):** picked central black `(0.230, 0.583)` `113 mm` from walls → 9 chunks → **`14 mm` XY error** (`121 -> 67 -> 27 -> ... -> 17 -> 14 mm`), settled at **`TCP z = 0.103 m`**, **0 fence trips**, **0 wall refusals**, **`~75 s` arm time** (`~1.5–2 min` total). Earlier 3 live trials: **`26 mm` / `21 mm`** (after one continue) / **`33 mm`** (still descending at `10 s` limit). **B4 sim-best:** `30/30` within `30 mm` (sim-only) | **IN DEMO (opening approach + hover ONLY)** — `yubo/groot-target-trial @ 9ce5cdb`, HF `HiPeople/forgis-groot-target`, PR #75 wall fence |
+| **Judged Demo Calibration & Pin (`UR12e_2`)** | `touch_off.py show` inside `FLIP_WT = aa594ff`, PR #55 bin re-measure, `cell_monitor` (`origin/main` `cefce3b`) | `touch_off.py show` = **`READY`**; `config/floor.json` hash **`e29c980...`** (`2026-12-13 06:52 CET`); FK **`0.005 mm` / `0.0003°`**; `cam2` **`0.246 px` RMS**; closed tip `0.272 m` within **`0.3 mm`** (`±3 mm` soft-tip budget); Cell Monitor `STOP_LATCH` file write **`~0.5 ms`** | **IN DEMO** — `aa594ff`, `claude/bench-final @ 5f77d41` / `c66828e`, `config/floor.json`, `scripts/cell_monitor.py` |
 | **Live Hover-Framed Defect Inspector (`model_live.json`)** | Live bench-framed `cam2` evaluation (`forgis/defect.py` @ `6bc0c64` + untracked `model_live.json`, no PR #49 in demo pin) | **`9/9` good close-ups pass (0 false rejects)**; **`12/15` defect close-ups; by block `3` of `6` open-face defects caught** (misses: `black 1`, `black 3`, `beige 1`; `blue 3` is a closed-side limit, §5.2). *(Earlier Sat 20:55 `data/blocks_test` 36-shot baseline: `36/36` colour, `27/27` good pass, `3/6` defects caught)* | **IN DEMO** — `6bc0c64` (`forgis/defect.py`), `data/inspector/model_live.json` |
-| **Dress Rehearsal & Demo Runs (`run_kit.sh --repeat 0 --fast`)** | Dress rehearsal (`13 Dec 14:00–14:17 Swiss`, `c66828e`, 9 random blocks); demo candidate `claude/bench-final` (`2361504` / `4a08085+`) with `--cam1` pass-only, without `--black-metal-gate`; `c66828e` fallback | **Rehearsal (`13 Dec 14:00–14:17 Swiss`, `c66828e`, 9 random blocks):** **`5` sorted at `16 min`** (`4` right, `1` wrong: defective `beige 1` kitted, a known `cam2` miss), **`4` left** (`2` in keep-out, `2` blocked); **`11/11` grips held at `25 N`**; **no halts**; **monitor web STOP halted the run**. Final counts/timings come from `kit_run_*.log` via **`scripts/summarize_kit_run.py`** (PR #71 on `main`) | **IN DEMO** — `claude/bench-final` (fallback `c66828e`), `~/forgis-bench/run_kit.sh`, `scripts/summarize_kit_run.py` |
-| **GR00T N1.7 B3 & B4 (`yubo/groot-target-trial @ 8faf2cb`)** | Target-conditioned Stage-1 rollouts on `UR12e_2` (`B3`) and Isaac Sim (`B3`/`B4`, `30 rollouts = 10 unseen scenes × 3 colours`) | **B3 live (3 placements):** **`26 mm`**, **`21 mm`** (after one continue), **`33 mm`** (still descending at `10 s` limit), **0 fence trips** (no bin-wall check yet; PR #75 `@ 4f14bda` adds the learned loop's source-bin wall fence, reviewed, not merged). **B4 sim-best:** **`30/30` within `30 mm`** (offline/sim only) | **TRIED (not in demo)** — `yubo/groot-target-trial @ 8faf2cb`, HF `HiPeople/forgis-groot-target` |
+| **Dress Rehearsal & Kit Bench (`claude/bench-final @ 5f77d41` / `c66828e`)** | Dress rehearsal (`13 Dec 14:00–14:17 Swiss`, `c66828e`, 9 random blocks); demo build `claude/bench-final @ 5f77d41` via kit launcher (`http://127.0.0.1:8095` → `'Candidate run (bench-final)'` / `~/forgis-bench/run_kit_candidate.sh`, `--cam1` pass-only, without `--black-metal-gate`); `~/forgis-bench/run_kit.sh` @ `c66828e` fallback | **Rehearsal (`13 Dec 14:00–14:17 Swiss`, `c66828e`, 9 random blocks):** **`5` sorted at `16 min`** (`4` right, `1` wrong: defective `beige 1` kitted, a known `cam2` miss), **`4` left** (`2` in keep-out, `2` blocked); **`11/11` grips held at `25 N`**; **no halts**; **monitor web STOP halted the run**. Final counts/timings come from `kit_run_*.log` via **`scripts/summarize_kit_run.py`** (PR #71 on `main`) | **IN DEMO** — `claude/bench-final @ 5f77d41` (fallback `c66828e`), `http://127.0.0.1:8095`, `scripts/summarize_kit_run.py` |
 | **GR00T N1.7 Run `3b` & Run 1/2 (`gpu-a`)** | Real-only Stage-1 live rollout (`3b`) & open-loop checks (Run 1/2) | **`3b` live:** 0 fence trips, `30 s` hold at `z = 0.134–0.146 m` (`xy` `1–2 cm`), **went to remembered spots** (no target selection). Run 2 (`checkpoint-3000`, 13 Flora-filtered demos): `190229` MAE `0.0139 rad`, `96 ms` RTT | **TRIED (not in demo)** — `scripts/try_learned_stage1.py`, `scripts/pipeline.sh` |
-| **Isaac Sim 6.2 (`gpu-f`) & Flora (`PR #24`)** | Synthetic episodes in `B`/`B3`/`B4` training + `B3`/`B4` sim eval (`30 rollouts = 10 unseen scenes × 3 colours`); Flora Rewarder | Fisheye `0.7 px` median; `v6` `0/30` floor trips alongside `0/30` hits; B4 `30/30` within `30 mm`; Flora scored `2.7–3.9` / `2.3–3.5` good vs `1.0` failure `172846` (**filtered Run 2's 13 demos**) | **TRIED (not in demo)** — `sim/isaac/`, `scripts/flora_steps.py` |
-| **`cam1` Underside Inspection (Pass-Only on `claude/bench-final`)** | Live 13 Dec evaluation (`21` handovers at `0.10 rad/s`, zero safety trips) + 6-block refit | **`cam1` is ON in pass-only mode** (`cam1` pass → kit box; anything else → normal rim flip; `cam1` never rejects). Live 13 Dec its 3-block blue model called **2 of 3 new good blues `"defect"` (held turned 180°)** and a 6-block refit failed leave-one-block-out; black/beige have no `cam1` model (rim flip). Off on `c66828e` fallback | **IN DEMO (pass-only on `claude/bench-final`; off on `c66828e` fallback)** — `claude/bench-final`, `claude/bench-cam1` (`980ea0d`), `yubo/cam1-inspect` |
+| **Isaac Sim 6.2 (`gpu-f`) & Flora (`PR #24`)** | Synthetic episodes in `B`/`B3`/`B4` training + `B3`/`B4` sim eval (`30 rollouts = 10 unseen scenes × 3 colours`); Flora Rewarder | Fisheye `0.7 px` median; `v6` `0/30` floor trips alongside `0/30` hits; B4 `30/30` within `30 mm`; Flora scored `2.7–3.9` / `2.3–3.5` good vs `1.0` failure `172846` (**filtered Run 2's 13 demos**) | **Isaac Sim: IN DEMO (`B3` training); Flora: TRIED (not in demo)** — `sim/isaac/`, `scripts/flora_steps.py` |
+| **`cam1` Underside Inspection (Pass-Only on `claude/bench-final @ 5f77d41`)** | Live 13 Dec evaluation (`21` handovers at `0.10 rad/s`, zero safety trips) + 6-block refit | **`cam1` is ON in pass-only mode** (`cam1` pass → kit box; anything else → normal rim flip; `cam1` never rejects). Live 13 Dec its 3-block blue model called **2 of 3 new good blues `"defect"` (held turned 180°)** and a 6-block refit failed leave-one-block-out; black/beige have no `cam1` model (rim flip). Off on `c66828e` fallback | **IN DEMO (pass-only on `5f77d41`; off on `c66828e` fallback)** — `claude/bench-final @ 5f77d41`, `claude/bench-cam1` (`980ea0d`), `yubo/cam1-inspect` |
 | **YOLO11-seg Pile Detector (`--detector`)** | Hand-audited on 8 exam pile photos (`112` blocks, `846` real cut-outs) | **`~100/112` (`89%`) colour+side right**, **`~96%` precision**, `2–3` wrong side, `10` missed (`12–14/14` vs FastSAM `3–13/14`); M1/M2 fixes in PR #67 (`ac43bec`, after `c66828e`) | **TRIED (not in demo; do not pass with `c66828e`)** — `claude/pickrim-bench` (`ac43bec`) |
 
 ### 5.2 Known Optical Limitations & Honest Defect Misses
@@ -210,27 +218,30 @@ Final judged demo metrics (cycle count, `KIT`/`REJECT`/`FLIP`/`NUDGE` totals, **
 
 ### 5.4 Self-Assessment Matrix (Official Form Rows)
 
-> **No technology row is `FINAL`** — the judged demo's policy is the scripted bench (documented under Page-2 Notes below). Every NVIDIA / learned row strictly reflects `TRIED` or `NOT USED`.
+> **`FINAL` applies strictly to `GR00T N1.7-3B` (`B3`, opening approach + hover ONLY), Own Demonstrations (teleop), and Isaac Sim 6.2** (plus F/T sensing `[x] YES`). Grasp, inspection, and kitting are scripted (Page-2 Notes below).
 
 | Self-Assessment Row | Status | What Actually Ran / Evidence |
 |---|---|---|
 | **Sensing — Force / Torque (F/T)** | **`[x]` (`YES`)** | Guarded grasp descent (`|ΔFz| > 8 N`, `forgis/fallback_pick.py` @ `aa594ff`) and press-and-drag nudge contact detection (`3 N`) |
-| **Own demos (teleop / freedrive)** | **`TRIED`** | Recorded real `UR12e_2` Stage-1 demos (`mcap_to_lerobot.py`) used to train `3b` / `B3`; not used in the judged demo |
-| **Data prep & filtering** | **`TRIED`** | Manual QA (`GCS_EXCLUDE`, `config/episode_tasks.json`), `build_b3.py` time-warp, and **NVIDIA Flora Rewarder** (`filtered Run 2's 13 demos`). **Cosmos Curator: `NOT USED` (never ran)** |
+| **Own demonstrations (teleop / freedrive)** | **`FINAL`** | Real `UR12e_2` Stage-1 demos (`mcap_to_lerobot.py`, hand QA, `build_b3.py`) used to train the `B3` opening checkpoint |
+| **Data prep & filtering (`Flora`)** | **`TRIED`** | Hand QA (`GCS_EXCLUDE`, `config/episode_tasks.json`), `build_b3.py` time-warp, and **NVIDIA Flora Rewarder** (`filtered Run 2's 13 demos`). **Cosmos Curator: `NOT USED` (never ran)** |
 | **NVIDIA Cosmos Transfer** | **`NOT USED`** | Never ran (hook/config only in `scripts/transfer_hook.py`) |
-| **VLA post-training (GR00T N1.7 3B)** | **`TRIED`** | Trained & rolled out `3b` (remembered spots, 0 fence trips), **B3** (`8faf2cb`, live `26 / 21 / 33 mm`, 0 fence trips), and **B4** (`30/30` within `30 mm` across `10 unseen scenes × 3 colours`, sim-only); none drive the arm in the demo |
+| **VLA post-training (GR00T N1.7-3B)** | **`FINAL`** *(opening approach + hover ONLY)* | **B3** (`yubo/groot-target-trial @ 9ce5cdb`, PR #75 wall fence active, `gpu-f:5581`) drives **ONLY** the opening approach + hover (`13 Dec 15:36` live rehearsal: **`14 mm` XY error**, settled at `TCP z = 0.103 m`, 0 fence trips, `~75 s` arm time; earlier 3 trials `26 / 21 / 33 mm`). Grasp and kitting are scripted |
 | **NVIDIA Isaac Lab RL** | **`NOT USED`** | Scoped out (`PLAN.md §2.1`); manipulation uses calibrated guarded motion |
-| **NVIDIA Isaac Sim** | **`TRIED`** | Isaac Sim 6.2 (`gpu-f`, `0.7 px` fisheye match): synthetic episodes in `B`/`B3`/`B4` training and `B3`/`B4` sim eval (`30 rollouts = 10 unseen scenes × 3 colours`); not in the demo |
+| **NVIDIA Isaac Sim** | **`FINAL`** | Isaac Sim 6.2 (`gpu-f`, `0.7 px` fisheye match): synthetic episodes in `B`/`B3`/`B4` training (backing the live `B3` opening policy) and `B3`/`B4` sim eval (`30 rollouts = 10 unseen scenes × 3 colours`) |
 | **NVIDIA Cosmos Reason (`Cosmos3-Nano`)** | **`TRIED`** | Tried for NL instruction parsing via **a vLLM-served Cosmos3-Nano and an unmerged client patch (`forgis/cosmos_reason.py`)**, not in the demo. `Cosmos-Reason2-8B` explainer & gate were **not** run |
-| **Whole pipeline autonomous (learned)** | **`NOT USED`** | Judged demo is driven by the scripted bench, not an autonomous learned policy |
+| **YOLO11-seg pile detector (`--detector`)** | **`TRIED`** | Hand-audited `~100/112` (`89%`) colour+side right, `~96%` precision; not in the demo |
+| **Whole pipeline autonomous (learned)** | **`NOT USED`** | `B3` drives ONLY the opening approach + hover; grasp, inspection, and kitting are scripted |
 
-#### Page-2 Notes — Scripted Judged Demo Bench
-- **Demo candidate:** `claude/bench-final` (`2361504` / final SHA from Stanley's claude, `4a08085` or later) launched via `~/forgis-bench/run_kit.sh --repeat 0 --fast` with **`--grip-force 25`**, **`--cam1` (pass-only)**, **without `--black-metal-gate`**, **`--fast-descent` off**, `--cam1-wall 0.07`, east/west rim flips, PR #53 stops; **`c66828e`** is the fallback (without `--cam1`).
+#### Page-2 Notes — Judged Demo Builds
+- **Part 1 — Learned opening (`~1.5–2 min`, Yubo's laptop):** `yubo/groot-target-trial @ 9ce5cdb` (PR #75 wall fence active), `B3` served on `gpu-f` port `5581`, Jetson frame server `:5570`, web STOP = Yubo's monitor `127.0.0.1:8090`.
+- **Part 2 — Scripted kitting (`Stanley's laptop`):** Kit launcher `http://127.0.0.1:8095` → preset **`'Candidate run (bench-final)'`** (`~/forgis-bench/run_kit_candidate.sh`), running **`claude/bench-final @ 5f77d41`** with **`--cam1` (pass-only)**, **without `--black-metal-gate`**, `--fast` ON, `--fast-descent` OFF, `--grip-force 25`, `--cam1-wall 0.07`, east/west rim flips, PR #53 stops; terminal fallback **`~/forgis-bench/run_kit.sh` @ `c66828e`** (without `--cam1`).
 - **Companion pins:** **`FLIP_WT = aa594ff`** + current **`e29c980`** `config/floor.json`, **`FORGIS_REPO = 6bc0c64`** (`forgis/defect.py` + untracked `data/inspector/model_live.json`), and **`scripts/cell_monitor.py`** (`origin/main` `cefce3b`, `STOP_LATCH`).
 
 ---
 
 ## 6. Attribution & License Compliance
 
-- **NVIDIA tools tried (not in the judged demo):** **NVIDIA Cosmos Reason (`Cosmos3-Nano`)**, **NVIDIA Isaac GR00T N1.7** (`nvidia/GR00T-N1.7-3B`), **NVIDIA Isaac Sim 6.2**, and **NVIDIA Flora** (`nvidia/Flora-Rewarder`).
+- **NVIDIA tools in the judged demo (opening approach + hover):** **NVIDIA Isaac GR00T N1.7** (`nvidia/GR00T-N1.7-3B`, `B3`) and **NVIDIA Isaac Sim 6.2**.
+- **NVIDIA tools tried (not in the judged demo):** **NVIDIA Cosmos Reason (`Cosmos3-Nano`)** and **NVIDIA Flora** (`nvidia/Flora-Rewarder`).
 - **Not used:** **NVIDIA Cosmos Transfer**, **NVIDIA Cosmos Predict**, **NVIDIA Cosmos Guardrail**, **NVIDIA Cosmos Curator**, and **NVIDIA Isaac Lab** were **not used**.
