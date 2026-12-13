@@ -68,6 +68,7 @@ RECOVERABLE_STAGE2_ERRORS: frozenset[str] = frozenset(
         "wall_clearance",
         "tilted_hover",
         "hover_target_mismatch",
+        "inspected_target_unpickable",
         "cam2_unavailable",
     }
 )
@@ -1692,6 +1693,7 @@ class KittingOrchestrator:
         self.fallback_runner: PolicyRunner = fallback_runner or runner
         self.stage1_mode = stage1_mode
         self.stage2_mode = stage2_mode
+        self._learned_stage1_disabled_for_run: bool = False
         self.flip_mode = str(flip_mode)
         self.rim_wall = str(rim_wall)
         self.color_conditioned_stage1 = bool(color_conditioned_stage1)
@@ -2110,9 +2112,9 @@ class KittingOrchestrator:
             pass
 
     def _run_stage1_with_fallback(self, prompt: str, cycle: int, needed: Sequence[str]) -> tuple[StageResult, PolicyRunner]:
-        use_learned = self.stage1_mode == "learned"
+        use_learned = self.stage1_mode == "learned" and not self._learned_stage1_disabled_for_run
         primary = self.runner if use_learned else self.fallback_runner
-        src = "learned" if use_learned else "scripted"
+        src = "learned" if use_learned else ("scripted (fallback)" if self.stage1_mode == "learned" else "scripted")
         self._set_state(Stage.STAGE1_APPROACH, f"Cycle {cycle} [{src}]: {prompt}", prompt, src)
 
         def _invoke(r: PolicyRunner) -> StageResult:
@@ -2353,7 +2355,15 @@ class KittingOrchestrator:
             if self.auto_home_on_start:
                 self._set_state(Stage.HOMING, "Homing before run...", "", "")
                 self._call_go_home(self.fallback_runner)
+                if self.stage1_mode == "learned":
+                    reopen_fn = getattr(self.fallback_runner, "reopen_wide_at_safe_pose", None)
+                    if callable(reopen_fn):
+                        r_ok, r_note = reopen_fn(self._stop_event, context="home")
+                        if not r_ok:
+                            self._set_state(Stage.ERROR, f"Refused wide reopen at home before run: {r_note}", "", "")
+                            return
 
+            self._learned_stage1_disabled_for_run = False
             consecutive_misses = 0
             consecutive_hover_mismatches = 0
             consecutive_cam2_unavail = 0
@@ -2368,6 +2378,7 @@ class KittingOrchestrator:
                     break
                 if (
                     self.stage1_mode == "learned"
+                    and not self._learned_stage1_disabled_for_run
                     and (cycle > 1 or not self.auto_home_on_start)
                     and getattr(self.runner, "policy_fn", True) is not None  # no policy: stage 1 refuses, don't move
                 ):
@@ -2378,6 +2389,13 @@ class KittingOrchestrator:
                         servo_stop()  # a skipped block leaves stage 1's hover servo running; go_home needs 'ready'
                     try:
                         self._call_go_home(self.fallback_runner)
+                        # #306 #1: After a post-box-shake cycle leaves jaws at 90.6 mm, reopen wide (138 mm) cleanly at home!
+                        reopen_fn = getattr(self.fallback_runner, "reopen_wide_at_safe_pose", None)
+                        if callable(reopen_fn):
+                            r_ok, r_note = reopen_fn(self._stop_event, context="home")
+                            if not r_ok:
+                                self._set_state(Stage.ERROR, f"Refused wide reopen at home before learned stage 1: {r_note}", "", "")
+                                return
                     except Exception as exc:
                         if self._stop_event.is_set() or self._estop_latched.is_set():
                             self._set_state(Stage.STOPPED, "Stopped by operator", "", "")
@@ -2583,8 +2601,21 @@ class KittingOrchestrator:
                             self._ensure_stopped_state(f"Stopped ({s2_flip.reason})")
                             return
                         if s2_flip.error_kind in (RECOVERABLE_STAGE2_ERRORS | {"dropped_before_flip"}):
-                            is_hover_mismatch = s2_flip.error_kind == "hover_target_mismatch"
+                            is_hover_mismatch = s2_flip.error_kind in ("hover_target_mismatch", "inspected_target_unpickable")
                             is_cam2_unavail = s2_flip.error_kind == "cam2_unavailable"
+                            if (
+                                is_hover_mismatch
+                                and self.stage1_mode == "learned"
+                                and active_runner is self.runner
+                                and not self._learned_stage1_disabled_for_run
+                            ):
+                                # #306 #5 + #307: Per-RUN scripted Stage 1 fallback after first learned hover mismatch/unpickable!
+                                self._learned_stage1_disabled_for_run = True
+                                self._log_recovery(
+                                    "stage1_scripted_fallback",
+                                    f"cycle {cycle}: learned Stage 1 disabled for rest of run after flip {s2_flip.error_kind} "
+                                    f"({s2_flip.reason}); switching to scripted Stage 1",
+                                )
                             rec_action = (
                                 RouteAction(
                                     decision=RouteDecision.SKIP,
@@ -2867,8 +2898,21 @@ class KittingOrchestrator:
                         self._ensure_stopped_state(f"Stopped ({s2.reason})")
                         return
                     if s2.error_kind in RECOVERABLE_STAGE2_ERRORS:
-                        is_hover_mismatch = s2.error_kind == "hover_target_mismatch"
+                        is_hover_mismatch = s2.error_kind in ("hover_target_mismatch", "inspected_target_unpickable")
                         is_cam2_unavail = s2.error_kind == "cam2_unavailable"
+                        if (
+                            is_hover_mismatch
+                            and self.stage1_mode == "learned"
+                            and active_runner is self.runner
+                            and not self._learned_stage1_disabled_for_run
+                        ):
+                            # #306 #5 + #307: Per-RUN scripted Stage 1 fallback after first learned hover mismatch/unpickable!
+                            self._learned_stage1_disabled_for_run = True
+                            self._log_recovery(
+                                "stage1_scripted_fallback",
+                                f"cycle {cycle}: learned Stage 1 disabled for rest of run after {s2.error_kind} "
+                                f"({s2.reason}); switching to scripted Stage 1",
+                            )
                         rec_action = (
                             RouteAction(
                                 decision=RouteDecision.SKIP,

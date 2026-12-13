@@ -3575,6 +3575,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
             "wall_clearance",
             "tilted_hover",
             "hover_target_mismatch",
+            "inspected_target_unpickable",
             "cam2_unavailable",
         }
         self.assertEqual(set(RECOVERABLE_STAGE2_ERRORS), expected_recoverable)
@@ -3623,7 +3624,7 @@ class TestFallbackPickReadyUnified(unittest.TestCase):
                 self.assertGreaterEqual(lift_calls, 1)
                 self.assertEqual(snap["kit"]["placed"]["blue"], 5)
                 self.assertEqual(len(snap["kit"]["history"]), 6)
-                if kind in ("hover_target_mismatch", "cam2_unavailable"):
+                if kind in ("hover_target_mismatch", "inspected_target_unpickable", "cam2_unavailable"):
                     self.assertIsNone(snap["kit"]["history"][0]["grasp_ok"])
                     self.assertEqual(snap["kit"]["missed_grasps"], 0)
                     if kind == "cam2_unavailable":
@@ -9291,7 +9292,6 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             lift_after_shake_z_m=tcp_kit[2],
             shake_max_open_mm=85.0,
             ref_pose_name="kit_above",
-            allow_wide_reopen_after_shake=True,
         )
         self.assertTrue(ok_ff, note_ff)
         self.assertEqual(c_ff.wide_opens, 0, "(7) kit_above MUST NEVER open 140 mm after box shake!")
@@ -9703,9 +9703,10 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
             cell=c_r3, estop_cell=c_r3, calib=pinhole_calib, floor=floor_r3,
             gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
         )
-        # Hold & inspect records the 90 mm off-centre blue block's projected XY!
+        # Hold & inspect with explicit block_center_px records the 90 mm off-centre blue block's projected XY!
         v_r3, _ = fb_r3.hold_and_inspect(
-            threading.Event(), lambda _b: InspectionVerdict("blue", True, 0.98, face="open")
+            threading.Event(),
+            lambda _b: InspectionVerdict("blue", True, 0.98, face="open", block_center_px=(500.0, 240.0)),
         )
         self.assertIsNotNone(fb_r3._inspected_hover_xy)
         assert fb_r3._inspected_hover_xy is not None
@@ -10008,9 +10009,14 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         self.assertEqual(c_l4_dead.calls, 3)
 
         # ---- (5): Bright exposure (x1.6..x2.5) black & beige start guard + colour-agnostic grad_ncc>=0.45 after-lift ----
-        from forgis.fallback_pick import BLUE_SHADED_MAX_PRIM_FRAC, _bright_exposure_slot_note
+        from forgis.fallback_pick import (
+            BLUE_SHADED_MAX_MED_SAT,
+            BLUE_SHADED_MAX_PRIM_FRAC,
+            _bright_exposure_slot_note,
+        )
 
-        self.assertAlmostEqual(BLUE_SHADED_MAX_PRIM_FRAC, 0.92, places=6)
+        self.assertAlmostEqual(BLUE_SHADED_MAX_PRIM_FRAC, 0.78, places=6)
+        self.assertAlmostEqual(BLUE_SHADED_MAX_MED_SAT, 155.0, places=6)
 
         # (5a) Bright beige (glared out so cur.occupied=False) with ref->cur*2.2 returns "uncertain" (NEVER "empty"!)
         ref_beige_jpg = _synth_cam2_held_jpeg("beige", held=True, open_jaws=False, exposure=1.0)
@@ -10110,7 +10116,10 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
         orch_258 = KittingOrchestrator(
             runner=fb_258,
             fallback_runner=fb_258,
-            inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 3, delay_s=0.0),
+            inspector=MockInspector(
+                script=[InspectionVerdict("blue", True, 0.99, face="open", block_center_px=(500.0, 240.0))] * 3,
+                delay_s=0.0,
+            ),
             instruction="5 blue",
             max_cycles=2,
             inspect_log_dir=None,
@@ -10215,6 +10224,481 @@ class TestLiveHardwareUpgrades151To162(unittest.TestCase):
                 )
                 self.assertFalse(ok_hk, f"#267 hooked tip at w={pre_w} MUST refuse: {note_hk}")
                 self.assertEqual(c_hook.wide_opens, 0)
+
+    def test_306_yubo_recheck7_all_mediums_1_to_8_and_lows_1_to_3(self) -> None:
+        """Yubo 08:56 re-check 7 (#306 + #307 + #309): ALL Mediums #1-#8 + Lows 1-3."""
+        import inspect as _inspect
+        from forgis import cell as cellmod, fk
+        from forgis.fallback_pick import (
+            OPEN_JAW_SKIP_SLOT_RAW_M,
+            rotmat_to_quat_xyzw,
+        )
+        from forgis.inspector import MockInspector
+        from forgis.kit_state import InspectionVerdict, RouteDecision
+        from forgis.orchestrator import DryRunPolicyRunner, KittingOrchestrator, Stage, StageResult
+
+        fc, gc, poses = self._real_configs()
+        assert fc.source_bin is not None
+        q_sa = np.radians(poses["source_above"]["joints_deg"])
+        T_sa = fk.fk(q_sa)
+        tcp_sa = list(T_sa[:3, 3]) + rotmat_to_quat_xyzw(T_sa[:3, :3])
+        cx = 0.5 * (fc.source_bin.x_min + fc.source_bin.x_max)
+        cy = 0.5 * (fc.source_bin.y_min + fc.source_bin.y_max)
+
+        # ---- #1 + Low 3: w>=85 mm skips slot occupancy, post-shake 90.6 mm reopens 138 mm at source_above, no dead kwarg ----
+        self.assertAlmostEqual(OPEN_JAW_SKIP_SLOT_RAW_M, 0.085, places=6)
+        self.assertNotIn(
+            "allow_wide_reopen_after_shake",
+            _inspect.signature(FallbackPolicyRunner._verify_post_release_empty_and_shake).parameters,
+            "Low 3: ignored allow_wide_reopen_after_shake parameter should be removed",
+        )
+        # Open jaws at 90.6 mm (post-box-shake) with a dark black block sitting in SLOT_CORE -> PASSES start guard & reopens 138 mm!
+        slot_blk_open_jpg = _synth_cam2_held_jpeg("black", held=True, open_jaws=True)
+        hooked_open_jpg = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True, hooked_color="blue")
+
+        class _PostShakeCell:
+            def __init__(self, jpg: bytes) -> None:
+                self.q = q_sa.copy()
+                self.tcp = list(tcp_sa)
+                self.width = gc.reading_m_for_actual_mm(67.0)  # 90.6 mm raw left after KIT box shake!
+                self.jpg = jpg
+                self.wide_opens = 0
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": self.q.tolist(), "tcp_pose": list(self.tcp)}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.wide_opens += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        c_ps_ok = _PostShakeCell(slot_blk_open_jpg)
+        fb_ps_ok = FallbackPolicyRunner(cell=c_ps_ok, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_ps, note_ps = fb_ps_ok.reopen_wide_at_safe_pose(threading.Event(), context="source_above")
+        self.assertTrue(ok_ps, f"#1 post-shake 90.6 mm over dark bin/block in slot MUST pass: {note_ps}")
+        self.assertEqual(c_ps_ok.wide_opens, 1)
+        self.assertGreaterEqual(c_ps_ok.width, 0.105, "#1 MUST reopen WIDE to 138 mm at source_above!")
+
+        # Hooked pink tip at 90.6 mm is STILL refused fail-closed (0 wide opens)!
+        c_ps_hook = _PostShakeCell(hooked_open_jpg)
+        fb_ps_hook = FallbackPolicyRunner(cell=c_ps_hook, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        ok_psh, note_psh = fb_ps_hook.reopen_wide_at_safe_pose(threading.Event(), context="source_above")
+        self.assertFalse(ok_psh, f"#1 hooked pink tip at 90.6 mm MUST still refuse: {note_psh}")
+        self.assertEqual(c_ps_hook.wide_opens, 0)
+
+        # ---- #2: Near-wall descent_contact with dark wall at z_clear retries at source_above -> reopens WIDE & continues Cycle 2! ----
+        full_blue_slot_jpg = _synth_cam2_held_jpeg("blue", held=True, open_jaws=False)  # triggers slot_occupied at z_clear!
+        clean_open_jpg = _synth_cam2_held_jpeg("blue", held=False, open_jaws=True)
+        fb0_2 = FallbackPolicyRunner(cell=None, floor=fc, gripper_calib=gc, dry_run_motions=True)
+        gz_2 = fb0_2.safe_grasp_z_m(cx, cy, width_mm=46.5)
+        contact_z_2 = gz_2 + fb0_2.guarded_step_m * 0.65
+
+        class _NearWallDescentCell:
+            def __init__(self, clear_at_sa: bool = True) -> None:
+                self.q = q_sa.copy()
+                self.tcp = list(tcp_sa)
+                self.width = 0.138
+                self.at_sa = False
+                self.clear_at_sa = clear_at_sa
+                self.moved_to_sa = 0
+                self.wide_opens = 0
+
+            def state(self) -> dict:
+                fz = -15.0 if self.tcp[2] <= contact_z_2 else 0.0
+                return {
+                    "mode": "ready",
+                    "moving": False,
+                    "position": self.q.tolist(),
+                    "tcp_pose": list(self.tcp),
+                    "tcp_wrench": [0.0, 0.0, fz, 0.0, 0.0, 0.0],
+                }
+
+            def move_l(self, pose, **_kw) -> str:
+                self.tcp = list(pose)
+                self.at_sa = False
+                return "ok"
+
+            def gripper_move(self, width, force) -> dict:
+                self.width = gc.reading_m_for_actual_mm(60.5)
+                return {"width": self.width}
+
+            def gripper_open(self) -> dict:
+                self.wide_opens += 1
+                self.width = 0.138
+                return {"width": self.width}
+
+            def gripper_state(self) -> dict:
+                return {"width": self.width}
+
+            def image(self, _cam: str) -> bytes:
+                # Over wall at z_clear -> slot_occupied; once moved to source_above -> clear (if clear_at_sa)
+                if self.at_sa and self.clear_at_sa:
+                    return clean_open_jpg
+                return full_blue_slot_jpg
+
+            def stop(self) -> str:
+                return "stopped"
+
+            def gripper_stop(self) -> str:
+                return "stopped"
+
+        c_nw = _NearWallDescentCell(clear_at_sa=True)
+        fb_nw = FallbackPolicyRunner(cell=c_nw, estop_cell=c_nw, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+
+        def _go_sa_nw(_cell, *, pose="home", **_kw):
+            c_nw.at_sa = True
+            c_nw.moved_to_sa += 1
+            c_nw.q = q_sa.copy()
+            c_nw.tcp = list(tcp_sa)
+            return {"final_deg": poses["source_above"]["joints_deg"]}
+
+        with mock.patch.object(cellmod, "load_pose", side_effect=lambda name: list(poses[name]["joints_deg"])), \
+                mock.patch.object(cellmod, "go_home", side_effect=_go_sa_nw):
+            res_nw = fb_nw.grasp_and_lift_from_bin(
+                threading.Event(), expected_color="blue", target_xyz=[cx, cy, fc.z_at(cx, cy) + fb_nw.h_c_m]
+            )
+        self.assertFalse(res_nw.ok)
+        self.assertEqual(res_nw.error_kind, "descent_contact", f"#2 near-wall slot retry must return recoverable descent_contact: {res_nw}")
+        self.assertGreaterEqual(c_nw.moved_to_sa, 1, "#2 must retry at source_above on slot_occupied at z_clear!")
+        self.assertEqual(c_nw.wide_opens, 1, "#2 must reopen WIDE at source_above once clear!")
+        self.assertGreaterEqual(c_nw.width, 0.105)
+
+        # Even if slot stays ambiguous at source_above: keeps preopen (0 wide opens) & returns RECOVERABLE descent_contact (NOT fatal cam2_verify_failed)!
+        c_nw_amb = _NearWallDescentCell(clear_at_sa=False)
+        fb_nw_amb = FallbackPolicyRunner(cell=c_nw_amb, estop_cell=c_nw_amb, floor=fc, gripper_calib=gc, dry_run_motions=False, settle_s=0.0)
+        with mock.patch.object(cellmod, "load_pose", side_effect=lambda name: list(poses[name]["joints_deg"])), \
+                mock.patch.object(cellmod, "go_home", side_effect=lambda *_a, **_kw: (setattr(c_nw_amb, "at_sa", True) or {"final_deg": poses["source_above"]["joints_deg"]})):
+            res_nw_amb = fb_nw_amb.grasp_and_lift_from_bin(
+                threading.Event(), expected_color="blue", target_xyz=[cx, cy, fc.z_at(cx, cy) + fb_nw_amb.h_c_m]
+            )
+        self.assertFalse(res_nw_amb.ok)
+        self.assertEqual(res_nw_amb.error_kind, "descent_contact", f"#2 ambiguous slot on descent_contact must stay recoverable: {res_nw_amb}")
+        self.assertEqual(c_nw_amb.wide_opens, 0)
+
+        # ---- #5 (#307): Learned Stage 1 mismatch -> per-RUN scripted Stage 1 fallback -> completes 5-block kit! ----
+        class _LearnedS1Stub(DryRunPolicyRunner):
+            def __init__(self) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.s1_calls = 0
+
+            def run_stage1(self, prompt, stop_event, **_kw) -> StageResult:
+                self.s1_calls += 1
+                return StageResult(ok=True, reason="learned hover")
+
+            def lift_straight_up(self, min_z_m: float = 0.25, **_kw) -> str:
+                return f"lifted {min_z_m}"
+
+        class _ScriptedS1S2Stub(DryRunPolicyRunner):
+            def __init__(self) -> None:
+                super().__init__(step_delay_s=0.0)
+                self.s1_calls = 0
+                self.s2_calls = 0
+
+            def run_stage1(self, prompt, stop_event, **_kw) -> StageResult:
+                self.s1_calls += 1
+                return StageResult(ok=True, reason="scripted survey+hover")
+
+            def run_stage2(self, prompt, decision, stop_event, **_kw) -> StageResult:
+                self.s2_calls += 1
+                if self.s2_calls == 1:
+                    # Cycle 1 learned hover -> hover_target_mismatch!
+                    return StageResult(ok=False, reason="learned hover drifted", error_kind="hover_target_mismatch")
+                return StageResult(ok=True, reason="placed", min_gripper_width_m=0.021, last_gripper_width_m=0.138)
+
+            def lift_straight_up(self, min_z_m: float = 0.25, **_kw) -> str:
+                return f"lifted {min_z_m}"
+
+        r_learned = _LearnedS1Stub()
+        r_scripted = _ScriptedS1S2Stub()
+        orch_5 = KittingOrchestrator(
+            runner=r_learned,
+            fallback_runner=r_scripted,
+            inspector=MockInspector(script=[InspectionVerdict("blue", True, 0.99, face="open")] * 8, delay_s=0.0),
+            stage1_mode="learned",
+            stage2_mode="scripted",
+            instruction="5 blue",
+            max_cycles=7,
+            inspect_log_dir=None,
+        )
+        orch_5.start()
+        orch_5.wait(timeout=5.0)
+        snap_5 = orch_5.snapshot()
+        self.assertEqual(snap_5["stage"], Stage.COMPLETE.value, f"#5 must switch to scripted S1 and complete kit: {snap_5}")
+        self.assertEqual(r_learned.s1_calls, 1, "#5 learned Stage 1 must be disabled for the ENTIRE rest of the run after 1st mismatch!")
+        self.assertEqual(r_scripted.s1_calls, 5, "#5 scripted Stage 1 must run for all 5 remaining cycles!")
+        self.assertEqual(snap_5["kit"]["placed"]["blue"], 5)
+        self.assertTrue(
+            any(rec["kind"] == "stage1_scripted_fallback" for rec in snap_5["recovery_log"]),
+            f"#5 must explicitly log stage1_scripted_fallback: {snap_5['recovery_log']}",
+        )
+
+        # ---- #7: Inspected block failing wall clearance is EXCLUDED + reported as inspected_target_unpickable (NOT neighbour!) ----
+        pinhole_calib = FisheyeCalibration(
+            image_size=(640, 480),
+            K=np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            D=np.zeros(4),
+            tcp_T_camera=np.eye(4),
+        )
+        floor_7 = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.22, 0.02, 0.40, 0.80, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        # Hover directly over (-0.205, 0.600) — only 15 mm from west wall (-0.22), so select_grasp_plan refuses wall_ok=False!
+        # Put a second valid blue neighbour at +80 mm (u=480 -> x=-0.125, well inside bin)!
+        tcp_7 = [-0.205, 0.600, 0.271, 1.0, 0.0, 0.0, 0.0]
+        im_7 = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+        cv2.rectangle(im_7, (302, 222), (338, 258), (210, 60, 20), -1)  # inspected block at wall (-0.205, 0.600)
+        cv2.rectangle(im_7, (462, 222), (498, 258), (210, 60, 20), -1)  # uninspected neighbour at +80 mm
+        jpg_7 = cv2.imencode(".jpg", im_7, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+
+        class _StaticHoverCell:
+            def __init__(self, tcp: list[float], jpg: bytes) -> None:
+                self.tcp = list(tcp)
+                self.jpg = jpg
+
+            def state(self) -> dict:
+                return {"mode": "ready", "moving": False, "position": [0.0, -1.5, 1.8, -1.8, -1.57, -0.78], "tcp_pose": list(self.tcp)}
+
+            def image(self, _cam: str) -> bytes:
+                return self.jpg
+
+        c_7 = _StaticHoverCell(tcp_7, jpg_7)
+        fb_7 = FallbackPolicyRunner(
+            cell=c_7, estop_cell=c_7, calib=pinhole_calib, floor=floor_7,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        fb_7.record_inspected_hover_target(
+            InspectionVerdict("blue", True, 0.99, face="open", block_center_px=(320.0, 240.0)), jpg_7, tcp_7
+        )
+        self.assertEqual(len(fb_7._excluded_targets_xy), 0)
+        hit_7 = fb_7._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNone(hit_7)
+        self.assertEqual(
+            fb_7._last_hover_acquire_error_kind,
+            "inspected_target_unpickable",
+            f"#7 wall-blocked inspected block MUST report inspected_target_unpickable (not neighbour!): {fb_7._last_hover_acquire_error}",
+        )
+        self.assertNotIn("neighbour", fb_7._last_hover_acquire_error)
+        self.assertEqual(len(fb_7._excluded_targets_xy), 1, "#7 MUST add unpickable inspected block to _excluded_targets_xy!")
+        self.assertAlmostEqual(fb_7._excluded_targets_xy[0][0], -0.205, delta=0.006)
+
+        # ---- #8: Lock fallback without block_center_px enforces <= 15 mm from image centre (102 mm off-centre REFUSED!) ----
+        floor_8 = FloorConfig(
+            plane_abc=(0.0, 0.0, 0.005),
+            table_z_m=0.0,
+            source_bin=BinFootprint(-0.45, 0.15, 0.30, 0.90, wall_top_z_m=0.125, has_wall_top_z=True),
+            source="floor.json",
+            has_bin_floor=True,
+            has_plane_abc=True,
+            has_bin_floor_z=True,
+            has_table_z=True,
+            mean_bin_floor_z_m=0.005,
+        )
+        tcp_8 = [-0.200, 0.600, 0.271, 1.0, 0.0, 0.0, 0.0]
+        # Block at (480, 120) -> hypot(160, 120)=200 px -> ~103 mm off image centre (strictly inside ROI, >> 15 mm!)
+        im_8 = np.full((480, 640, 3), (170, 170, 170), dtype=np.uint8)
+        cv2.rectangle(im_8, (462, 102), (498, 138), (210, 60, 20), -1)
+        jpg_8 = cv2.imencode(".jpg", im_8, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+        c_8 = _StaticHoverCell(tcp_8, jpg_8)
+        fb_8 = FallbackPolicyRunner(
+            cell=c_8, estop_cell=c_8, calib=pinhole_calib, floor=floor_8,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        # Verdict has block_center_px=None -> MUST NOT lock onto 102 mm off-centre block!
+        rec_xy_8 = fb_8.record_inspected_hover_target(
+            InspectionVerdict("blue", True, 0.99, face="open", block_center_px=None), jpg_8, tcp_8
+        )
+        self.assertIsNone(rec_xy_8, f"#8 without block_center_px must not lock >15 mm off centre: {rec_xy_8}")
+        self.assertIsNone(fb_8._inspected_hover_xy)
+        hit_8 = fb_8._acquire_hover_target(threading.Event(), expected_color="blue")
+        self.assertIsNone(hit_8, "#8 102 mm off-centre block without block_center_px MUST be refused!")
+        self.assertEqual(fb_8._last_hover_acquire_error_kind, "hover_target_mismatch")
+
+        # ---- #3: _check_pink_tip_contact per-tip filtered mask + V<=40 + 5000px + 35px inner strip >= 3000px ----
+        from forgis.fallback_pick import (
+            BLUE_SHADED_MAX_MED_SAT,
+            BLUE_SHADED_MAX_PRIM_FRAC,
+            MIN_BLOB_SOLIDITY_SOLID,
+            POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768,
+            _bright_exposure_slot_note,
+            _check_pink_tip_contact,
+            assess_held_slot_cam2,
+            classify_held_block_cam2,
+            detect_blocks,
+        )
+
+        self.assertEqual(POST_RELEASE_TIP_BLOB_BLACK_PX_1024X768, 5000)
+
+        def _base_wide_tips_img() -> np.ndarray:
+            # 1024x768 grey background with two valid wide-open pink tips (left x=240..330, right x=694..784, y=420..580)
+            im = np.full((768, 1024, 3), 135, dtype=np.uint8)
+            cv2.rectangle(im, (240, 420), (330, 580), (170, 90, 235), -1)  # left pink tip (area > 1500)
+            cv2.rectangle(im, (694, 420), (784, 580), (170, 90, 235), -1)  # right pink tip (area > 1500)
+            return im
+
+        # 3a: Stray background pink speckle 70 px inside left tip window + dark blob touching ONLY the speckle -> CLEAR!
+        im_3a = _base_wide_tips_img()
+        cv2.rectangle(im_3a, (395, 360), (415, 380), (170, 90, 235), -1)  # tiny stray pink speckle (< 1500 area)
+        cv2.rectangle(im_3a, (365, 340), (435, 470), (22, 22, 22), -1)  # dark blob away from real tip (x>=365 vs tip x<=330)
+        for ry in range(345, 465, 10):
+            cv2.line(im_3a, (368, ry), (432, ry), (55, 55, 55), 1)
+        ok_3a, note_3a, _ = _check_pink_tip_contact(im_3a, None, require_two_tips=True)
+        self.assertTrue(ok_3a, f"#3a stray pink speckle MUST NOT trigger tip contact: {note_3a}")
+
+        # 3b: Shaded grey bin wall (V=44 > 40) directly touching left real tip -> CLEAR!
+        im_3b = _base_wide_tips_img()
+        cv2.rectangle(im_3b, (331, 340), (425, 480), (44, 44, 44), -1)
+        for ry in range(346, 476, 10):
+            cv2.line(im_3b, (334, ry), (422, ry), (70, 70, 70), 1)
+        ok_3b, note_3b, _ = _check_pink_tip_contact(im_3b, None, require_two_tips=True)
+        self.assertTrue(ok_3b, f"#3b shaded grey wall V=44 (> 40) MUST stay clear: {note_3b}")
+
+        # 3c: Dark black wall blob (V=22) touching tip at a tiny corner (area>=6000 px, but 35px inner strip < 1500 px) -> CLEAR!
+        im_3c = _base_wide_tips_img()
+        cv2.rectangle(im_3c, (331, 350), (366, 375), (22, 22, 22), -1)
+        cv2.rectangle(im_3c, (366, 350), (438, 475), (22, 22, 22), -1)
+        for ry in range(356, 470, 12):
+            cv2.line(im_3c, (370, ry), (434, ry), (60, 60, 60), 1)
+        ok_3c, note_3c, _ = _check_pink_tip_contact(im_3c, None, require_two_tips=True)
+        self.assertTrue(ok_3c, f"#3c outer-corner black blob with <3000px in 35px strip MUST stay clear: {note_3c}")
+
+        # 3d: Real hooked black block (V=22, area>=7000 px, 35px inner strip >= 4500 px, textured) -> REFUSED!
+        im_3d = _base_wide_tips_img()
+        cv2.rectangle(im_3d, (331, 340), (415, 480), (22, 22, 22), -1)
+        for ry in range(348, 476, 12):
+            cv2.line(im_3d, (335, ry), (410, ry), (55, 55, 55), 1)
+        ok_3d, note_3d, _ = _check_pink_tip_contact(im_3d, None, require_two_tips=True)
+        self.assertFalse(ok_3d, f"#3d real hooked black block MUST be refused: {note_3d}")
+        self.assertIn("stuck_on_tip(black", note_3d)
+
+        # ---- #4: Held-only muted/shaded blue fallback in classify_held_block_cam2 (start-guard S>=105 UNTOUCHED!) ----
+        blue_ref_jpg = _synth_cam2_held_jpeg("blue", held=True, open_jaws=False, exposure=1.0)
+        blue_ref_bgr = cv2.imdecode(np.frombuffer(blue_ref_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+        def _scale_sat_bgr(bgr: np.ndarray, factor: float) -> np.ndarray:
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+            hsv[..., 1] = np.clip(hsv[..., 1] * factor, 0, 255)
+            return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+        muted_blue_bgr = _scale_sat_bgr(blue_ref_bgr, 0.45)
+        mb_slot_ref = assess_held_slot_cam2(muted_blue_bgr, "blue", stage="bottom")
+        self.assertFalse(mb_slot_ref.occupied, "#4 start-guard S>=105 must stay False on S<105 muted blue")
+        self.assertTrue(mb_slot_ref.muted_blue_occ, "#4 Cam2HeldSlot must precompute muted_blue_occ=True")
+        st_4_raw, rsn_4_raw = classify_held_block_cam2(muted_blue_bgr, muted_blue_bgr, color="blue", stage="after_lift")
+        self.assertEqual(st_4_raw, "held", f"#4 raw muted blue pair must be held: {rsn_4_raw}")
+        st_4_slot, rsn_4_slot = classify_held_block_cam2(mb_slot_ref, muted_blue_bgr, color="blue", stage="after_lift")
+        self.assertEqual(st_4_slot, "held", f"#4 Cam2HeldSlot muted blue pair must be held: {rsn_4_slot}")
+        st_4_s2b, rsn_4_s2b = classify_held_block_cam2(mb_slot_ref, blue_ref_bgr, color="blue", stage="after_lift")
+        self.assertEqual(st_4_s2b, "held", f"#4 shaded->bright blue must be held: {rsn_4_s2b}")
+        b_slot_ref = assess_held_slot_cam2(blue_ref_bgr, "blue", stage="bottom")
+        st_4_b2s, rsn_4_b2s = classify_held_block_cam2(b_slot_ref, muted_blue_bgr, color="blue", stage="after_lift")
+        self.assertEqual(st_4_b2s, "held", f"#4 bright->shaded blue must be held: {rsn_4_b2s}")
+        grey_floor_hsv = np.full((768, 1024, 3), (110, 54, 110), dtype=np.uint8)
+        grey_floor_bgr = cv2.cvtColor(grey_floor_hsv, cv2.COLOR_HSV2BGR)
+        cv2.rectangle(grey_floor_bgr, (350, 400), (445, 560), (170, 90, 235), -1)
+        cv2.rectangle(grey_floor_bgr, (579, 400), (674, 560), (170, 90, 235), -1)
+        gf_slot = assess_held_slot_cam2(grey_floor_bgr, "blue", stage="bottom")
+        self.assertFalse(gf_slot.occupied)
+        self.assertFalse(gf_slot.muted_blue_occ, "#4 grey bin floor S=54 (< 68) MUST NOT trip muted_blue_occ!")
+        st_4_gf, _ = classify_held_block_cam2(grey_floor_bgr, grey_floor_bgr, color="blue", stage="after_lift")
+        self.assertEqual(st_4_gf, "empty")
+
+        # ---- #6: Global MIN_BLOB_SOLIDITY_SOLID=0.75 UNCHANGED; locked_px + locked_color relaxes to 0.55 ONLY locally! ----
+        self.assertAlmostEqual(MIN_BLOB_SOLIDITY_SOLID, 0.75, places=6)
+        im_6 = np.full((480, 640, 3), 175, dtype=np.uint8)
+
+        def _draw_open_face_black_u(img: np.ndarray, cx: int, cy: int) -> None:
+            cv2.rectangle(img, (cx - 24, cy - 22), (cx + 24, cy + 22), (18, 18, 18), -1)
+            cv2.rectangle(img, (cx - 6, cy - 14), (cx + 25, cy + 14), (185, 185, 185), -1)
+
+        _draw_open_face_black_u(im_6, 320, 240)
+        _draw_open_face_black_u(im_6, 160, 160)
+        dets_6_global = [d for d in detect_blocks(im_6, target_color=None) if d.color == "black"]
+        self.assertEqual(len(dets_6_global), 0, f"#6 global solidity=0.75 MUST reject open-face solidity~0.62: {dets_6_global}")
+        dets_6_wrong_col = [
+            d for d in detect_blocks(im_6, target_color=None, locked_px=(320.0, 240.0), locked_color="blue")
+            if d.color == "black"
+        ]
+        self.assertEqual(len(dets_6_wrong_col), 0, "#6 locked_color='blue' MUST NOT relax black solidity!")
+        dets_6_locked = [
+            d for d in detect_blocks(im_6, target_color=None, locked_px=(320.0, 240.0), locked_color="black")
+            if d.color == "black"
+        ]
+        self.assertEqual(len(dets_6_locked), 1, f"#6 locked_px+locked_color MUST recover ONLY the locked block: {dets_6_locked}")
+        self.assertLess(math.hypot(dets_6_locked[0].u - 320.0, dets_6_locked[0].v - 240.0), 20.0)
+        jpg_6 = cv2.imencode(".jpg", im_6, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+        c_6 = _StaticHoverCell(tcp_8, jpg_6)
+        fb_6 = FallbackPolicyRunner(
+            cell=c_6, estop_cell=c_6, calib=pinhole_calib, floor=floor_8,
+            gripper_calib=GripperCalibration(source="gripper.json"), dry_run_motions=True, settle_s=0.0,
+        )
+        fb_6.record_inspected_hover_target(
+            InspectionVerdict("black", True, 0.99, face="open", block_center_px=(320.0, 240.0)), jpg_6, tcp_8
+        )
+        hit_6 = fb_6._acquire_hover_target(threading.Event(), expected_color="black")
+        self.assertIsNotNone(hit_6, f"#6 _acquire_hover_target MUST recover locked open-face black: {fb_6._last_hover_acquire_error}")
+
+        # ---- Low 1: _bright_exposure_slot_note tightened (rfrac>=0.45, rlarg>=0.35, rv_p20<=0.45*outer_v50) + colour skip ----
+        im_l1_floor = np.full((768, 1024, 3), 215, dtype=np.uint8)
+        cv2.rectangle(im_l1_floor, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_floor, (569, 400), (664, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_floor, (462, 388), (562, 476), (112, 112, 112), -1)
+        for ry in range(394, 472, 10):
+            cv2.line(im_l1_floor, (466, ry), (558, ry), (145, 145, 145), 2)
+        self.assertIsNone(
+            _bright_exposure_slot_note(im_l1_floor, target_color=None),
+            "Low 1: mid-grey bright floor (rv_p20 > 0.45*outer_v50) MUST return None!",
+        )
+        im_l1_blk = np.full((768, 1024, 3), 215, dtype=np.uint8)
+        cv2.rectangle(im_l1_blk, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_blk, (569, 400), (664, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_blk, (462, 388), (562, 476), (80, 80, 82), -1)
+        for ry in range(394, 472, 10):
+            cv2.line(im_l1_blk, (466, ry), (558, ry), (115, 115, 118), 2)
+        self.assertIsNotNone(_bright_exposure_slot_note(im_l1_blk, target_color=None))
+        self.assertIsNotNone(_bright_exposure_slot_note(im_l1_blk, target_color="black"))
+        self.assertIsNone(_bright_exposure_slot_note(im_l1_blk, target_color="blue"), "Low 1: Clause 1 MUST skip for target_color='blue'!")
+        im_l1_bg = np.full((768, 1024, 3), 215, dtype=np.uint8)
+        cv2.rectangle(im_l1_bg, (360, 400), (455, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_bg, (569, 400), (664, 560), (170, 90, 235), -1)
+        cv2.rectangle(im_l1_bg, (462, 388), (562, 476), (254, 254, 254), -1)
+        cv2.rectangle(im_l1_bg, (468, 394), (495, 468), (150, 180, 200), -1)
+        self.assertIsNotNone(_bright_exposure_slot_note(im_l1_bg, target_color=None))
+        self.assertIsNotNone(_bright_exposure_slot_note(im_l1_bg, target_color="beige"))
+        self.assertIsNone(_bright_exposure_slot_note(im_l1_bg, target_color="blue"), "Low 1: Clause 2 MUST skip for target_color='blue'!")
+        self.assertIsNone(_bright_exposure_slot_note(im_l1_bg, target_color="black"), "Low 1: Clause 2 MUST skip for target_color='black'!")
+
+        # ---- Low 2: Stage-2 shaded blue tightened (BLUE_SHADED_MAX_PRIM_FRAC=0.78, BLUE_SHADED_MAX_MED_SAT=155.0) ----
+        self.assertAlmostEqual(BLUE_SHADED_MAX_PRIM_FRAC, 0.78, places=6)
+        self.assertAlmostEqual(BLUE_SHADED_MAX_MED_SAT, 155.0, places=6)
+        im_l2_hsv = np.full((480, 640, 3), (0, 0, 175), dtype=np.uint8)
+        # Shape 1 (bright unshaded leak around x=200): 2 skinny S=195 strips (44x9, aspect 4.9>4.2 rejected by Stage-1)
+        # joined by a 4px S=115 seam -> merged 44x22 has prim_frac~0.82>0.78, S_med~195>155 -> REJECTED by Low 2!
+        im_l2_hsv[220:229, 178:222] = (110, 195, 160)
+        im_l2_hsv[229:233, 178:222] = (110, 115, 150)
+        im_l2_hsv[233:242, 178:222] = (110, 195, 160)
+        # Shape 2 (genuine shaded blue block around x=440): alternating 4px bands of S=112 & S=142 over 36x32
+        # -> Stage-1 rejects skinny strips, Stage-2 merges (prim_frac=0.50<=0.78, S_med=127<=155, p75=142>=130) -> RECOVERED!
+        for row_i in range(0, 32, 8):
+            im_l2_hsv[224 + row_i : 228 + row_i, 422:458] = (110, 112, 120)
+            im_l2_hsv[228 + row_i : 232 + row_i, 422:458] = (110, 142, 130)
+        im_l2_bgr = cv2.cvtColor(im_l2_hsv, cv2.COLOR_HSV2BGR)
+        dets_l2 = [d for d in detect_blocks(im_l2_bgr, target_color="blue") if d.color == "blue"]
+        self.assertEqual(len(dets_l2), 1, f"Low 2 MUST reject bright S=195/prim=0.82 leak and keep shaded blue: {dets_l2}")
+        self.assertGreater(dets_l2[0].u, 380.0, f"Low 2 kept wrong detection: {dets_l2}")
 
 
 if __name__ == "__main__":
