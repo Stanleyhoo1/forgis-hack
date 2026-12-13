@@ -1889,6 +1889,21 @@ def grasp_and_lift(cell, runner, stop, colour: str, part: dict | None = None,
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"ref_{time.strftime('%H%M%S')}.jpg").write_bytes(ref_jpeg)
     ref = colour_blob(ref_jpeg, colour)
+    if ref is None and colour == "beige":
+        # Yubo's run 06:27: a beige lying closed side up looks near-white between the tips; the colour test (a
+        # beige mask) found nothing, so 3 good grips (40.7 mm block, tips stopped at 26.7 mm) were let go. The
+        # gripper stopped ON it - the held checks go by the gripper anyway: lift. The camera keeps a grey patch
+        # between the tips as its reference (its checks only log).
+        import cv2
+        hh, ww = cv2.imdecode(np.frombuffer(ref_jpeg, np.uint8), cv2.IMREAD_GRAYSCALE).shape
+        x0, x1 = int(HELD_ROI[0] * ww), int(HELD_ROI[1] * ww)
+        y0, y1 = int(HELD_ROI[2] * hh), int(HELD_ROI[3] * hh)
+        bw, bh = (x1 - x0) // 2, (y1 - y0) // 2
+        bx, by = x0 + (x1 - x0 - bw) // 2, y0 + (y1 - y0 - bh) // 2
+        grey = cv2.imdecode(np.frombuffer(ref_jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+        ref = (bw * bh, bx + bw / 2, by + bh / 2, (bx, by, bw, bh), grey)
+        print(f"   the camera can't pick a beige out between the tips (pale, closed side up?); the gripper stopped on "
+              f"something at ~{g.actual_mm_for_reading_m(r):.1f} mm: lifting, the gripper decides")
     if ref is None:
         open_gripper_mm(runner, preopen, stop)
         time.sleep(0.4)
