@@ -1045,6 +1045,14 @@ DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once 
 IN_BIN_COUNT = -1  # blocks the last survey saw inside the bin (any state)
 STATS = {"kit": 0, "reject": 0, "flip": 0, "isolate": 0, "nudge": 0}
 SURVEY_EXTRA_AIR_M = 0.003  # the survey's pickable verdict keeps this much more air than the grasp itself
+GRIP_FAILS: list = []  # whole run: where a grip failed; a block that failed twice is set aside (Yubo 06:30: one beige
+                       # retried for 2 cycles until the run stopped, the other blocks never nudged)
+
+
+def grip_fails_at(xy) -> int:
+    return sum(1 for f in GRIP_FAILS if math.dist(f, (float(xy[0]), float(xy[1]))) < 0.012)
+
+
 SKIPPED: list = []   # this cycle: blocks the close-up found ungrippable (walls/neighbours): not candidates, nudgeable
 OPEN_METAL_FRAC = 0.008  # silver (V > 150, S < 70) inside a blue/black block's outline from the bin-wide view:
                          # open side up 3.9-6.6 %, closed 0 % (02:56 photo); beige is pale itself: no hint
@@ -1092,6 +1100,10 @@ def survey2(cell, runner, colour: str, ref_jpeg: bytes):
         if any(math.dist((x, y), d) < 0.02 for d in SKIPPED):
             p["why"], p["by"] = "blocked", "walls"
             print(f"   {p['colour']} ({x:.3f}, {y:.3f}): ungrippable up close earlier this cycle")
+            continue
+        if grip_fails_at((x, y)) >= 2:
+            p["why"], p["by"] = "blocked", "grip"
+            print(f"   {p['colour']} ({x:.3f}, {y:.3f}): failed to grip twice here: set aside (a nudge may move it)")
             continue
         tag = f"{p['colour']} ({x:.3f}, {y:.3f}) {p['long']:.0f} x {p['short']:.0f} mm{' (split from touching blocks)' if p['split'] else ''}"
         if not p["single"]:
@@ -2312,8 +2324,18 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                 SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
                 print("   setting this block aside for this cycle: the next candidate (or a nudge)")
                 continue
+            if part is not None:
+                GRIP_FAILS.append((float(part["c"][0]), float(part["c"][1])))
+                if grip_fails_at(part["c"]) >= 2:
+                    SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
+                    print("   failed to grip this block twice: setting it aside - the next candidate (or a nudge)")
+                    grip_tries += 1
+                    if grip_tries >= 4:
+                        return False
+                    empty_ref = empty_reference(cell, runner, stop)
+                    continue
             grip_tries += 1
-            if grip_tries >= 2:
+            if grip_tries >= 4:
                 return False
             if args.grip == "auto" and LAST_SIDE:
                 GRIP = "long" if LAST_SIDE == "short" else "short"
