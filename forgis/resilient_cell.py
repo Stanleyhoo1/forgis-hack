@@ -196,6 +196,11 @@ class ResilientCell:
         "gripper_stop",
         "jog_stop",
     })
+    # Cleanup/teardown callables safe to run even after STOP / stop_latch is active.
+    SAFE_WHEN_STOPPED_METHODS: frozenset[str] = frozenset({
+        "record_stop",
+        "close",
+    })
     # Absolute-target arm moves safe to resume after stillness + ready + short-outage checks.
     # Relative / delta motions and arc moves (move_c) must NEVER auto-resume on unanswered drops.
     MOVE_METHODS: frozenset[str] = frozenset({
@@ -556,7 +561,15 @@ class ResilientCell:
             return lambda *a, **kw: self._resilient_gripper_move(name, attr, a, kw)
         if name in self.NO_RETRY_SERVO_METHODS:
             return lambda *a, **kw: self._fail_closed_servo(name, attr, a, kw)
-        return attr
+        if name in self.SAFE_WHEN_STOPPED_METHODS:
+            return attr
+        return lambda *a, **kw: self._guarded_passthrough(name, attr, a, kw)
+
+    def _guarded_passthrough(
+        self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        self._check_not_stopped(name)
+        return fn(*args, **kwargs)
 
     def run_motion(
         self,

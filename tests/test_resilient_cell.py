@@ -1615,6 +1615,8 @@ class TestResilientCell(unittest.TestCase):
                         self.gstop_calls = 0
                         self.sstop_calls = 0
                         self.jstop_calls = 0
+                        self.other_calls = 0
+                        self.record_stop_calls = 0
 
                     def state(self) -> dict[str, Any]:
                         self.state_calls += 1
@@ -1637,6 +1639,30 @@ class TestResilientCell(unittest.TestCase):
                     def servo(self, times, positions) -> str:
                         self.servo_calls += 1
                         return "ok"
+
+                    def jog_start(self, *_a, **_kw) -> str:
+                        self.other_calls += 1
+                        return "jogging"
+
+                    def freedrive(self, *_a, **_kw) -> str:
+                        self.other_calls += 1
+                        return "freedrive"
+
+                    def enable(self) -> str:
+                        self.other_calls += 1
+                        return "enabled"
+
+                    def recover(self) -> str:
+                        self.other_calls += 1
+                        return "recovered"
+
+                    def set_output(self, *_a, **_kw) -> str:
+                        self.other_calls += 1
+                        return "ok"
+
+                    def record_stop(self) -> str:
+                        self.record_stop_calls += 1
+                        return "recording stopped"
 
                     def stop(self) -> str:
                         self.stop_calls += 1
@@ -1686,7 +1712,7 @@ class TestResilientCell(unittest.TestCase):
                 self.assertTrue(rc.telemetry()["stop_latch_active"])
                 self.assertTrue(stop_ev.is_set())
 
-                # 3. EVERY subsequent move / gripper / read / servo refuses with StopRequested (0 hardware calls)!
+                # 3. EVERY subsequent move / gripper / read / servo / control method refuses with StopRequested (0 calls)!
                 with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
                     rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
                 with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
@@ -1697,12 +1723,23 @@ class TestResilientCell(unittest.TestCase):
                     rc.state()
                 with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
                     rc.servo([0.1], [[0.0] * 6])
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.jog_start()
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.freedrive(True)
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.enable()
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.recover()
+                with self.assertRaisesRegex(StopRequested, "wrapper stop latched"):
+                    rc.set_output(0, True)
                 self.assertEqual(raw.move_calls, 1)
                 self.assertEqual(raw.grip_calls, 0)
                 self.assertEqual(raw.state_calls, 0)
                 self.assertEqual(raw.servo_calls, 0)
+                self.assertEqual(raw.other_calls, 0)
 
-                # 4. All stop methods STILL run once if called again while latched!
+                # 4. Stop & teardown methods (stop, gripper_stop, servo_stop, jog_stop, record_stop) STILL run while latched!
                 if stop_exc is None:
                     self.assertEqual(rc.stop(), "stopped")
                 else:
@@ -1711,10 +1748,12 @@ class TestResilientCell(unittest.TestCase):
                 self.assertEqual(rc.gripper_stop(), "stopped")
                 self.assertEqual(rc.servo_stop(), "stopped")
                 self.assertEqual(rc.jog_stop(), "stopped")
+                self.assertEqual(rc.record_stop(), "recording stopped")
                 self.assertEqual(raw.stop_calls, 2)
                 self.assertEqual(raw.gstop_calls, 1)
                 self.assertEqual(raw.sstop_calls, 2)
                 self.assertEqual(raw.jstop_calls, 1)
+                self.assertEqual(raw.record_stop_calls, 1)
 
         # 5. Mid-Unreachable reconnect retry aborted immediately when wrapper.stop() is called on another callback!
         clk2 = _FakeClock()
@@ -1760,6 +1799,7 @@ class TestResilientCell(unittest.TestCase):
             def __init__(self) -> None:
                 self.move_calls = 0
                 self.stop_calls = 0
+                self.other_calls = 0
 
             def state(self) -> dict[str, Any]:
                 return _still_state(mode="ready")
@@ -1767,6 +1807,14 @@ class TestResilientCell(unittest.TestCase):
             def move_l(self, pose, **_kw) -> str:
                 self.move_calls += 1
                 return "ok"
+
+            def jog_start(self) -> str:
+                self.other_calls += 1
+                return "jogging"
+
+            def freedrive(self, on: bool) -> str:
+                self.other_calls += 1
+                return "freedrive"
 
             def stop(self) -> str:
                 self.stop_calls += 1
@@ -1790,12 +1838,17 @@ class TestResilientCell(unittest.TestCase):
             self.assertEqual(rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0]), "ok")
             self.assertEqual(raw.move_calls, 1)
 
-            # 2. Fresh float timestamp (> start_time) -> HALTED immediately with StopRequested!
+            # 2. Fresh float timestamp (> start_time) -> HALTED immediately with StopRequested (incl. fallback callables)!
             latch.write_text(f"{start_wall + 0.05:.6f}\n", encoding="utf-8")
             self.assertTrue(rc.stop_latched)
             with self.assertRaisesRegex(StopRequested, "stop latch active"):
                 rc.move_l([0.24, 0.50, 0.25, 0, 1, 0, 0])
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.jog_start()
+            with self.assertRaisesRegex(StopRequested, "stop latch active"):
+                rc.freedrive(True)
             self.assertEqual(raw.move_calls, 1)
+            self.assertEqual(raw.other_calls, 0)
 
             # 3. Non-float / empty latch falls back to st_mtime: stale mtime ALLOWED, fresh mtime HALTED!
             for content in ("", "STOP\n", "nan\n"):
