@@ -4,9 +4,10 @@ Routes:
   GET  /                       index.html
   GET  /static/<file>          static assets
   GET  /events                 Server-Sent Events: 'init' (history) + 'snapshot'
-  GET  /api/cam/<cam>.jpg?v=<viewer>  latest frame (ETag/304/204), short request
+  GET  /api/cam/<cam>.jpg?v=<viewer>[&overlay=detect]  latest frame (ETag/304/204), short request
   POST /api/stop {trigger}     STOP (always available)
-  POST /api/action {action, confirm:true}   (needs --allow-motion)
+  POST /api/action {action, [pose], confirm:true}   (needs --allow-motion)
+  POST /api/run/pause {paused} toggle pause-after-cycle latch (cooperative, no --allow-motion)
   POST /api/cameras {paused}   global camera pause
   POST /api/log {level, msg}   client-side event into the log buffer
 
@@ -177,8 +178,16 @@ class MonitorServer:
                     if not body.get("confirm"):
                         self._deny(400, "confirm:true required")
                         return
-                    self._send(200, json.dumps(outer.hub.action(str(body.get("action")), tab=tab)),
-                               JSON_CT)
+                    self._send(
+                        200,
+                        json.dumps(
+                            outer.hub.action(str(body.get("action")), tab=tab, pose=body.get("pose"))
+                        ),
+                        JSON_CT,
+                    )
+                elif path == "/api/run/pause":
+                    res = outer.hub.set_pause_after_cycle(bool(body.get("paused")), tab=tab)
+                    self._send(200 if res.get("ok") else 500, json.dumps(res), JSON_CT)
                 elif path == "/api/log":
                     self._client_log(body)
                 else:
@@ -212,13 +221,20 @@ class MonitorServer:
                     self._send(404, "unknown camera")
                     return
                 q = parse_qs(urlparse(self.path).query)
+                overlay = (q.get("overlay", [""])[0] or "").strip().lower()
+                use_detect = (cam == "cam2" and overlay == "detect")
                 data, etag, age = outer.hub.cam_poll(cam, q.get("v", [""])[0])
                 if data is None:
                     self._send(204, b"")
                     return
+                if use_detect and etag:
+                    etag = etag[:-1] + '-detect"' if etag.endswith('"') else etag + "-detect"
                 if self.headers.get("If-None-Match") == etag:
                     self._send(304, b"")
                     return
+                if use_detect:
+                    from forgis.monitor.overlay import render_detect_overlay
+                    data = render_detect_overlay(data)
                 self._send(200, data, "image/jpeg",
                            {"ETag": etag,
                             "X-Frame-Age": f"{age:.3f}" if age is not None else ""})

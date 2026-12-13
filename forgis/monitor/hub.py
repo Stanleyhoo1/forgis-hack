@@ -43,10 +43,12 @@ class CellHub:
                  state_hz: float = 10.0, gripper_hz: float = 2.0,
                  cam_fps: float = 1.0, allow_motion: bool = False,
                  deadman_s: float = 2.0, cams=CAMS,
-                 log_dir=None, log_prefix="cell_monitor"):
+                 log_dir=None, log_prefix="cell_monitor",
+                 frame_client=None):
         self.state_cell = state_cell
         self.image_cell = image_cell or state_cell
         self.control_cell = control_cell or state_cell
+        self.frame_client = frame_client
         self.logs = LogBook(log_dir=log_dir, file_prefix=log_prefix)
         self._w_cell = watch.ReachWatch("cell")
         self._w_grip_reach = watch.ReachWatch("gripper")
@@ -81,7 +83,8 @@ class CellHub:
         self._cam_pause = False
         self._cam_lock = threading.Lock()
         self._cam_frame = {c: None for c in self.cams}     # jpeg bytes
-        self._cam_meta = {c: {"last_t": None, "error": None, "seq": 0} for c in self.cams}
+        self._cam_meta = {c: {"last_t": None, "error": None, "seq": 0, "source": None} for c in self.cams}
+        self._fs_warn_t = {c: 0.0 for c in self.cams}
 
         self._busy_lock = threading.Lock()
         self._busy = False
@@ -92,6 +95,7 @@ class CellHub:
         self._last_stop = None        # {"t", "reason", "results"} of the last STOP
         self._clients = 0             # connected dashboard (SSE) clients
         self._deadman_fired = None    # action-start stamp the deadman already stopped
+        self._fake_pause_after_cycle = False
 
     # ---------- lifecycle
     def start(self):
@@ -106,6 +110,11 @@ class CellHub:
 
     def close(self):
         self._stop.set()
+        if self.frame_client is not None and hasattr(self.frame_client, "close"):
+            try:
+                self.frame_client.close()
+            except Exception:  # noqa: BLE001
+                pass
         with self._cond:
             self._cond.notify_all()
 
@@ -181,11 +190,24 @@ class CellHub:
                 continue
             next_t = t0 + period
             try:
-                data = self.image_cell.image(cam)
+                source = "cell"
+                if self.frame_client is not None:
+                    try:
+                        data = self.frame_client.image(cam)
+                        source = "frame_server"
+                    except Exception as fe:  # noqa: BLE001 - fall back cleanly to image_cell
+                        now_m = time.monotonic()
+                        if now_m - self._fs_warn_t[cam] >= 15.0:
+                            self._fs_warn_t[cam] = now_m
+                            self.logs.add("warn", cam, f"frame server fallback to cell.image(): {fe}")
+                        data = self.image_cell.image(cam)
+                else:
+                    data = self.image_cell.image(cam)
                 dt_s = time.monotonic() - t0
                 meta = self._cam_meta[cam]
                 meta["last_t"] = time.time()
                 meta["error"] = None
+                meta["source"] = source
                 self._cam_frame[cam] = data
                 meta["seq"] += 1
                 self._log(self._w_cam[cam].ok(dt_s, data))
@@ -320,14 +342,17 @@ class CellHub:
                 "subscribers": subs,
                 "error": m["error"],
                 "paused": self._cam_pause,
+                "source": m.get("source"),
             }
         with self._busy_lock:
             busy, last = self._busy, self._last_action
+        from forgis.monitor import controls
         return to_jsonable({
             "t": time.time(),
             "reachable": unreachable is None,
             "unreachable_reason": unreachable,
             "allow_motion": self.allow_motion,
+            "poses": list(controls.valid_poses()),
             "state": st,
             "gripper": self._gripper,
             "gripper_error": self._gripper_err,
@@ -339,6 +364,10 @@ class CellHub:
             "clients": self._clients,
             "motion": {"busy": busy, "last": last},
             "last_stop": self._last_stop,
+            "run_status": controls.read_run_status(),
+            "pause_after_cycle": controls.read_pause_state(
+                self.control_cell, fake_paused=self._fake_pause_after_cycle
+            ),
         })
 
     # ---------- browser-facing API
@@ -433,7 +462,22 @@ class CellHub:
                 pass
         return results
 
-    def action(self, name: str, tab=None) -> dict:
+    def action(self, name: str, tab=None, pose: str | None = None) -> dict:
         """Run a motion action in a worker thread (needs allow_motion)."""
         from forgis.monitor import controls
-        return controls.start_action(self, name, tab=tab)
+        return controls.start_action(self, name, tab=tab, pose=pose)
+
+    def set_pause_after_cycle(self, paused: bool, tab=None) -> dict:
+        """Toggle pause-after-cycle latch (safe cooperative pause, no --allow-motion required)."""
+        from forgis.monitor import controls
+        res = controls.set_pause_after_cycle(self.control_cell, paused)
+        if res.get("ok"):
+            self._fake_pause_after_cycle = bool(res.get("paused"))
+            who = f" by tab {str(tab)[:6]}" if tab else ""
+            state_s = "enabled" if res["paused"] else "cleared"
+            sim_s = " (fake)" if res.get("simulated") else ""
+            self.logs.add("info", "action", f"pause_after_cycle {state_s}{sim_s}{who}")
+            self._publish()
+        else:
+            self.logs.add("error", "action", f"pause_after_cycle failed: {res.get('error')}")
+        return res

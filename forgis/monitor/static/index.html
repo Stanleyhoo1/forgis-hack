@@ -41,6 +41,14 @@
       out: <span class="mono" id="dout"></span></div>
     <div class="row">gripper: <span id="grip" class="mono"></span></div>
     <div class="row">motion: <span id="motion" class="mono"></span></div>
+    <div id="run-panel">
+      <h2>Run <span id="run-stale" class="badge hidden">STALE</span></h2>
+      <div id="run-status" class="mono">no active runner</div>
+      <div class="run-controls">
+        <button id="run-pause">Pause after cycle</button>
+        <button id="run-abort" class="danger">Abort run (STOP)</button>
+      </div>
+    </div>
     <div id="motion-panel" class="hidden">
       <h2>Motion <span class="warn">Someone must be at the emergency stop</span></h2>
       <button data-act="go_home">Go home</button>
@@ -49,6 +57,11 @@
       <button data-act="freedrive_on">Freedrive on</button>
       <button data-act="freedrive_off">Freedrive off</button>
       <button data-act="recover">Recover</button>
+      <div class="pose-row">
+        <label for="pose-select">Pose:</label>
+        <select id="pose-select"></select>
+        <button id="goto-pose-btn" data-act="goto_pose">Go to pose</button>
+      </div>
       <div id="confirm-row" class="hidden">
         <button id="confirm-go"></button>
         <button id="confirm-cancel">cancel</button>
@@ -61,6 +74,7 @@
     <h2>Cameras <button id="campause">pause cameras</button></h2>
     <div class="cams">
       <div class="cam"><h3>cam2 (wrist) <button data-cam="cam2">pause</button>
+          <label class="cam-opt"><input type="checkbox" id="cam2-overlay"> overlay</label>
           <span id="cam2age"></span></h3>
         <img id="img-cam2" alt="cam2"></div>
       <div class="cam"><h3>cam1 (fixed, flipped) <button data-cam="cam1">pause</button>
