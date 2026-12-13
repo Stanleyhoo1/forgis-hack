@@ -408,3 +408,20 @@ def test_stage1_floor_hands_over_before_the_fk_fence_estops():
     res = runner.run_stage1(PROMPT, threading.Event())
     assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
     assert not runner._estop_latched.is_set()
+
+
+def test_stage1_floor_checks_every_waypoint_not_just_the_last():
+    q = np.radians([-134.89, -110.01, 105.48, -85.73, -89.86, -44.93])
+    for _ in range(23):
+        q = _descend(q, -0.015)  # TCP z 0.10
+    low = _descend(q, -0.025)    # 0.075, under the floor
+    cell = _DescendingCell(q)
+    sent = []
+    cell.servo = lambda t, p: sent.append(p) or "ok"
+    v = np.r_[np.linspace(0, 1, 9)[1:], np.linspace(1, 0, 9)[1:]][:, None]  # down to `low` and back up
+    runner = LiveCellPolicyRunner(
+        cell=cell, policy_fn=lambda obs, task: (q + v * (low - q), None), fk_checker=lambda *a, **k: (True, ""),
+        camera_views={}, every_s=0.0, stage1_timeout_s=0.6, stage1_min_tcp_z_m=0.085)
+    res = runner.run_stage1(PROMPT, threading.Event())
+    assert res.error_kind == "timeout" and "floor" in res.reason, res.reason
+    assert not sent

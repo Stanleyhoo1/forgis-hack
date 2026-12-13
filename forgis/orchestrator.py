@@ -1280,16 +1280,15 @@ class LiveCellPolicyRunner:
                             break  # stopped before the chunk was sent
                         servo_started = True
                         policy_s += float(times[-1])
+                    elif not servo_started:
+                        # resuming after a hover check at rest: servo_start, stop re-check and the 'not servoing' retry
+                        if not time_left():
+                            break  # the deadline passed during inference: no new motion from rest
+                        if not self._send_chunk_from_rest(times, positions, q_send, stop_event):
+                            break
+                        servo_started = True
+                        streaming_from_rest = False
                     else:
-                        if not servo_started and hasattr(self.cell, "servo_start"):
-                            if not time_left():
-                                break  # the deadline passed during inference: no new motion from rest
-                            self.cell.servo_start()  # after a hover check at rest
-                            servo_started = True
-                            streaming_from_rest = False
-                            # a stop that reached the idle cell during servo_start found nothing to stop: re-check
-                            if stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set():
-                                break
                         self.cell.servo(times, positions)
                 if grip_act is not None and not (
                     stop_event.is_set() or self._estop_latched.is_set() or self._soft_stopped.is_set()
