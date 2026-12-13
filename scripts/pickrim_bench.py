@@ -1072,6 +1072,13 @@ DEFERRED: list = []  # where blocks found CLOSED side up sit (flipped only once 
 IN_BIN_COUNT = -1  # blocks the last survey saw inside the bin (any state)
 STATS = {"kit": 0, "reject": 0, "flip": 0, "isolate": 0, "nudge": 0}
 SURVEY_EXTRA_AIR_M = 0.003  # the survey's pickable verdict keeps this much more air than the grasp itself
+UNSURE_AT: list = []  # whole run: where an inspection gave no verdict (a block stays put while set aside)
+
+
+def unsure_at(xy) -> int:
+    return sum(1 for f in UNSURE_AT if math.dist(f, (float(xy[0]), float(xy[1]))) < 0.012)
+
+
 GRIP_FAILS: list = []  # whole run: where a grip failed; a block that failed twice is set aside (Yubo 06:30: one beige
                        # retried for 2 cycles until the run stopped, the other blocks never nudged)
 
@@ -1682,14 +1689,17 @@ def plan_nudge(runner, blobs: list[dict], prefer=None, w3: float = 0.0, yaw: flo
             for pt in sorted(own[::4], key=lambda t: math.dist(t, b["c"])):
                 if depth(pt) < min_depth:
                     continue
-                z = float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + 0.005 + 0.032
                 end = np.asarray(pt, float) + vec
-                z_end = float(runner.floor.z_at(float(end[0]), float(end[1]))) + 0.005 + 0.032
+                # every height the press goes through (tips 16 mm down to the 2 mm floor stop) - checked at 5 mm only,
+                # a press point at the limit was refused by the move itself and stopped the run (Yubo 07:24)
+                zs = [float(runner.floor.z_at(float(pt[0]), float(pt[1]))) + tip + 0.032 for tip in (0.016, 0.008, 0.002)]
+                zs_end = [float(runner.floor.z_at(float(end[0]), float(end[1]))) + tip + 0.032 for tip in (0.008, 0.002)]
                 for t in yaws:
                     q = vertical_quat_tool_x(t)
-                    if (runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]
-                            and runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z_end, opening_mm=0.0,
-                                                                quat=q)[0]):
+                    if (all(runner.check_bin_wall_clearance(float(pt[0]), float(pt[1]), z, opening_mm=0.0, quat=q)[0]
+                            for z in zs)
+                            and all(runner.check_bin_wall_clearance(float(end[0]), float(end[1]), z, opening_mm=0.0,
+                                                                    quat=q)[0] for z in zs_end)):
                         press, th = np.asarray(pt, float), t
                         break
                 if press is not None:
@@ -2375,7 +2385,13 @@ def kit_cycle(cell, runner, stop, args, n: int) -> bool:
                     route = "ISOLATE"
                 elif route == "KIT":
                     print("   it touches another block, but a cut-out outline only ever looks worse: KIT stands")
+            elif route in ("UNKNOWN", "UNSURE") and unsure_at(part["c"]) >= 2:
+                # 3rd cycle without a verdict on the same block (Yubo's run 07:16-07:23: one blue, 3 looks a cycle,
+                # cycles 9-11, side 0.53-0.60): the reject box - a good block lost costs less than a stalled run
+                print("   still no verdict after 3 cycles of looking: REJECT (can't classify it)")
+                route = "REJECT"
             elif route in ("UNKNOWN", "UNSURE"):  # no clear verdict: set it aside, go on with the others
+                UNSURE_AT.append((float(part["c"][0]), float(part["c"][1])))
                 SKIPPED.append((float(part["c"][0]), float(part["c"][1])))
                 print("   " + ("still can't tell which side is up" if route == "UNKNOWN" else "the looks don't agree")
                       + ": setting it aside for this cycle")
@@ -2453,8 +2469,13 @@ def find_pickable(cell, runner, stop, colour: str, ref: bytes, max_nudges: int):
             break
         print(f"   nothing pickable: nudge {k + 1}/{max_nudges}")
         STATS["nudge"] += 1
-        if not nudge(cell, runner, stop, plan):
-            NUDGE_FAILS.append(tuple(float(v) for v in plan[0]["c"]))  # felt nothing: another block next
+        try:
+            ok = nudge(cell, runner, stop, plan)
+        except ValueError as e:  # a guarded move refused it (walls): nothing moved; another block next
+            print(f"   nudge refused before moving ({str(e)[:90]}): another block")
+            ok = False
+        if not ok:
+            NUDGE_FAILS.append(tuple(float(v) for v in plan[0]["c"]))  # felt nothing / refused: another block next
             continue
         prefer = plan[4]
         ref = empty_reference(cell, runner, stop)
