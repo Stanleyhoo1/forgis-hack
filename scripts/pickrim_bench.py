@@ -431,6 +431,26 @@ def rim_flip(cell, runner, stop, args, n: int) -> bool:
     return True
 
 
+def find_colour_block(bgr, colour: str):
+    """forgis.defect.find_block (its filters unchanged) but only for <colour>: the nearest block of THAT colour to the
+    image centre. find_block alone returns the nearest block of any colour, which with several blocks in the bin was
+    a black one next to the blue target (live, 2026-12-13 01:50). Black excludes what the blue mask claims (dark blue
+    also reads as black)."""
+    mod = _main_defect()
+    orig = mod.colour_masks
+
+    def only(img):
+        m = orig(img)
+        own = m[colour] & ~m["blue"] if colour == "black" else m[colour]
+        return {colour: own}
+
+    mod.colour_masks = only
+    try:
+        return mod.find_block(bgr)
+    finally:
+        mod.colour_masks = orig
+
+
 def block_at_hover(cell, runner, colour: str, hit) -> tuple[np.ndarray, list[float], float]:
     """From the hover close-up (cam2 centred over the target): the block's min-area-rect corners deprojected onto the
     block-top plane. Returns its centre (base xy) and the tool_x angles that close ACROSS its short side (both
@@ -438,9 +458,11 @@ def block_at_hover(cell, runner, colour: str, hit) -> tuple[np.ndarray, list[flo
     import cv2
     st = cell.state()
     img = cv2.imdecode(np.frombuffer(cell.image("cam2"), np.uint8), cv2.IMREAD_COLOR)
-    b = _main_defect().find_block(img)
-    if b is None or b.color != colour:
-        raise RuntimeError(f"no {colour} block under the camera at the hover (found: {b.color if b else 'nothing'})")
+    b = find_colour_block(img, colour)
+    OUT.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(OUT / f"hover_{time.strftime('%H%M%S')}.jpg"), img)
+    if b is None:
+        raise RuntimeError(f"no {colour} block near the middle of the hover photo")
     h, w = img.shape[:2]
     top_z = float(runner.floor.z_at(float(hit[0]), float(hit[1]))) + 0.005
     corners = [runner.calib.pixel_to_plane_base(float(u), float(v), w, h, st["tcp_pose"], plane_z_m=top_z)
@@ -537,7 +559,7 @@ HELD_ROI = (0.30, 0.70, 0.30, 0.62)  # u0, u1, v0, v1 (fractions): between the t
                                     # links (they and the gripper body fill the image below ~v 0.62 and to the sides)
 
 
-def colour_blob(jpeg: bytes, colour: str, near_uv=None):
+def colour_blob(jpeg: bytes, colour: str, near_uv=None, roi_frac=None):
     """(area px, centroid u, v, bbox (x, y, w, h), grey image) of the <colour> blob inside HELD_ROI: nearest near_uv if
     given, else the largest (where the block sits between the tips at the bottom of a grasp)."""
     import cv2
@@ -545,7 +567,8 @@ def colour_blob(jpeg: bytes, colour: str, near_uv=None):
     h, w = img.shape[:2]
     m = _main_defect().colour_masks(img)[colour].astype(np.uint8)
     roi = np.zeros_like(m)
-    roi[int(HELD_ROI[2] * h):int(HELD_ROI[3] * h), int(HELD_ROI[0] * w):int(HELD_ROI[1] * w)] = 1
+    r = roi_frac or HELD_ROI
+    roi[int(r[2] * h):int(r[3] * h), int(r[0] * w):int(r[1] * w)] = 1
     m = cv2.morphologyEx(m * roi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     n, _, stats, cents = cv2.connectedComponentsWithStats(m)
     best = None
@@ -591,6 +614,97 @@ def held_by_camera(cell, colour: str, ref, tag: str) -> bool:
     print(f"   CAMERA CHECK {tag}: {colour} blob x{ratio:.2f} of the grasp's, moved {shift:.0f} px, patch NCC {ncc:+.2f} "
           f"-> {'HELD' if ok else 'NOT HELD'}")
     return ok
+
+
+CHECK_XYZ = [0.24, 0.59, 0.30]  # over the middle of the grey bin: empty-jaws reference and the post-release check
+STUCK_PX = 1500  # changed pixels next to the tips (vs the empty reference) that mean a block is hanging there
+
+
+def check_pose():
+    """CHECK_XYZ with staging_above's straight-down orientation (identical every time, so the gripper's own parts
+    project to the same pixels in the reference and the check)."""
+    from forgis import fk
+    T = fk.fk(np.radians(json.loads((WT / "config" / "poses.json").read_text())["staging_above"]["joints_deg"]))
+    return list(CHECK_XYZ), quat_from_R(T[:3, :3])
+
+
+def tip_windows(jpeg: bytes) -> list[tuple[int, int, int, int]]:
+    """Image windows just inside and above each pink fingertip (gripper open): where a block hooked on a tip hangs."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    m = ((hsv[..., 0] >= 150) & (hsv[..., 1] > 110) & (hsv[..., 2] > 110)).astype(np.uint8)
+    m[: int(0.4 * h)] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    n, _, st, _ = cv2.connectedComponentsWithStats(m)
+    tips = sorted([tuple(int(t) for t in st[i, :4]) for i in range(1, n) if st[i, 4] > 1500],
+                  key=lambda b: -b[2] * b[3])[:2]
+    wins = []
+    for x, y, bw, bh in tips:
+        x0, x1 = (x + bw - 10, x + bw + 110) if x + bw / 2 < w / 2 else (x - 110, x + 10)
+        wins.append((max(0, x0), max(0, y - 90), min(w, x1), min(h, y + int(0.6 * bh))))
+    return wins
+
+
+def jaws_stuck(cell, empty_ref: bytes, tag: str) -> bool:
+    """At check_pose with the gripper fully open: grey pixels next to the tips that changed by > 45 vs the empty-jaws
+    reference taken at the same pose. Colour-free, so black blocks next to the black fingers count too."""
+    import cv2
+    jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"check_{tag}_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
+    a = cv2.cvtColor(cv2.imdecode(np.frombuffer(empty_ref, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2GRAY)
+    b = cv2.cvtColor(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2GRAY)
+    d = (cv2.absdiff(a, b) > 45).astype(np.uint8)
+    wins = tip_windows(empty_ref)
+    changed = [int(d[y0:y1, x0:x1].sum()) for x0, y0, x1, y1 in wins]
+    stuck = len(wins) < 2 or max(changed) >= STUCK_PX
+    print(f"   JAWS CHECK {tag}: changed px next to each tip {changed} (stuck >= {STUCK_PX}"
+          f"{', tips not found' if len(wins) < 2 else ''}) -> {'BLOCK STILL ON THE GRIPPER' if stuck else 'EMPTY'}")
+    return stuck
+
+
+def empty_reference(cell, runner, stop) -> bytes:
+    pose, qv = check_pose()
+    move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="empty-ref")
+    cell.gripper_open()
+    time.sleep(0.8)
+    jpeg = cell.image("cam2")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"empty_ref_{time.strftime('%H%M%S')}.jpg").write_bytes(jpeg)
+    print(f"   empty-jaws reference taken over the bin (tip windows found: {len(tip_windows(jpeg))})")
+    return jpeg
+
+
+def release_check(cell, runner, stop, empty_ref: bytes) -> bool:
+    """After a release: back to check_pose, fully open, compare with the empty reference; if a block hangs on a finger,
+    shake it off there (over the middle of the bin): open/close twice, then twist the wrist +-25 deg twice. True if
+    the jaws end up empty."""
+    pose, qv = check_pose()
+    move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="release-check")
+    cell.gripper_open()
+    time.sleep(0.8)
+    if not jaws_stuck(cell, empty_ref, "after_release"):
+        return True
+    print("   the block is stuck on a finger: shaking it off over the middle of the bin")
+    R = rot(qv)
+    th = math.atan2(R[1, 0], R[0, 0])
+    for k in range(2):
+        cell.gripper_move(runner.gripper_calib.reading_m_for_actual_mm(30.0), 20.0)
+        cell.gripper_open()
+        time.sleep(0.8)
+        if not jaws_stuck(cell, empty_ref, f"shake_gripper{k + 1}"):
+            return True
+    for k in range(2):
+        for dd in (25.0, -25.0):
+            move_l(runner, pose, vertical_quat_tool_x(th + math.radians(dd)), stop, check_walls=False,
+                   check_platform=False, label="shake:twist")
+        move_l(runner, pose, qv, stop, check_walls=False, check_platform=False, label="shake:back")
+        time.sleep(0.8)
+        if not jaws_stuck(cell, empty_ref, f"shake_twist{k + 1}"):
+            return True
+    return False
 
 
 GRASP_LOWER_M = 0.0  # --grasp-lower: tips this much under #34's mid-block height (2.5 mm over the floor)
@@ -723,6 +837,7 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     ask(f"S1) survey the bin and hover over a {args.colour} block")
     global GRIP
     GRIP = args.grip  # reset each cycle (try 2 may switch sides)
+    empty_ref = empty_reference(cell, runner, stop)
     tcp_over_underside = None
     for attempt in (1, 2):
         r1 = survey(runner, stop, args.colour)
@@ -764,6 +879,9 @@ def pick_rim_flip(cell, runner, stop, args, n: int) -> bool:
     ask("R5) straight up")
     move_l(runner, [bx, by, 0.30], q, stop, check_walls=False, check_platform=False, monotonic_z_dir="up",
                         label="rim:up")
+    if not release_check(cell, runner, stop, empty_ref):
+        print("   STILL STUCK: the arm stays over the bin. Take the block off the finger by hand, then rerun.")
+        return False
     photo_landing(cell, runner, stop, "pickrim_result")
     print("  ", runner._move_pose("staging_above", stop_event=stop))
     return True
