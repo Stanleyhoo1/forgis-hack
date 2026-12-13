@@ -42,7 +42,8 @@ the presenting pose: each pad's inner edge within 12 mm of its projected tip (th
 grabbed while moving or a stale one is ~20 mm off), blob areas 40-320 mm^2 of similar size (a hand's skin passes the
 pink test in small blobs). Their inner edges (where they touch the block) define the jaw axis and the crop's centre;
 they must be 33-66 mm apart (an RS PRO block holds them ~46 mm apart at its waist, a WTN 4 ~41: an empty gripper
-closes them) and agree with the gripper's opening, which must be given and above 30 mm. The crop is 96 mm across x
+closes them) and agree with the gripper's opening, which must be given and at least 20 mm (MIN_OPENING_MM: the beige
+WTN 4 grips at 25-28.5 mm, blue / black at 38-40; fully closed on nothing reads 0). The crop is 96 mm across x
 72 mm along the jaw at 2 px/mm, the scale from the projection at that pose (anisotropic: along / across the jaw);
 pixels from outside the frame are marked and never scored. A shot is rejected ('no_view' for it) if the pads aren't
 found as above, if it is blurred (sharpness far below the other shots') or displaced versus them, or (with a model)
@@ -75,7 +76,8 @@ SCORING, like forgis/defect.py (templates fitted on GOOD blocks only; defects ar
 Appearance, metal and outline are ratios to their tau (leave-one-block-out on the good shots x 1.3, floors);
 score = max(appearance, metal, missing, outline); >= 1.0 -> defect. The verdict uses the median score of the valid
 shots; fewer than 2 valid shots -> 'no_view'; no model for the colour + face + grip -> 'no_model' (never 'pass').
-fit() refuses an open-face key whose metal channels could not reach 1.0 even with all the metal gone.
+fit() refuses an open-face key whose metal channels could not reach 1.0 even with all the metal gone, and any key whose
+leave-one-out scores a held-out GOOD shot 'missing' >= 1.0 (absolute, no tau: a good block would be called a defect).
 
 Model: data/inspector/cam1_model.json (env FORGIS_CAM1_MODEL overrides). Data: data/inspector/cam1/<label>/<stamp>/
 cam1_*.jpg + meta.json, label <colour>_<good|defect>_<id>_<face> as tests/data/blocks_real. scripts/cam1_inspect.py
@@ -142,7 +144,9 @@ PAD_CENTROID_OUT_MM = 10.0      # blob centroids sit up to this outward of the t
 PAD_AXIS_MAX_DEG = 20.0         # the pads' axis within this of the projected jaw axis
 PAD_SEP_RATIO = (0.75, 1.45)    # inner-edge separation / the gripper's opening (cell: 1.06-1.14; soft tips, blur)
 SEP_RANGE_MM = (33.0, 66.0)     # inner-edge separation with a block between the tips (RS PRO ~46, WTN 4 ~41)
-MIN_OPENING_MM = 30.0           # the gripper's opening: below this nothing (no block) is held
+MIN_OPENING_MM = 20.0           # the gripper's opening: below this nothing (no block) is held. Real grips (2026-12-13):
+                                # beige WTN 4 25.0-28.5 mm (pads 34.6-34.9 mm apart), blue / black 38-40; closed on
+                                # nothing: 0. The pads' 33-66 mm separation stays the proof that a block is held.
 PAD_BIAS_TOL_MM = 4.0           # a shot's pad offset this far from the fitted good shots': 'displaced'
 BLUR_RATIO = 0.55               # sharper than this x the median of the shots, else 'blurred'
 DISPLACED_MM = 3.0              # pad midpoint this far from the shots' median: 'displaced' (moving / stale frame)
@@ -1517,8 +1521,9 @@ def _fit_key(colour: str, face: str, grip: str, key: str,
                   f"{full['best']:.2f}x, {full['need_cells']} needed metal cells): collect clearer captures")
     miss_loo = max(loo["missing"]) if loo["missing"] else 0.0
     if miss_loo >= 1.0:
-        lines.append(f"{key}: WARNING: a held-out GOOD shot scores 'missing' {miss_loo:.2f} (>= 1.0: a defect): the "
-                     f"metal is not stable between the good presentations (lighting? exposure?)")
+        refuse = refuse or (f"a held-out GOOD shot scores 'missing' {miss_loo:.2f} (>= 1.0, absolute: a good block "
+                            f"would be called a defect): the metal is not stable between the good presentations "
+                            f"(background behind the block, a different face or turn, lighting): collect more")
     offs = np.array([s.pads.offset_mm for _, s in good], float)
     pv = [s.plastic_v for _, s in good if s.plastic_v is not None]
     pres_v = {}
@@ -1530,8 +1535,9 @@ def _fit_key(colour: str, face: str, grip: str, key: str,
         mid = float(np.median(pm))
         tol = max(LIGHT_TOL[0], LIGHT_TOL[1] * mid)
         if max(abs(v - mid) for v in pm) > tol:
-            refuse = refuse or (f"mixed lighting: the good presentations' plastic brightness ranges {min(pm):.0f}.."
-                                f"{max(pm):.0f} (more than +-{tol:.0f} round {mid:.0f}): one lighting setup per model")
+            mixed = (f"mixed lighting: the good presentations' plastic brightness ranges {min(pm):.0f}.."
+                     f"{max(pm):.0f} (more than +-{tol:.0f} round {mid:.0f}): one lighting setup per model")
+            refuse = f"{refuse}; also {mixed}" if refuse else mixed
     entry = {"count": len(planes), "presentations": len({str(p.path) for p, _ in good}),
              "blocks": sorted({b for b in blocks if b}), "tau": tau,
              "loo_max": {k: (max(v) if v else None) for k, v in loo.items()}, "outline_on": outline_on,

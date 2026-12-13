@@ -32,6 +32,7 @@ cpt = ci.cpt()
 import cam1_inspect as cli  # noqa: E402  (scripts/cam1_inspect.py)
 
 DATA = ROOT / "tests" / "data" / "cam1_held"
+REAL = ROOT / "data" / "inspector" / "cam1"         # the labelled real captures (not in git; tests skip without them)
 HELD_NEAR = DATA / "20261213-084537_held-near"
 TORCH = DATA / "20261213-084200_held"
 BLUE = DATA / "20261213-083313_held"
@@ -709,6 +710,22 @@ class SyntheticFitTest(unittest.TestCase):
         self.assertIn("== defect: defect 1", lines)
         self.assertIn("== good: pass 1", lines)
 
+    def test_a_held_out_good_called_missing_refuses_the_key(self) -> None:
+        """a 'good' block whose held-out shots lose a whole metal cell (here: its clamp painted out) would be called a
+        defect: fit refuses the key (fail-closed: no_model, never a model that flags good blocks)."""
+        _synth_dirs()
+        tmp = Path(tempfile.mkdtemp(prefix="cam1-inspect-test-loo-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rng = np.random.default_rng(1)
+        base = _frames(HELD_NEAR)
+        for b in (1, 2):
+            _write(tmp, f"black_good_{b}_open", f"s{b}", [_jitter(f, rng) for f in base])
+        _write(tmp, "black_good_3_open", "s3", [_jitter(_paint_clamp(f), rng) for f in base])
+        data, report = ci.fit(tmp)
+        self.assertEqual(data["keys"], {})
+        self.assertIn("held-out GOOD shot scores 'missing'", data["refused"]["black_open_length"])
+        self.assertIn("REFUSED", "\n".join(report))
+
     def test_one_presentation_is_not_enough(self) -> None:
         _synth_dirs()
         tmp = Path(tempfile.mkdtemp(prefix="cam1-inspect-test1-"))
@@ -1074,7 +1091,7 @@ class OperatingPointTest(unittest.TestCase):
 
 
 class EmptyGripperTest(unittest.TestCase):
-    """finding (high): an empty gripper must never pass offline: no opening / under 30 mm, or pads closer than a
+    """finding (high): an empty gripper must never pass offline: no opening / under 20 mm, or pads closer than a
     block allows (whatever the reading), or too little of the face visible -> no_view."""
 
     def test_empty_gripper_frames(self) -> None:
@@ -1095,6 +1112,33 @@ class EmptyGripperTest(unittest.TestCase):
         res = ci.inspect_frames(seam, "black", 0.040, _black_model(), raw=False, q=q, face="open")
         self.assertEqual(res["verdict"], "no_view")
         self.assertFalse(any(s["valid"] for s in res["per_shot"]))
+
+    def test_the_opening_floor_takes_the_beige_grip_not_a_closed_gripper(self) -> None:
+        """the beige WTN 4 grips at 25-28.5 mm (real, 2026-12-13): past the opening gate; the pads still decide (these
+        are an RS PRO's, ~46 mm apart: a 26.7 mm reading disagrees, ratio 1.7 -> no shot valid -> no_view). Closed on
+        nothing (0 mm) or under 20 mm -> 'no block between the tips' whatever the pads show."""
+        frames, q, _ = _hn()
+        self.assertEqual(ci.MIN_OPENING_MM, 20.0)
+        res = ci.score_shots(ci.analyse_shots(frames, 26.7, q=q), "black", 26.7, _black_model(), face="open", q=q)
+        self.assertNotIn("no block between the tips", res["reason"])
+        self.assertEqual(res["verdict"], "no_view")
+        for o in (0.0, 19.9):
+            res = ci.score_shots(ci.analyse_shots(frames, o, q=q), "black", o, _black_model(), face="open", q=q)
+            self.assertEqual(res["verdict"], "no_view", o)
+            self.assertIn("no block between the tips", res["reason"])
+
+    @unittest.skipUnless((REAL / "beige_good_1_open").is_dir(), "no real beige captures (data/inspector/cam1)")
+    def test_real_beige_shots_are_valid_held_shots(self) -> None:
+        """the real beige presentations (opening 26.7-28.5 mm) give valid shots: pads 33-66 mm apart, ratio to the
+        opening within PAD_SEP_RATIO (they were all skipped at fit with the old 30 mm floor)."""
+        pres = [p for p in ci.iter_presentations(REAL) if p.colour == "beige"]
+        self.assertGreaterEqual(len(pres), 2)
+        for p in pres:
+            self.assertGreaterEqual(p.opening_mm, ci.MIN_OPENING_MM, p.path)
+            shots = ci.analyse_presentation(p)
+            self.assertGreaterEqual(sum(s.valid for s in shots), ci.MIN_VALID_SHOTS, [s.reason for s in shots])
+            for s in shots:
+                self.assertTrue(ci.SEP_RANGE_MM[0] <= s.pads.sep_mm <= ci.SEP_RANGE_MM[1], s.pads.sep_mm)
 
     def test_no_gripper_reading_is_no_view(self) -> None:
         frames, q, _ = _hn()
