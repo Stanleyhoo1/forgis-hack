@@ -44,12 +44,18 @@ class CellHub:
                  cam_fps: float = 1.0, allow_motion: bool = False,
                  deadman_s: float = 2.0, cams=CAMS,
                  log_dir=None, log_prefix="cell_monitor",
-                 frame_client=None, frame_server_fallback_interval_s: float = 2.0):
+                 frame_client=None, frame_server_fallback_interval_s: float = 2.0,
+                 inflight_stop_interval_s: float = 0.15,
+                 inflight_stop_grace_s: float = 0.15,
+                 inflight_stop_max_s: float = 10.0):
         self.state_cell = state_cell
         self.image_cell = image_cell or state_cell
         self.control_cell = control_cell or state_cell
         self.frame_client = frame_client
         self.frame_server_fallback_interval_s = float(frame_server_fallback_interval_s)
+        self.inflight_stop_interval_s = max(0.02, float(inflight_stop_interval_s))
+        self.inflight_stop_grace_s = max(0.0, float(inflight_stop_grace_s))
+        self.inflight_stop_max_s = max(0.2, float(inflight_stop_max_s))
         self.logs = LogBook(log_dir=log_dir, file_prefix=log_prefix)
         self._w_cell = watch.ReachWatch("cell")
         self._w_grip_reach = watch.ReachWatch("gripper")
@@ -96,6 +102,14 @@ class CellHub:
         self._busy = False
         self._last_action = None
         self._stop_seq = 0            # bumped by every STOP: ends a running action
+        self._inflight_lock = threading.Lock()
+        self._inflight_motion = 0     # guarded motion RPCs currently inside control_cell
+        self._inflight_cmds: list[str] = []
+        self._inflight_idle = threading.Event()
+        self._inflight_idle.set()
+        self._inflight_stop_lock = threading.Lock()
+        self._inflight_stop_thread: threading.Thread | None = None
+        self._inflight_stop_deadline = 0.0
         self._running_action = None   # name of the action in flight (plain attribute, no lock)
         self._action_start = None     # monotonic time it started
         self._last_stop = None        # {"t", "reason", "results"} of the last STOP
@@ -116,6 +130,7 @@ class CellHub:
 
     def close(self):
         self._stop.set()
+        self._inflight_idle.set()
         if self.frame_client is not None and hasattr(self.frame_client, "close"):
             try:
                 self.frame_client.close()
@@ -137,17 +152,32 @@ class CellHub:
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
-                st = self.state_cell.state()
-                self._last_ok = t0
-                self._state = st
-                self._record_history(st)
-                self._publish()
-                self._log(self._w_cell.ok() + self._w_state.feed(st))
-                backoff = 0.5
-            except Exception as e:  # noqa: BLE001 - any cell error -> unreachable
-                self._publish(unreachable=str(e))
-                self._log(self._w_cell.error(str(e), backoff))
-                time.sleep(backoff)
+                try:
+                    st = self.state_cell.state()
+                    self._last_ok = t0
+                    self._state = st
+                    self._record_history(st)
+                    self._publish()
+                    self._log(self._w_cell.ok() + self._w_state.feed(st))
+                    backoff = 0.5
+                except Exception as e:  # noqa: BLE001 - any cell error -> unreachable
+                    try:
+                        self._publish(unreachable=str(e))
+                    except Exception as pe:  # noqa: BLE001
+                        try:
+                            self.logs.add("error", "cell", f"state poller publish error: {pe}")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._log(self._w_cell.error(str(e), backoff))
+                    self._stop.wait(backoff)
+                    backoff = min(5.0, backoff * 2)
+                    continue
+            except Exception as outer_e:  # noqa: BLE001 - never let state poller thread die
+                try:
+                    self.logs.add("error", "cell", f"state poller unexpected error: {outer_e}")
+                except Exception:  # noqa: BLE001
+                    pass
+                self._stop.wait(backoff)
                 backoff = min(5.0, backoff * 2)
                 continue
             dt = period - (time.monotonic() - t0)
@@ -466,6 +496,75 @@ class CellHub:
         with self._cam_lock:
             self._cam_pause = bool(paused)
 
+    def _begin_inflight_motion(self, name: str):
+        with self._inflight_lock:
+            self._inflight_motion += 1
+            self._inflight_cmds.append(name)
+            self._inflight_idle.clear()
+
+    def _end_inflight_motion(self, name: str):
+        with self._inflight_lock:
+            self._inflight_motion = max(0, self._inflight_motion - 1)
+            try:
+                self._inflight_cmds.remove(name)
+            except ValueError:
+                pass
+            if self._inflight_motion == 0:
+                self._inflight_idle.set()
+
+    def _start_inflight_stop_followup(self, reason: str):
+        """When STOP fires while a guarded motion RPC is in flight, periodically re-send cell.stop()
+        in a bounded daemon thread until all in-flight RPCs return plus a short grace window."""
+        now_m = time.monotonic()
+        with self._inflight_stop_lock:
+            self._inflight_stop_deadline = max(self._inflight_stop_deadline, now_m + self.inflight_stop_max_s)
+            if self._inflight_stop_thread is not None and self._inflight_stop_thread.is_alive():
+                return
+            cmds = list(self._inflight_cmds)
+
+            def _worker():
+                sent = 0
+                try:
+                    try:
+                        self.logs.add(
+                            "warn", "stop",
+                            f"STOP ({reason}) follow-up active: guarded motion already in flight ({', '.join(cmds) or 'motion'})",
+                        )
+                    except ValueError:
+                        pass
+                    while not self._stop.is_set() and time.monotonic() < self._inflight_stop_deadline:
+                        self._inflight_idle.wait(timeout=self.inflight_stop_interval_s)
+                        if self._stop.is_set():
+                            break
+                        try:
+                            self.control_cell.stop()
+                            sent += 1
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if self._inflight_motion == 0:
+                            if self.inflight_stop_grace_s > 0.0:
+                                self._stop.wait(self.inflight_stop_grace_s)
+                            if not self._stop.is_set():
+                                try:
+                                    self.control_cell.stop()
+                                    sent += 1
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            if self._inflight_motion == 0:
+                                break
+                finally:
+                    try:
+                        self.logs.add(
+                            "info", "stop",
+                            f"STOP ({reason}) follow-up complete: sent {sent} follow-up stop(s), inflight={self._inflight_motion}",
+                        )
+                    except ValueError:
+                        pass
+
+            t = threading.Thread(target=_worker, name="stop-inflight-followup", daemon=True)
+            self._inflight_stop_thread = t
+            t.start()
+
     # ---------- control (implementation in controls.py)
     def stop(self, reason="button", trigger=None, tab=None, ip=None, t_start=None):
         """STOP: control_cell.stop() first, then servo/gripper stops, best effort.
@@ -473,9 +572,13 @@ class CellHub:
         from forgis.monitor import controls
         self._stop_seq += 1   # a plain write, no lock: a running action sends nothing more
         # read plain attributes, no lock: STOP must never wait on anything
+        inflight_at_stop = self._inflight_motion > 0
         freedrive_off = ((self._state or {}).get("mode") == "freedrive"
                          or self._running_action == "freedrive_on")
         results = controls.stop(self.control_cell, freedrive_off=freedrive_off)
+        if inflight_at_stop or self._inflight_motion > 0:
+            self._start_inflight_stop_followup(reason)
+            results["inflight_followup"] = True
         self._last_stop = {"t": time.time(), "reason": reason,
                            "results": to_jsonable(results)}
         if reason == "button":

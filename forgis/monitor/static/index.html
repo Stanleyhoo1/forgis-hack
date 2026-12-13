@@ -44,6 +44,7 @@
     <div id="run-panel">
       <h2>Run <span id="run-stale" class="badge hidden">STALE</span></h2>
       <div id="run-status" class="mono">Run status unknown (no runner reporting)</div>
+      <div id="run-advisory" class="advisory">Run-status interlock is advisory until a runner writes ~/.forgis/run_status.json with a &lt;10 s heartbeat.</div>
       <div class="run-controls">
         <button id="run-pause" disabled>Pause after cycle (not wired to any runner yet)</button>
         <button id="run-abort" class="danger">Abort run (STOP)</button>

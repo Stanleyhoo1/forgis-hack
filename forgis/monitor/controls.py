@@ -36,7 +36,9 @@ _INITIAL_RUN_STATUS = RUN_STATUS_PATH
 RUN_STATUS_STALE_S = 10.0
 
 POSE_MIN_TCP_Z_M = 0.24
+POSE_MAX_TILT_DEG = 30.0
 _INACTIVE_RUNNER_STATES = frozenset({"idle", "done", "stopped", "error"})
+_FALSY_ACTIVE_STRINGS = frozenset({"false", "0", "no", "off", "inactive", "idle", "done", "stopped", "error"})
 
 
 def _min_pose_tcp_z_m() -> float:
@@ -71,27 +73,118 @@ def _pose_fk_z_m(joints_deg) -> float | None:
         return None
 
 
+_VALID_POSES_CACHE_LOCK = threading.Lock()
+_VALID_POSES_CACHE: tuple[tuple, tuple[str, ...]] | None = None
+
+
+def _pose_fk_is_safe(joints_deg, min_z: float) -> bool:
+    """Return True iff 6-joint pose (deg) satisfies TCP z >= min_z, tool tilt <= 30 deg, and zero fk.evaluate floor/table violations."""
+    if not isinstance(joints_deg, (list, tuple)) or len(joints_deg) != 6:
+        return False
+    try:
+        q = [math.radians(float(v)) for v in joints_deg]
+    except (TypeError, ValueError):
+        return False
+    if not all(math.isfinite(x) for x in q):
+        return False
+    try:
+        from forgis import fk
+        if hasattr(fk, "evaluate"):
+            try:
+                ev = fk.evaluate([q])
+                rows = ev.get("rows") or []
+                if not rows:
+                    return False
+                row = rows[0]
+                tcp_z = float((row.get("tcp") or [0.0, 0.0, float("nan")])[2])
+                tilt_deg = float(row.get("tilt_deg", float("nan")))
+                if not math.isfinite(tcp_z) or tcp_z < min_z:
+                    return False
+                if not math.isfinite(tilt_deg) or tilt_deg > POSE_MAX_TILT_DEG:
+                    return False
+                for clr, margin in (row.get("clearance") or {}).values():
+                    if not (math.isfinite(float(clr)) and math.isfinite(float(margin))) or float(clr) < float(margin):
+                        return False
+                for v in ev.get("violations") or ():
+                    vl = str(v).lower()
+                    if any(tok in vl for tok in ("plane", "table", "floor", "outside its limits")):
+                        return False
+                return True
+            except Exception:  # noqa: BLE001 - fall back to fk.fk + tool_tilt_deg if floor.json unavailable
+                pass
+        if hasattr(fk, "fk"):
+            T = fk.fk(q)
+            tcp_z = float(T[2, 3])
+            if not math.isfinite(tcp_z) or tcp_z < min_z:
+                return False
+            if hasattr(fk, "tool_tilt_deg"):
+                tilt_deg = float(fk.tool_tilt_deg(T))
+                if not math.isfinite(tilt_deg) or tilt_deg > POSE_MAX_TILT_DEG:
+                    return False
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    fk_z = _pose_fk_z_m(joints_deg)
+    return fk_z is None or (math.isfinite(fk_z) and fk_z >= min_z)
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def valid_poses() -> tuple[str, ...]:
-    """Safe high named poses from config/poses.json: only 'home' or '*_above' with FK TCP z >= transit_z (>= 0.24 m)."""
+    """Safe high named poses from config/poses.json: only 'home' or '*_above' passing TCP z >= transit_z, tilt <= 30 deg, and fk.evaluate floor clearance.
+
+    Cached by (poses.json path/stat, floor.json path/stat, fk.evaluate identity) so 10-20 Hz snapshot builds
+    never re-run FK or disk reads unless config files actually change.
+    """
+    global _VALID_POSES_CACHE
     try:
         from forgis.cell import POSES
-        data = json.loads(Path(POSES).read_text(encoding="utf-8"))
+        poses_path = Path(POSES)
+        poses_sig = _stat_sig(poses_path)
+        fk_eval_id = None
+        floor_path_s = None
+        floor_sig = None
+        try:
+            from forgis import fk
+            fk_eval_id = id(getattr(fk, "evaluate", None))
+            fp_attr = getattr(fk, "FLOOR_JSON", None)
+            if fp_attr is not None:
+                fp_path = Path(fp_attr)
+                floor_path_s = str(fp_path)
+                floor_sig = _stat_sig(fp_path)
+        except Exception:  # noqa: BLE001
+            pass
+        cache_key = (str(poses_path), poses_sig, floor_path_s, floor_sig, fk_eval_id)
+        with _VALID_POSES_CACHE_LOCK:
+            if _VALID_POSES_CACHE is not None and _VALID_POSES_CACHE[0] == cache_key:
+                return _VALID_POSES_CACHE[1]
+
+        data = json.loads(poses_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return ()
-        min_z = _min_pose_tcp_z_m()
-        names: list[str] = []
-        for k, entry in data.items():
-            if not isinstance(k, str) or k.startswith("_"):
-                continue
-            if not (k == "home" or k.endswith("_above")):
-                continue
-            if not isinstance(entry, dict) or "joints_deg" not in entry:
-                continue
-            fk_z = _pose_fk_z_m(entry["joints_deg"])
-            if fk_z is not None and (not math.isfinite(fk_z) or fk_z < min_z):
-                continue
-            names.append(k)
-        return tuple(names)
+            result: tuple[str, ...] = ()
+        else:
+            min_z = _min_pose_tcp_z_m()
+            names: list[str] = []
+            for k, entry in data.items():
+                if not isinstance(k, str) or k.startswith("_"):
+                    continue
+                if not (k == "home" or k.endswith("_above")):
+                    continue
+                if not isinstance(entry, dict) or "joints_deg" not in entry:
+                    continue
+                if not _pose_fk_is_safe(entry["joints_deg"], min_z):
+                    continue
+                names.append(k)
+            result = tuple(names)
+        with _VALID_POSES_CACHE_LOCK:
+            _VALID_POSES_CACHE = (cache_key, result)
+        return result
     except Exception:  # noqa: BLE001
         return ("home",)
 
@@ -114,64 +207,181 @@ def _run_status_path() -> Path:
 
 
 def read_run_status() -> dict:
-    """Read optional local bench/orchestrator status JSON; never raises."""
+    """Read optional local bench/orchestrator status JSON; never raises (including on non-UTF-8/empty/corrupt files)."""
     p = _run_status_path()
     try:
-        raw = p.read_text(encoding="utf-8")
+        raw_bytes = p.read_bytes()
         mtime = p.stat().st_mtime
     except FileNotFoundError:
-        return {"present": False, "stale": False, "age_s": None, "data": None, "error": None}
+        return {
+            "present": False,
+            "stale": False,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": True,
+            "data": None,
+            "error": None,
+            "parse_error": None,
+        }
     except OSError as e:
-        return {"present": True, "stale": True, "age_s": None, "data": None, "error": str(e)}
+        msg = str(e)
+        return {
+            "present": True,
+            "stale": True,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": False,
+            "data": None,
+            "error": msg,
+            "parse_error": msg,
+        }
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        msg = f"invalid UTF-8: {e}"
+        return {
+            "present": True,
+            "stale": True,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": False,
+            "data": None,
+            "error": msg,
+            "parse_error": msg,
+        }
+    if not raw.strip():
+        msg = "empty run_status.json"
+        return {
+            "present": True,
+            "stale": True,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": False,
+            "data": None,
+            "error": msg,
+            "parse_error": msg,
+        }
     try:
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("status JSON root must be an object")
     except Exception as e:  # noqa: BLE001
-        return {"present": True, "stale": True, "age_s": None, "data": None, "error": f"invalid JSON: {e}"}
+        msg = f"invalid JSON: {e}"
+        return {
+            "present": True,
+            "stale": True,
+            "age_s": None,
+            "stale_s": None,
+            "advisory": False,
+            "data": None,
+            "error": msg,
+            "parse_error": msg,
+        }
     ts = data.get("updated_at")
-    try:
-        ref_t = float(ts) if ts is not None else float(mtime)
-    except (TypeError, ValueError):
+    if ts is not None:
+        if isinstance(ts, bool):
+            msg = f"invalid updated_at: {ts!r}"
+            return {
+                "present": True,
+                "stale": True,
+                "age_s": None,
+                "stale_s": None,
+                "advisory": False,
+                "data": None,
+                "error": msg,
+                "parse_error": msg,
+            }
+        try:
+            ref_t = float(ts)
+            if not math.isfinite(ref_t):
+                raise ValueError("non-finite")
+        except (TypeError, ValueError):
+            msg = f"invalid updated_at: {ts!r}"
+            return {
+                "present": True,
+                "stale": True,
+                "age_s": None,
+                "stale_s": None,
+                "advisory": False,
+                "data": None,
+                "error": msg,
+                "parse_error": msg,
+            }
+    else:
         ref_t = float(mtime)
     age_s = max(0.0, time.time() - ref_t)
+    is_stale = age_s > RUN_STATUS_STALE_S
     return {
         "present": True,
-        "stale": age_s > RUN_STATUS_STALE_S,
+        "stale": is_stale,
         "age_s": age_s,
+        "stale_s": age_s,
+        "advisory": is_stale,
         "data": to_jsonable(data),
         "error": None,
+        "parse_error": None,
     }
+
+
+def _parse_active_flag(val) -> bool | None:
+    """Strictly parse `active` field, treating truthy values ('true', '1', 1, 'running', True) conservatively as True."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return False if (math.isfinite(val) and val == 0) else True
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return None
+        if s in _FALSY_ACTIVE_STRINGS:
+            return False
+        return True
+    return bool(val)
 
 
 def runner_supports_pause(run_status: dict | None = None) -> bool:
     """True only when a fresh run_status.json explicitly declares pause_supported: true."""
     rs = read_run_status() if run_status is None else run_status
-    if not rs or not rs.get("present") or rs.get("stale") or rs.get("error"):
+    if not rs or not rs.get("present") or rs.get("stale") or rs.get("error") or rs.get("parse_error"):
         return False
     data = rs.get("data")
     return isinstance(data, dict) and data.get("pause_supported") is True
 
 
 def active_runner_reason(run_status: dict | None = None) -> str | None:
-    """Return refusal reason if a fresh run_status.json reports an active external runner, else None."""
+    """Return refusal reason if run_status.json is corrupt/unreadable or reports an active external runner, else None."""
     rs = read_run_status() if run_status is None else run_status
-    if not rs or not rs.get("present") or rs.get("stale") or rs.get("error"):
+    if not rs or not rs.get("present"):
+        return None
+    parse_err = rs.get("parse_error") or rs.get("error")
+    if parse_err:
+        return (
+            f"run_status.json is unreadable/corrupt ({parse_err}): "
+            "fix/remove it and stop the bench / active script first"
+        )
+    if rs.get("stale"):
         return None
     data = rs.get("data")
     if not isinstance(data, dict):
-        return None
+        return "run_status.json has invalid data: stop the bench / active script first"
     runner = str(data.get("runner") or "external runner")
-    active_flag = data.get("active")
+    active_parsed = _parse_active_flag(data.get("active"))
     stage_raw = data.get("stage") if data.get("stage") is not None else data.get("state")
     stage_s = str(stage_raw).strip().lower() if stage_raw is not None else ""
-    if active_flag is True:
+    if active_parsed is True:
         detail = f" (stage={stage_raw})" if stage_s else ""
         return f"external runner {runner!r} is active{detail}: stop the bench / active script first"
-    if active_flag is False:
+    if active_parsed is False:
         return None
     if stage_s and stage_s not in _INACTIVE_RUNNER_STATES:
         return f"external runner {runner!r} is active (stage={stage_raw}): stop the bench / active script first"
+    if not stage_s:
+        return (
+            f"external runner {runner!r} reported fresh status with unknown state: "
+            "stop the bench / active script first"
+        )
     return None
 
 
@@ -229,17 +439,20 @@ class StopPressed(RuntimeError):
 
 
 class _StopGuard:
-    """The cell as a running action sees it. Every motion command first checks that
-    STOP wasn't pressed since the action started, and checks again when it returns,
-    so a sequence (go_home: checks, lift, move_j) ends at the first STOP even when
-    the STOP lands between two commands, where cell.stop() alone has nothing to stop."""
+    """The cell as a running action sees it. Every motion command checks _stop_seq before
+    sending, publishes an in-flight counter so a concurrent STOP keeps re-sending cell.stop()
+    until the RPC returns, and distinguishes blocked-before-send from already-in-flight."""
 
     def __init__(self, cell, hub, seq):
         self._cell, self._hub, self._seq = cell, hub, seq
 
-    def _check(self, name):
+    def _check_before(self, name):
         if self._hub._stop_seq != self._seq:
-            raise StopPressed(f"STOP pressed: {name} not sent / sequence ended")
+            raise StopPressed(f"STOP pressed before send: {name} not sent")
+
+    def _check_after(self, name):
+        if self._hub._stop_seq != self._seq:
+            raise StopPressed(f"STOP pressed while {name} was already in flight (follow-up stop active; sequence ended)")
 
     def __getattr__(self, name):
         attr = getattr(self._cell, name)
@@ -247,9 +460,20 @@ class _StopGuard:
             return attr
 
         def guarded(*a, **k):
-            self._check(name)
-            out = attr(*a, **k)
-            self._check(name)
+            self._check_before(name)
+            begin = getattr(self._hub, "_begin_inflight_motion", None)
+            end = getattr(self._hub, "_end_inflight_motion", None)
+            if callable(begin):
+                begin(name)
+            try:
+                # Re-check after publishing in-flight state so STOP either sees inflight > 0
+                # or we see _stop_seq != _seq before invoking the underlying cell RPC.
+                self._check_before(name)
+                out = attr(*a, **k)
+            finally:
+                if callable(end):
+                    end(name)
+            self._check_after(name)
             return out
         return guarded
 

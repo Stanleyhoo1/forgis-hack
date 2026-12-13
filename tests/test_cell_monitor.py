@@ -1957,5 +1957,314 @@ class TestSafetyReviewFixes(unittest.TestCase):
             f.close()
 
 
+class TestMonitorFollowups(unittest.TestCase):
+    """Regression tests for PR #59 follow-ups (#311 items 1-4)."""
+
+    def test_run_status_strict_parsing_and_fail_closed(self):
+        """#311 item 1: empty/corrupt/non-UTF-8 and truthy active fail closed; advisory vs live status clear."""
+        from forgis.monitor import controls
+
+        static_dir = ROOT / "forgis" / "monitor" / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn("advisory until a runner writes ~/.forgis/run_status.json", html)
+        self.assertIn("advisory until a runner writes ~/.forgis/run_status.json", js)
+        self.assertIn("parseActiveFlag", js)
+        self.assertIn("parse_error", js)
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "run_status.json"
+            with unittest.mock.patch.object(controls, "RUN_STATUS_PATH", sp):
+                # Missing -> advisory, motion allowed
+                st_missing = controls.read_run_status()
+                self.assertFalse(st_missing["present"])
+                self.assertTrue(st_missing["advisory"])
+                self.assertIsNone(st_missing["stale_s"])
+                self.assertIsNone(st_missing["parse_error"])
+
+                f = ServerFixture(allow_motion=True)
+                try:
+                    wait_reachable(f.hub)
+                    self.assertIsNone(controls.precondition(f.hub, "go_home"))
+
+                    # Empty, whitespace-only, invalid JSON, non-object JSON, non-UTF-8, bad updated_at -> FAIL CLOSED!
+                    bad_payloads = [
+                        b"",
+                        b"   \n\t ",
+                        b"{truncated",
+                        b"[1, 2, 3]",
+                        b"\xff\xfe\x00\x80bad-utf8",
+                        json.dumps({"runner": "bench", "stage": "idle", "updated_at": "not-a-float"}).encode(),
+                        json.dumps({"runner": "bench", "stage": "idle", "updated_at": True}).encode(),
+                    ]
+                    for raw in bad_payloads:
+                        sp.write_bytes(raw)
+                        rs = controls.read_run_status()
+                        self.assertTrue(rs["present"], raw)
+                        self.assertIsNotNone(rs["parse_error"], raw)
+                        self.assertFalse(rs["advisory"], raw)
+                        why = controls.precondition(f.hub, "go_home")
+                        self.assertIsNotNone(why, f"corrupt payload {raw!r} must fail closed")
+                        self.assertIn("unreadable/corrupt", why)
+                        # freedrive_off stays allowed even when run_status.json is corrupt
+                        with f.fake._lock:
+                            f.fake._mode = "freedrive"
+                        time.sleep(0.15)
+                        self.assertIsNone(controls.precondition(f.hub, "freedrive_off"))
+                        with f.fake._lock:
+                            f.fake._mode = "ready"
+                        time.sleep(0.15)
+
+                    # Truthy active values ('true', '1', 1, 'running', True, etc.) & empty {} -> BLOCK motion!
+                    for active_val in (True, "true", "TRUE", "1", 1, 2, "running", "yes"):
+                        sp.write_text(json.dumps({
+                            "runner": "pickrim_bench",
+                            "active": active_val,
+                            "stage": "idle",
+                            "updated_at": time.time(),
+                        }), encoding="utf-8")
+                        why = controls.precondition(f.hub, "go_home")
+                        self.assertIsNotNone(why, f"active={active_val!r} must block motion")
+
+                    sp.write_text(json.dumps({"runner": "pickrim_bench", "updated_at": time.time()}), encoding="utf-8")
+                    self.assertIsNotNone(controls.precondition(f.hub, "go_home"))
+
+                    # Explicit falsy active values -> allow motion, live status (advisory=False)
+                    for active_val in (False, "false", "0", 0, "no", "idle", "stopped"):
+                        sp.write_text(json.dumps({
+                            "runner": "pickrim_bench",
+                            "active": active_val,
+                            "stage": "STAGE2_PICK",
+                            "updated_at": time.time(),
+                        }), encoding="utf-8")
+                        rs = controls.read_run_status()
+                        self.assertFalse(rs["stale"])
+                        self.assertFalse(rs["advisory"])
+                        self.assertIsNotNone(rs["stale_s"])
+                        self.assertIsNone(rs["parse_error"])
+                        self.assertIsNone(controls.precondition(f.hub, "go_home"), f"active={active_val!r} should allow")
+
+                    # Stale (> 10 s) -> clearly marked stale + advisory, allows motion
+                    sp.write_text(json.dumps({
+                        "runner": "pickrim_bench",
+                        "active": True,
+                        "stage": "STAGE2_PICK",
+                        "updated_at": time.time() - 25.0,
+                    }), encoding="utf-8")
+                    rs_stale = controls.read_run_status()
+                    self.assertTrue(rs_stale["stale"])
+                    self.assertTrue(rs_stale["advisory"])
+                    self.assertGreater(rs_stale["stale_s"], 10.0)
+                    self.assertIsNone(rs_stale["parse_error"])
+                    self.assertIsNone(controls.precondition(f.hub, "go_home"))
+                finally:
+                    f.close()
+
+    def test_non_utf8_run_status_and_poller_error_never_kill_state_loop(self):
+        """#311 item 3: non-UTF-8 run_status.json and unexpected _build errors never kill state-poller thread."""
+        from forgis.monitor import controls
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "run_status.json"
+            sp.write_bytes(b"\xff\xfe\x80\x81not-utf8")
+            with unittest.mock.patch.object(controls, "RUN_STATUS_PATH", sp):
+                f = ServerFixture(allow_motion=True, state_hz=20)
+                try:
+                    wait_reachable(f.hub)
+                    state_thread = next(t for t in f.hub._threads if t.name == "state-poller")
+                    self.assertTrue(state_thread.is_alive())
+                    snap0, seq0 = f.hub.snapshot
+                    self.assertIsNotNone(snap0["run_status"]["parse_error"])
+                    self.assertIn("UTF-8", snap0["run_status"]["parse_error"])
+
+                    # Wait briefly and verify poller keeps ticking and stays alive
+                    time.sleep(0.25)
+                    self.assertTrue(state_thread.is_alive(), "state-poller died on non-UTF-8 run_status.json")
+                    _, seq1 = f.hub.snapshot
+                    self.assertGreater(seq1, seq0)
+
+                    # Recover when file becomes valid JSON
+                    sp.write_text(json.dumps({"runner": "bench", "stage": "idle", "updated_at": time.time()}),
+                                  encoding="utf-8")
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < 2.0:
+                        if f.hub.snapshot[0]["run_status"]["parse_error"] is None:
+                            break
+                        time.sleep(0.03)
+                    self.assertIsNone(f.hub.snapshot[0]["run_status"]["parse_error"])
+
+                    # Inject transient unexpected exception inside _build -> poller logs & survives!
+                    boom_left = [2]
+                    orig_build = f.hub._build
+
+                    def flaky_build(*a, **kw):
+                        if boom_left[0] > 0:
+                            boom_left[0] -= 1
+                            raise RuntimeError("transient build boom")
+                        return orig_build(*a, **kw)
+
+                    with unittest.mock.patch.object(f.hub, "_build", side_effect=flaky_build):
+                        time.sleep(0.8)
+                    self.assertTrue(state_thread.is_alive(), "state-poller died on transient _build error")
+                    seq_before = f.hub.snapshot[1]
+                    t1 = time.monotonic()
+                    while time.monotonic() - t1 < 2.0:
+                        if f.hub.snapshot[1] > seq_before:
+                            break
+                        time.sleep(0.03)
+                    self.assertGreater(f.hub.snapshot[1], seq_before)
+                    self.assertTrue(any("state poller" in e["msg"] for e in f.hub.logs.all()))
+                finally:
+                    f.close()
+
+    def test_inflight_motion_stop_followup_resends_stop_and_logs_accurately(self):
+        """#311 item 2: STOP during slow in-flight move_j re-sends stop() until RPC returns + grace, and logs accurately."""
+        import forgis.cell as cell_mod
+
+        entered_move = threading.Event()
+        release_move = threading.Event()
+        move_returned_t = [None]
+        stop_times = []
+        stop_lock = threading.Lock()
+
+        class SlowMoveJCell(FakeCell):
+            def move_j(self, joints, speed=0.1, accel=0.3):
+                entered_move.set()
+                release_move.wait(timeout=3.0)
+                move_returned_t[0] = time.monotonic()
+                return {"ok": True}
+
+            def stop(self):
+                with stop_lock:
+                    stop_times.append(time.monotonic())
+                return super().stop()
+
+        f = ServerFixture(
+            fake=SlowMoveJCell(),
+            allow_motion=True,
+            inflight_stop_interval_s=0.06,
+            inflight_stop_grace_s=0.06,
+            inflight_stop_max_s=3.0,
+        )
+        try:
+            wait_reachable(f.hub)
+            # Patch go_home to invoke a single guarded move_j directly
+            def simple_go_home(cell, **kw):
+                return cell.move_j([0.0] * 6, speed=0.1)
+
+            with unittest.mock.patch.object(cell_mod, "go_home", side_effect=simple_go_home):
+                code, body = post(f.port, "/api/action", {"action": "go_home", "confirm": True})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(body)["ok"])
+                self.assertTrue(entered_move.wait(2.0), "move_j never entered in-flight state")
+
+                t_stop0 = time.monotonic()
+                res = f.hub.stop(reason="button", trigger="test")
+                stop_dt = time.monotonic() - t_stop0
+                self.assertLess(stop_dt, 0.2, f"STOP blocked on in-flight move_j ({stop_dt:.3f} s)")
+                self.assertTrue(res.get("inflight_followup"))
+
+                # Keep move_j in flight for ~0.22 s so periodic follow-up stops fire during the RPC
+                time.sleep(0.22)
+                with stop_lock:
+                    stops_during = len(stop_times)
+                self.assertGreaterEqual(stops_during, 3, f"expected periodic follow-up stops while in flight, got {stops_during}")
+
+                # Release slow RPC and wait for action + grace follow-up thread to finish cleanly
+                release_move.set()
+                t_wait = time.monotonic()
+                while time.monotonic() - t_wait < 3.0:
+                    last = (f.hub.snapshot[0].get("motion") or {}).get("last")
+                    thr = f.hub._inflight_stop_thread
+                    if last and not f.hub._busy and (thr is None or not thr.is_alive()):
+                        break
+                    time.sleep(0.03)
+
+            self.assertFalse(f.hub._busy)
+            self.assertEqual(f.hub._inflight_motion, 0)
+            self.assertFalse(f.hub._inflight_stop_thread.is_alive(), "follow-up stop thread leaked")
+            self.assertIsNotNone(move_returned_t[0])
+            with stop_lock:
+                stops_after_return = [t for t in stop_times if t >= move_returned_t[0]]
+            self.assertGreaterEqual(
+                len(stops_after_return), 1,
+                "expected at least one follow-up cell.stop() AFTER slow move_j returned",
+            )
+            last = f.hub.snapshot[0]["motion"]["last"]
+            self.assertFalse(last["ok"])
+            self.assertIn("already in flight", last["error"])
+            self.assertNotIn("not sent", last["error"])
+            stop_msgs = [e["msg"] for e in f.hub.logs.all() if e.get("source") == "stop"]
+            self.assertTrue(any("follow-up active" in m for m in stop_msgs), stop_msgs)
+            self.assertTrue(any("follow-up complete" in m for m in stop_msgs), stop_msgs)
+
+            # Contrast: STOP before send accurately reports 'not sent' and makes 0 move_j calls
+            from forgis.monitor.controls import _StopGuard, StopPressed
+            move_calls = []
+
+            class NoSendCell:
+                def move_j(self, *a, **kw):
+                    move_calls.append(a)
+                    return {"ok": True}
+
+            g = _StopGuard(NoSendCell(), f.hub, f.hub._stop_seq - 1)
+            with self.assertRaises(StopPressed) as ctx:
+                g.move_j([0.0] * 6)
+            self.assertIn("not sent", str(ctx.exception))
+            self.assertEqual(move_calls, [])
+        finally:
+            release_move.set()
+            f.close()
+
+    def test_valid_poses_rejects_floor_violation_and_tilt_over_30_deg(self):
+        """#311 item 4: valid_poses() runs fk.evaluate and excludes table/floor violations AND tool tilt > 30 deg."""
+        import forgis.cell as cell_mod
+        from forgis import fk
+        from forgis.monitor import controls
+
+        # 1. All 5 real poses in config/poses.json pass (home, source_above, kit_above, reject_above, staging_above)
+        real_valid = controls.valid_poses()
+        for expected in ("home", "source_above", "kit_above", "reject_above", "staging_above"):
+            self.assertIn(expected, real_valid)
+
+        real_poses = json.loads(Path(cell_mod.POSES).read_text(encoding="utf-8"))
+        # High TCP z (0.2687 m) and upright tilt (0.22 deg), YET elbow violates the table plane in fk.evaluate!
+        elbow_floor_joints = [-134.89, 12.0, -100.0, -2.0, -89.86, -44.93]
+        ev_floor = fk.evaluate([[math.radians(v) for v in elbow_floor_joints]])
+        self.assertGreaterEqual(ev_floor["rows"][0]["tcp"][2], controls._min_pose_tcp_z_m())
+        self.assertLessEqual(ev_floor["rows"][0]["tilt_deg"], controls.POSE_MAX_TILT_DEG)
+        self.assertTrue(any(c < m for c, m in ev_floor["rows"][0]["clearance"].values()))
+
+        # High TCP z (0.4628 m) and zero floor violations, YET tool tilt is 44.7 deg (> 30 deg)!
+        tilted_joints = [-134.89, -110.01, 105.48, -40.73, -89.86, -44.93]
+        ev_tilt = fk.evaluate([[math.radians(v) for v in tilted_joints]])
+        self.assertGreaterEqual(ev_tilt["rows"][0]["tcp"][2], controls._min_pose_tcp_z_m())
+        self.assertGreater(ev_tilt["rows"][0]["tilt_deg"], controls.POSE_MAX_TILT_DEG)
+
+        synthetic = {
+            "home": real_poses["home"],
+            "source_above": real_poses["source_above"],
+            "elbow_floor_above": {"joints_deg": elbow_floor_joints},
+            "tilted_above": {"joints_deg": tilted_joints},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pfile = Path(td) / "poses.json"
+            pfile.write_text(json.dumps(synthetic), encoding="utf-8")
+            with unittest.mock.patch.object(cell_mod, "POSES", pfile):
+                self.assertEqual(controls.valid_poses(), ("home", "source_above"))
+                f = ServerFixture(allow_motion=True)
+                try:
+                    wait_reachable(f.hub)
+                    self.assertEqual(f.hub.snapshot[0]["poses"], ["home", "source_above"])
+                    for bad in ("elbow_floor_above", "tilted_above"):
+                        code, body = post(f.port, "/api/action",
+                                          {"action": "goto_pose", "pose": bad, "confirm": True})
+                        self.assertEqual(code, 200)
+                        j = json.loads(body)
+                        self.assertFalse(j["ok"], f"{bad} must be rejected")
+                finally:
+                    f.close()
+
+
 if __name__ == "__main__":
     unittest.main()
