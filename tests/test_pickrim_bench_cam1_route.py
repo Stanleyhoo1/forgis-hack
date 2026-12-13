@@ -1,7 +1,7 @@
 """cam1_route against Yubo's present_and_inspect contract (12-13), with a stub cam1_inspect module (no motion):
 present_and_inspect(cell, colour, face='open', grip='length', confirmed=True, should_stop=...); Refused is raised
 before any motion -> rim flip (None); MotionError / Stopped / anything else -> RunAborted (the run ends, the arm
-stays); verdict pass -> KIT, defect -> REJECT, no_view -> None, no_model -> None and no more cam1 trips."""
+stays); verdict pass -> KIT, defect -> None (rim flip: cam1 never rejects alone), no_view -> None, no_model -> None and no more cam1 trips."""
 from __future__ import annotations
 
 import sys
@@ -54,7 +54,7 @@ def setup(monkeypatch):
     return runner, moves, calls, use
 
 
-@pytest.mark.parametrize("verdict, route", [("pass", "KIT"), ("defect", "REJECT"), ("no_view", None),
+@pytest.mark.parametrize("verdict, route", [("pass", "KIT"), ("defect", None), ("no_view", None),
                                             ("something_new", None)])
 def test_verdicts(setup, verdict, route):
     runner, moves, calls, use = setup
@@ -99,8 +99,10 @@ def test_anything_after_it_may_have_moved_ends_the_run(setup, exc):
 
 def test_an_object_result_works_too(setup):
     runner, moves, calls, use = setup
+    use(result=SimpleNamespace(verdict="pass", score=0.7, tau=1.0, reason=None))
+    assert pb.cam1_route(None, runner, threading.Event(), "blue") == "KIT"
     use(result=SimpleNamespace(verdict="defect", score=2.1, tau=1.0, reason="clamp missing"))
-    assert pb.cam1_route(None, runner, threading.Event(), "blue") == "REJECT"
+    assert pb.cam1_route(None, runner, threading.Event(), "blue") is None  # cam1 never rejects alone: rim flip
 
 
 def test_without_cam1_nothing_moves(monkeypatch):

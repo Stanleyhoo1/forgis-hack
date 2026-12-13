@@ -3118,7 +3118,13 @@ def cam1_route(cell, runner, stop, colour: str):
     if v == "no_model":
         return None  # no model for THIS colour (black / beige today): rim flip; blue still goes to cam1
     CAM1["state"] = "ok"
-    return {"pass": "KIT", "defect": "REJECT"}.get(v)  # no_view, refused colours, anything else: rim flip
+    if v == "defect":  # 12-13 15:00 (Yubo): cam1 never REJECTS on its own. Its blue model (3 blocks, one way round in
+        # the jaws) called 2 of 3 NEW good blues 'defect' live (blue_good_4/5, held turned 180 deg: 3.5x, 4.0x tau);
+        # a 6-block refit fails leave-one-block-out. So a cam1 'defect' -> rim flip, and cam2 judges the open face
+        # as before (it rejects blue 1). Only a cam1 'pass' goes to a box (KIT): that saves the flip.
+        print("   cam1 says defect, not final on its own (new good blues held turned score defect): rim flip, cam2 decides")
+        return None
+    return {"pass": "KIT"}.get(v)  # no_view, refused colours, anything else: rim flip
 
 SEPARATED: list = []  # whole run: touching blocks nudged clear of their neighbour (once each, then a set-down)
 
@@ -3649,7 +3655,8 @@ def main() -> int:
                     "overhead survey photo: outlines + colour + side up in one pass (exam piles: 12-14 of 14 found vs "
                     "3-13). Close-ups keep FastSAM. Off by default.")
     ap.add_argument("--cam1", action="store_true", help="kit mode: a block lying closed side up is picked and shown to "
-                    "cam1 (forgis/cam1_inspect.py, Yubo) instead of rim-flipped, then boxed; touching blocks it can't "
+                    "cam1 (forgis/cam1_inspect.py, Yubo) instead of rim-flipped; a cam1 pass is kitted, a cam1 defect is "
+                    "rim-flipped for cam2 to judge (cam1 never rejects on its own); touching blocks it can't "
                     "judge are nudged apart, not set down. Falls back to rim flips while cam1 has no model.")
     ap.add_argument("--cam1-speed", type=float, default=0.10, help="cam1 trip joint speed, rad/s (reviewed cap 0.15)")
     ap.add_argument("--inspector-model", default=None, help="kit / capture: forgis.defect model file. Default "
