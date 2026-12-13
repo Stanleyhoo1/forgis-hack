@@ -78,6 +78,7 @@ class Stage(str, Enum):
     STAGE1_APPROACH = "stage1_approach"
     INSPECTING = "inspecting"
     STAGE2_PLACE = "stage2_place"
+    SPREADING = "spreading"
     FLIPPING = "flipping"
     VERIFYING = "verifying"
     RECOVERING = "recovering"
@@ -1599,6 +1600,29 @@ class DataEngineRecorder:
         self._skills = []
         return ep_id
 
+    def begin_non_kitting_cycle(self, kind: str, color: str | None = None, detail: str = "") -> str:
+        """Start a non-kitting episode (e.g. 'spread_pick_drop') with kind set and NO stage1/stage2 keys
+        so training converters (pipeline.sh / mcap_to_lerobot.py) never mix it into GR00T stage-1/2 data."""
+        task_payload = json.dumps({
+            "kind": str(kind),
+            "colour": color or "unknown",
+            "skills": [str(kind)],
+            **({"detail": detail} if detail else {}),
+        })
+        ep_id = f"local_{int(time.time() * 1000)}"
+        if self.cell is not None and hasattr(self.cell, "record_start"):
+            try:
+                res = self.cell.record_start(task=task_payload)
+                if isinstance(res, dict) and res.get("episode"):
+                    ep_id = str(res["episode"])
+                elif isinstance(res, str) and res.strip():
+                    ep_id = res.strip()
+            except Exception:
+                pass
+        self._episode_id = ep_id
+        self._skills = []
+        return ep_id
+
     def mark_skill_start(self) -> float:
         return self._stamp()
 
@@ -1660,6 +1684,10 @@ class KittingOrchestrator:
         hover_only: bool = False,
         flip_mode: str = DEFAULT_FLIP_MODE,
         rim_wall: str = DEFAULT_RIM_WALL,
+        enable_pile_spread: bool = True,
+        learned_pre_spread_survey: bool = False,
+        max_spreads_per_block: int = 2,
+        max_spreads_per_kit: int = 4,
     ) -> None:
         if stage1_mode not in VALID_STAGE_MODES or stage2_mode not in VALID_STAGE_MODES:
             raise ValueError(f"stage modes must be in {VALID_STAGE_MODES}")
@@ -1694,6 +1722,12 @@ class KittingOrchestrator:
         self.auto_recover_protective_stop = bool(auto_recover_protective_stop)
         self.inspect_log_dir = Path(inspect_log_dir) if inspect_log_dir else None
         self.hover_only = bool(hover_only)
+        self.enable_pile_spread = bool(enable_pile_spread)
+        self.learned_pre_spread_survey = bool(learned_pre_spread_survey)
+        self.max_spreads_per_block = int(max_spreads_per_block)
+        self.max_spreads_per_kit = int(max_spreads_per_kit)
+        self._spread_count: int = 0
+        self._recent_spread_xys: list[tuple[float, float]] = []
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1835,6 +1869,8 @@ class KittingOrchestrator:
             self._block_crops.clear()
             self._recoveries = 0
             self._recovery_log.clear()
+            self._spread_count = 0
+            self._recent_spread_xys.clear()
             self._awaiting_recovery_confirm = False
             self._status_message = "Run reset (E-STOP latch cleared); ready for next try"
             self._estopped = False
@@ -1904,6 +1940,8 @@ class KittingOrchestrator:
             self._recovery_confirmed.clear()
             self._awaiting_recovery_confirm = False
             self._estopped = False
+            self._spread_count = 0
+            self._recent_spread_xys.clear()
             # No demo clock (Stanley, 12 Dec): a run no longer starts it, so the gate's short-clock SKIP stays off
             # and a visibly defective block is rejected, never skipped. POST /api/demo_timer still starts it.
             self.kit.begin_try()
@@ -2087,6 +2125,130 @@ class KittingOrchestrator:
                 self.fallback_runner.go_home()
         except Exception:
             pass
+
+    def _maybe_run_spread_cycle(
+        self, cycle: int, needed: Sequence[str], *, reason_prefix: str = "spread_pick_drop"
+    ) -> str:
+        """Run a non-kitting spread_pick_drop cycle when needed blocks are blocked/unpickable.
+
+        Does NOT run inspection or modify kit counts; logs its own 'spread_pick_drop' skill via
+        begin_non_kitting_cycle (no stage1/stage2 keys). Enforces loop guard (<= max_spreads_per_block
+        per spot, <= max_spreads_per_kit per kit) and surfaces fatal motion errors without swallowing them.
+
+        Returns:
+            "ran"  -- spread executed (or recovered), caller should reset empty_surveys and continue.
+            "halt" -- fatal stop/error encountered (stage already set), caller should return from _run_loop.
+            "skip" -- no spread ran (budget exhausted, pickable block exists, or non-fatal abort).
+        """
+        if not self.enable_pile_spread or self.hover_only:
+            return "skip"
+        if self._spread_count >= self.max_spreads_per_kit:
+            return "skip"
+        plan_fn = getattr(self.fallback_runner, "plan_spread_cycle", None)
+        exec_fn = getattr(self.fallback_runner, "execute_spread_pick_drop", None)
+        if not callable(plan_fn) or not callable(exec_fn):
+            return "skip"
+        if self._stop_event.is_set() or self._estop_latched.is_set():
+            return "halt"
+        def _runner_estopped() -> bool:
+            ev = getattr(self.fallback_runner, "_estop_latched", None)
+            return bool(ev is not None and callable(getattr(ev, "is_set", None)) and ev.is_set())
+
+        try:
+            spread, info = plan_fn(
+                self._stop_event,
+                needed_colors=needed,
+                recent_spread_xys=tuple(self._recent_spread_xys),
+                total_spreads_done=self._spread_count,
+                max_spreads_per_block=self.max_spreads_per_block,
+                max_spreads_per_kit=self.max_spreads_per_kit,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log_recovery("spread_plan_error", f"{reason_prefix}: {exc}")
+            if self._stop_event.is_set() or self._estop_latched.is_set() or _runner_estopped():
+                self._set_state(Stage.STOPPED, f"Stopped during spread plan ({exc})", "", "")
+                return "halt"
+            self._set_state(Stage.ERROR, f"Spread plan error: {exc}", "", "")
+            return "halt"
+        if _runner_estopped() or self._estop_latched.is_set():
+            self._set_state(Stage.STOPPED, f"E-STOP latched during spread plan ({info.get('reason', '') if isinstance(info, dict) else ''})", "", "")
+            return "halt"
+        plan_err_kind = info.get("error_kind") if isinstance(info, dict) else None
+        if plan_err_kind in ("stopped", "estopped"):
+            self._set_state(Stage.STOPPED, f"Stopped during spread plan ({info.get('reason', '')})", "", "")
+            return "halt"
+        if plan_err_kind == "protective_stop":
+            if self._recover_protective_stop(str(info.get("reason", "protective_stop"))):
+                if self.auto_recover_protective_stop:
+                    return "ran"
+                self._set_state(
+                    Stage.STOPPED,
+                    "Recovered & homed after protective stop — click Start to resume",
+                    "",
+                    "",
+                )
+                return "halt"
+            self._set_state(Stage.ERROR, f"Spread plan failed: {info.get('reason', '')}", "", "")
+            return "halt"
+        if plan_err_kind in ("wrist3_cable_wrap", "not_ready", "uncalibrated", "tilted_hover", "jaws_occupied_at_start"):
+            self._set_state(Stage.ERROR, f"Spread plan failed: {info.get('reason', '')}", "", "")
+            return "halt"
+        if spread is None:
+            return "skip"
+
+        target_color = spread.target.detection.color if getattr(spread, "target", None) is not None else None
+        prompt = f"spread_pick_drop: {spread.reason}"
+        self._set_state(Stage.SPREADING, f"Cycle {cycle} [spread]: {spread.reason}", prompt, "scripted (spread)")
+        if self.recorder is not None:
+            begin_nk = getattr(self.recorder, "begin_non_kitting_cycle", None)
+            if callable(begin_nk):
+                begin_nk("spread_pick_drop", color=target_color, detail=spread.reason)
+        sp_start = self.recorder.mark_skill_start() if self.recorder else 0.0
+
+        res = exec_fn(spread, self._stop_event)
+
+        # Only consume spread budget if motion actually ran (do not charge pre-motion aborts).
+        if res.ok or res.steps > 0:
+            self._spread_count += 1
+            self._recent_spread_xys.append((float(spread.pick_xy_m[0]), float(spread.pick_xy_m[1])))
+
+        if self.recorder is not None:
+            self.recorder.log_skill("spread_pick_drop", stage=0, start_s=sp_start, prompt=spread.reason)
+            self.recorder.end_cycle(success=res.ok)
+        self._log_recovery(
+            "spread_pick_drop",
+            f"{reason_prefix} (#{self._spread_count}/{self.max_spreads_per_kit}): {res.reason}",
+        )
+
+        if self._stop_event.is_set() or self._estop_latched.is_set() or _runner_estopped() or res.error_kind in ("stopped", "estopped"):
+            self._set_state(Stage.STOPPED, f"Stopped during spread ({res.reason})", "", "")
+            return "halt"
+        if res.error_kind == "protective_stop":
+            if self._recover_protective_stop(res.reason):
+                if self.auto_recover_protective_stop:
+                    return "ran"
+                self._set_state(
+                    Stage.STOPPED,
+                    "Recovered & homed after protective stop — click Start to resume",
+                    "",
+                    "",
+                )
+                return "halt"
+            self._set_state(Stage.ERROR, f"Spread failed: {res.reason}", "", "")
+            return "halt"
+        if res.error_kind in (
+            "wrist3_cable_wrap",
+            "not_ready",
+            "uncalibrated",
+            "gripper_preopen_failed",
+            "dropped_in_transit",
+            "cam2_verify_failed",
+            "block_stuck_on_tip",
+            "jaws_occupied_at_start",
+        ):
+            self._set_state(Stage.ERROR, f"Spread failed: {res.reason}", "", "")
+            return "halt"
+        return "ran" if res.ok else "skip"
 
     def _run_stage1_with_fallback(self, prompt: str, cycle: int, needed: Sequence[str]) -> tuple[StageResult, PolicyRunner]:
         use_learned = self.stage1_mode == "learned"
@@ -2356,6 +2518,17 @@ class KittingOrchestrator:
                 if self.hover_only and len(needed) > 1:
                     shift = (cycle - 1) % len(needed)
                     needed = needed[shift:] + needed[:shift]
+                # Optional learned Stage 1 pre-check (opt-in via learned_pre_spread_survey=True so normal
+                # learned cycles do not pay an extra source_above survey before GR00T).
+                if self.stage1_mode == "learned" and self.learned_pre_spread_survey:
+                    sp_outcome = self._maybe_run_spread_cycle(
+                        cycle, needed, reason_prefix="learned stage 1 pre-spread"
+                    )
+                    if sp_outcome == "halt":
+                        return
+                    if sp_outcome == "ran":
+                        empty_surveys = 0
+                        continue
                 target_color = needed[0] if needed else None
                 s1_prompt = stage1_prompt(target_color, color_conditioned=self.color_conditioned_stage1)
 
@@ -2375,6 +2548,12 @@ class KittingOrchestrator:
                         self._set_state(Stage.STOPPED, f"Stopped ({s1.reason})", "", "")
                         return
                     if "empty_survey" in s1.reason or s1.error_kind == "empty_survey":
+                        sp_outcome = self._maybe_run_spread_cycle(cycle, needed, reason_prefix="empty_survey spread")
+                        if sp_outcome == "halt":
+                            return
+                        if sp_outcome == "ran":
+                            empty_surveys = 0
+                            continue
                         empty_surveys += 1
                         self._log_recovery("empty_survey", f"survey #{empty_surveys} found no candidate")
                         if empty_surveys >= 2:

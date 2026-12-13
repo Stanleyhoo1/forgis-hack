@@ -2876,6 +2876,7 @@ class FallbackPolicyRunner:
         flip_mode: str = DEFAULT_FLIP_MODE,
         rim_wall: str | None = None,
         rim_flip_config: RimFlipConfig | None = None,
+        use_pile_strategy: bool = True,
     ) -> None:
         self.cell = cell
         # Dedicated lock-free Cell handle for immediate E-STOP so stop() NEVER waits on a blocking move_l/move_j!
@@ -3067,6 +3068,7 @@ class FallbackPolicyRunner:
             eff_wall = DEFAULT_RIM_WALL if rim_wall is None else str(rim_wall)
             self.rim_flip_config = RimFlipConfig(rim_wall=eff_wall)
         self.rim_wall: str = self.rim_flip_config.rim_wall
+        self.use_pile_strategy = bool(use_pile_strategy)
         self._target_xyz: np.ndarray | None = None
         self._staging_target_xyz: np.ndarray | None = None
         self._target_candidate: BlockDetection | None = None
@@ -7219,7 +7221,15 @@ class FallbackPolicyRunner:
                     elapsed_s=time.monotonic() - t0,
                 )
 
-            chosen = ranked[0]
+            if rim_pref_xy is not None:
+                chosen = ranked[0]
+            else:
+                chosen = self._select_target_with_pile_strategy(
+                    [(item[0], item[1]) for item in in_bin],
+                    ranked=ranked,
+                    needed_colors=needed_colors,
+                    survey_tcp_pose=st.get("tcp_pose"),
+                )
             # Recover exact projected XYZ and 3D short-axis yaw for chosen candidate
             hit, chosen_short_yaw, chosen_plan = next(
                 (proj, syaw, cplan)
@@ -8861,6 +8871,713 @@ class FallbackPolicyRunner:
             self._last_preopen_mm = None
             self._last_grasp_plan = None
             self._last_held_cam2_ref = None
+
+    def _select_target_with_pile_strategy(
+        self,
+        in_bin: Sequence[tuple[BlockDetection, np.ndarray]],
+        *,
+        ranked: Sequence[BlockDetection],
+        needed_colors: Sequence[str],
+        survey_tcp_pose: Sequence[float] | None = None,
+    ) -> BlockDetection:
+        """Select scripted pick target via pile_strategy.plan_next_action(kind='pick', needed_colors=...).
+
+        Preserves judge drop-in priority (newly_appeared) and falls back cleanly to ranked[0] if
+        use_pile_strategy is False, source_bin is absent, or pile_strategy returns a non-pick action.
+        """
+        if not ranked:
+            raise ValueError("ranked candidates must be non-empty")
+        if ranked[0].newly_appeared:
+            return ranked[0]
+        if not self.use_pile_strategy or self.floor.source_bin is None or not in_bin:
+            return ranked[0]
+        try:
+            from forgis.pile_strategy import PileStrategyConfig, plan_next_action
+
+            dets = [cand for cand, _ in in_bin]
+            xys = [(float(proj[0]), float(proj[1])) for _, proj in in_bin]
+            cfg = PileStrategyConfig(
+                finger_pad_margin_m=self.finger_pad_margin_m,
+                preopen_margin_mm=self.preopen_margin_mm,
+                min_floor_clearance_m=self.min_floor_clearance_m,
+                enable_floor_pushes=False,
+            )
+            act = plan_next_action(
+                dets,
+                xys,
+                self.floor.source_bin,
+                self.floor.bin_floor_z_m,
+                cfg=cfg,
+                needed_colors=needed_colors,
+                floor=self.floor,
+                gripper_calib=self.gripper_calib,
+                survey_tcp_pose=survey_tcp_pose,
+                calib=self.calib,
+            )
+            if act.kind == "pick" and act.candidate is not None:
+                return act.candidate.detection
+        except Exception:  # noqa: BLE001
+            pass
+        return ranked[0]
+
+    def plan_spread_cycle(
+        self,
+        stop_event: threading.Event,
+        *,
+        needed_colors: Sequence[str] = ("beige", "black", "blue"),
+        recent_spread_xys: Sequence[tuple[float, float]] = (),
+        total_spreads_done: int = 0,
+        max_spreads_per_block: int = 2,
+        max_spreads_per_kit: int = 4,
+    ) -> tuple[Any | None, dict[str, Any]]:
+        """Survey source_bin and plan a non-kitting spread_pick_drop move when needed blocks are blocked/unpickable.
+
+        Pushes are strictly disabled (enable_floor_pushes=False). Returns (SpreadAction | None, info_dict).
+        """
+        info: dict[str, Any] = {
+            "pickable_needed": 0,
+            "wall_blocked_needed": 0,
+            "reason": "no spread needed",
+        }
+        if self.floor.source_bin is None:
+            info["reason"] = "no source_bin bounds"
+            return None, info
+        if total_spreads_done >= max_spreads_per_kit:
+            info["reason"] = f"spread kit budget reached ({total_spreads_done}/{max_spreads_per_kit})"
+            return None, info
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            info["reason"] = calib_err
+            info["error_kind"] = "uncalibrated"
+            return None, info
+
+        if not self.dry_run_motions:
+            try:
+                from forgis.cell import load_pose
+                load_pose(self.source_pose)
+            except Exception as exc:  # noqa: BLE001
+                info["reason"] = f"missing source_pose {self.source_pose!r}: {exc}"
+                return None, info
+            st0 = self.cell.state()
+            if st0.get("mode") != "ready":
+                err_kind = "protective_stop" if "protective" in str(st0.get("mode", "")).lower() else "not_ready"
+                info["reason"] = f"arm not ready before spread survey ({st0.get('mode')})"
+                info["error_kind"] = err_kind
+                return None, info
+            w3_err = self.check_wrist3_cable_guard(st0)
+            if w3_err:
+                info["reason"] = w3_err
+                info["error_kind"] = "wrist3_cable_wrap"
+                return None, info
+
+        self._move_pose(self.source_pose, stop_event=stop_event)
+        if self._estop_latched.is_set():
+            info["reason"] = "E-STOP latched before spread survey"
+            info["error_kind"] = "estopped"
+            return None, info
+        if stop_event.is_set() or self._soft_stopped.is_set():
+            info["reason"] = "stopped before spread survey"
+            info["error_kind"] = "stopped"
+            return None, info
+        bgr, _, st = self.capture_settled_cam2(stop_event)
+        if bgr is None or "tcp_pose" not in st:
+            info["reason"] = "failed to decode cam2 survey image"
+            return None, info
+
+        from forgis.pile_strategy import (
+            PileStrategyConfig,
+            assess_pile,
+            compute_optimal_grasp_yaw,
+            plan_spread_pick_and_drop,
+        )
+
+        h, w = bgr.shape[:2]
+        raw_dets = detect_blocks(bgr, calib=self.calib, empty_bin_bgr=self.empty_bin_bgr)
+        sb = self.floor.source_bin
+        cur_w3 = (
+            float(st["position"][5])
+            if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+            else None
+        )
+        in_bin_dets: list[BlockDetection] = []
+        in_bin_xys: list[tuple[float, float]] = []
+        pickable_by_idx: dict[int, bool] = {}
+        short_yaw_by_idx: dict[int, float | None] = {}
+
+        def _norm_color(c: str) -> str:
+            lc = str(c).strip().lower()
+            return "beige" if lc in ("grey", "gray") else lc
+
+        needed_set = {_norm_color(c) for c in needed_colors if c}
+        excluded_by_idx: dict[int, bool] = {}
+
+        for cand in raw_dets:
+            proj = self.calib.pixel_to_plane_base(
+                cand.u, cand.v, w, h, st["tcp_pose"], floor=self.floor, z_offset_m=self.h_c_m
+            )
+            if proj is None or not self.workspace.contains(proj):
+                continue
+            x, y = float(proj[0]), float(proj[1])
+            if not sb.contains(x, y):
+                continue
+            axes_sp = self._block_axes_base_xy(cand, w, h, st["tcp_pose"])
+            if axes_sp is not None and not axes_sp[3]:
+                continue
+            cand_short_yaw = axes_sp[0] if axes_sp is not None else None
+            idx = len(in_bin_dets)
+            in_bin_dets.append(cand)
+            in_bin_xys.append((x, y))
+            short_yaw_by_idx[idx] = cand_short_yaw
+            # M5 alignment: respect _excluded_targets_xy so an excluded sole needed block
+            # is not counted as pickable_needed (which would defeat spread fallback).
+            is_excluded = any(
+                math.hypot(x - ex, y - ey) <= EXCLUDED_TARGET_RADIUS_M
+                for ex, ey in self._excluded_targets_xy
+            )
+            excluded_by_idx[idx] = is_excluded
+            _, wall_ok, _ = self.select_grasp_plan(
+                x,
+                y,
+                st["tcp_pose"][3:7],
+                z=None,
+                opening_mm=None,
+                color=cand.color,
+                block_angle_deg=cand.angle_deg,
+                block_short_yaw_rad=cand_short_yaw,
+                current_wrist3_rad=cur_w3,
+            )
+            pickable_by_idx[idx] = bool(wall_ok) and not is_excluded
+
+        if not in_bin_dets:
+            info["reason"] = "no blocks detected in source_bin"
+            return None, info
+
+        cfg = PileStrategyConfig(
+            finger_pad_margin_m=self.finger_pad_margin_m,
+            preopen_margin_mm=self.preopen_margin_mm,
+            min_floor_clearance_m=self.min_floor_clearance_m,
+            enable_floor_pushes=False,
+            max_spreads_per_block=max_spreads_per_block,
+            max_spreads_per_kit=max_spreads_per_kit,
+        )
+        assessment = assess_pile(
+            in_bin_dets, in_bin_xys, sb, cfg=cfg, floor_z_m=self.floor.bin_floor_z_m, floor=self.floor
+        )
+        cand_idx_by_det_id = {id(d): i for i, d in enumerate(in_bin_dets)}
+
+        pickable_needed = sum(
+            1 for c in assessment.candidates
+            if pickable_by_idx.get(cand_idx_by_det_id.get(id(c.detection), -1), False)
+            and not c.occluded
+            and (not needed_set or _norm_color(c.detection.color) in needed_set)
+        )
+        wall_blocked_needed = sum(
+            1 for c in assessment.candidates
+            if (not pickable_by_idx.get(cand_idx_by_det_id.get(id(c.detection), -1), False) or c.occluded)
+            and (not needed_set or _norm_color(c.detection.color) in needed_set)
+        )
+        info["pickable_needed"] = pickable_needed
+        info["wall_blocked_needed"] = wall_blocked_needed
+
+        if pickable_needed > 0:
+            info["reason"] = f"{pickable_needed} unoccluded pickable needed block(s) already available"
+            return None, info
+
+        # Pick the best wall-safe block (preferring unoccluded/highest-layer, then needed) that hasn't hit per-block spread cap
+        scored_pool = sorted(
+            assessment.candidates,
+            key=lambda c: (
+                1 if c.occluded else 0,
+                0 if (not needed_set or _norm_color(c.detection.color) in needed_set) else 1,
+                -c.est_layer,
+                -c.top_score,
+            ),
+        )
+        for cand in scored_pool:
+            if cand.occluded:
+                continue
+            cand_idx = cand_idx_by_det_id.get(id(cand.detection), -1)
+            if excluded_by_idx.get(cand_idx, False):
+                continue
+            spread_hits = sum(
+                1 for sx, sy in recent_spread_xys if math.hypot(sx - cand.xy_m[0], sy - cand.xy_m[1]) < 0.025
+            )
+            if spread_hits >= max_spreads_per_block:
+                continue
+            cand_syaw = short_yaw_by_idx.get(cand_idx)
+            open_mm = self.preopen_actual_mm(cand.detection.color)
+            ok_yaw, pick_yaw = compute_optimal_grasp_yaw(
+                cand.detection,
+                cand.xy_m,
+                sb,
+                in_bin_xys,
+                cfg,
+                floor_z_m=self.floor.bin_floor_z_m,
+                floor=self.floor,
+                opening_mm=open_mm,
+                survey_tcp_pose=st.get("tcp_pose"),
+                calib=self.calib,
+                block_short_yaw_rad=cand_syaw,
+            )
+            if not ok_yaw:
+                continue
+            spread = plan_spread_pick_and_drop(
+                cand,
+                pick_yaw,
+                sb,
+                self.floor.bin_floor_z_m,
+                cfg=cfg,
+                other_xys=in_bin_xys,
+                floor=self.floor,
+                gripper_calib=self.gripper_calib,
+                pick_short_yaw_rad=cand_syaw,
+            )
+            if spread is not None:
+                info["reason"] = spread.reason
+                return spread, info
+
+        info["reason"] = "no wall-safe spread_pick_drop candidate within spread budget"
+        return None, info
+
+    def _select_spread_quat(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        base_quat: Sequence[float],
+        *,
+        desired_base_yaw_deg: float | None,
+        opening_mm: float,
+        color: str | None = None,
+        current_wrist3_rad: float | None = None,
+        block_angle_deg: float | None = None,
+        block_short_yaw_rad: float | None = None,
+        allow_fallback: bool = True,
+    ) -> tuple[list[float], bool, str]:
+        """Select a pure level (0 deg tilt), wall-safe, cable-safe quaternion aligning tool_x with desired_base_yaw_deg.
+
+        When `block_short_yaw_rad` (3D 4-corner deprojection) is supplied, delegates strictly to
+        `select_grasp_quat(..., block_short_yaw_rad=...)` (exact short-axis + <=9 deg relief snap,
+        zero block-agnostic fallback). Otherwise evaluates both exact branches (yaw, yaw + pi)
+        and fails closed when `allow_fallback=False`.
+        """
+        if block_short_yaw_rad is not None and math.isfinite(float(block_short_yaw_rad)):
+            return self.select_grasp_quat(
+                x, y, z, base_quat,
+                opening_mm=opening_mm,
+                color=color,
+                block_angle_deg=block_angle_deg,
+                block_short_yaw_rad=float(block_short_yaw_rad),
+                current_wrist3_rad=current_wrist3_rad,
+            )
+
+        if desired_base_yaw_deg is not None and math.isfinite(float(desired_base_yaw_deg)):
+            q_base_arr = np.asarray([float(v) for v in base_quat], dtype=float)
+            q_norm = float(np.linalg.norm(q_base_arr))
+            if q_norm > 1e-12:
+                q_base_arr = q_base_arr / q_norm
+            R_base = quat_xyzw_to_rotmat(*[float(v) for v in q_base_arr])
+            base_yaw = math.atan2(float(R_base[1, 0]), float(R_base[0, 0]))
+            yaw_rad = math.radians(float(desired_base_yaw_deg))
+
+            def _wrap_pi(rad: float) -> float:
+                return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+            use_home = current_wrist3_rad is not None and math.isfinite(float(current_wrist3_rad))
+            home_deg = _load_home_wrist3_deg() if use_home else 0.0
+            cur_w3_deg = math.degrees(float(current_wrist3_rad)) if use_home else 0.0
+            cur_dist_home = abs(cur_w3_deg - home_deg) if use_home else 0.0
+
+            best_q: list[float] | None = None
+            best_key: tuple[float, float] | None = None
+            best_reason = ""
+            first_reason = ""
+            for target_yaw in (_wrap_pi(yaw_rad), _wrap_pi(yaw_rad + math.pi)):
+                delta_w3 = _wrap_pi(base_yaw - target_yaw)
+                if use_home:
+                    pred_w3_deg = cur_w3_deg + math.degrees(delta_w3)
+                    dist_home = abs(pred_w3_deg - home_deg)
+                    if dist_home > MAX_WRIST3_GRASP_FROM_HOME_DEG + 1e-6 and dist_home >= cur_dist_home - 1e-6:
+                        if not first_reason:
+                            first_reason = f"wrist_3 {pred_w3_deg:+.1f} deg exceeds limit"
+                        continue
+                else:
+                    dist_home = abs(math.degrees(delta_w3))
+                cy, sy = math.cos(target_yaw), math.sin(target_yaw)
+                R_level = np.array([[cy, sy, 0.0], [sy, -cy, 0.0], [0.0, 0.0, -1.0]], dtype=float)
+                q_c = _R_to_quat_xyzw(R_level)
+                if float(np.dot(q_c, q_base_arr)) < 0.0:
+                    q_c = -q_c
+                q_cand = [float(v) for v in q_c]
+                ok_wall, margin_m, reason = self._wall_clearance_margin_m(
+                    x, y, z, opening_mm=opening_mm, quat=q_cand, color=color,
+                )
+                if not first_reason:
+                    first_reason = reason
+                if ok_wall:
+                    key = (round(dist_home, 3), round(-margin_m, 5))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_q = q_cand
+                        best_reason = reason
+            if best_q is not None:
+                return best_q, True, best_reason
+            if not allow_fallback:
+                return [float(v) for v in q_base_arr], False, f"spread yaw refused: {first_reason or 'no wall-safe branch'}"
+
+        if not allow_fallback:
+            return [float(v) for v in base_quat], False, "spread yaw refused: no block-aligned yaw"
+
+        return self.select_grasp_quat(
+            x, y, z, base_quat,
+            opening_mm=opening_mm,
+            color=color,
+            block_angle_deg=block_angle_deg,
+            current_wrist3_rad=current_wrist3_rad,
+        )
+
+    def execute_spread_pick_drop(self, spread: Any, stop_event: threading.Event) -> StageResult:
+        """Execute a non-kitting spread_pick_drop move inside source_bin using fallback_pick's safety envelope.
+
+        Reuses calibrated grasp width/preopen, wall-safe yaw selection, _guarded_descend, transit lift,
+        and low release (~15 mm tips above floor.z_at, >= 5 mm rule) using _command_gripper_mm(preopen_mm)
+        so jaw opening never exceeds the wall-clearance-validated width inside the bin.
+        """
+        t0 = time.monotonic()
+        if self._estop_latched.is_set():
+            return StageResult(ok=False, reason="E-STOP latched; reset required", error_kind="estopped")
+        if self._soft_stopped.is_set() or stop_event.is_set():
+            return StageResult(ok=False, reason="stopped by operator", error_kind="stopped")
+        calib_err = self._require_live_calibration()
+        if calib_err:
+            return StageResult(ok=False, reason=calib_err, error_kind="uncalibrated", elapsed_s=time.monotonic() - t0)
+        try:
+            self._check_not_stopped(stop_event)
+            st = self.cell.state()
+            if not self.dry_run_motions and st.get("mode") != "ready":
+                err_kind = "protective_stop" if "protective" in str(st.get("mode", "")).lower() else "not_ready"
+                return StageResult(ok=False, reason=f"arm not ready ({st.get('mode')})", error_kind=err_kind,
+                                   elapsed_s=time.monotonic() - t0)
+            if not self.dry_run_motions:
+                w3_err = self.check_wrist3_cable_guard(st)
+                if w3_err:
+                    return StageResult(
+                        ok=False, reason=w3_err, error_kind="wrist3_cable_wrap", elapsed_s=time.monotonic() - t0
+                    )
+
+            base_quat = list(st["tcp_pose"][3:7])
+            R_now = quat_xyzw_to_rotmat(*[float(v) for v in base_quat])
+            cur_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_now[2, 2])))))
+            if cur_tilt_deg > self.MAX_WALL_TILT_DEG:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(self._effective_transit_z_m(), stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"refused spread: hover pose tilted {cur_tilt_deg:.1f} deg (max {self.MAX_WALL_TILT_DEG:g} deg)",
+                    error_kind="tilted_hover",
+                    elapsed_s=time.monotonic() - t0,
+                )
+            cur_w3 = (
+                float(st["position"][5])
+                if isinstance(st.get("position"), (list, tuple, np.ndarray)) and len(st["position"]) >= 6
+                else None
+            )
+            target_color = spread.target.detection.color if getattr(spread, "target", None) is not None else None
+            grasp_w_mm = self.grasp_width_mm_for_color(target_color)
+            preopen_mm = self.preopen_actual_mm(target_color)
+
+            px, py = float(spread.pick_xy_m[0]), float(spread.pick_xy_m[1])
+            dx, dy = float(spread.drop_xy_m[0]), float(spread.drop_xy_m[1])
+            raw_drop_z = float(spread.drop_tcp_z_m)
+            raw_transit_z = float(spread.transit_tcp_z_m)
+            if not all(math.isfinite(v) for v in (px, py, dx, dy, raw_drop_z, raw_transit_z)):
+                return StageResult(ok=False, reason="spread action contains non-finite coordinates", elapsed_s=time.monotonic() - t0)
+
+            grasp_z = self.safe_grasp_z_m(px, py, width_mm=grasp_w_mm)
+            transit_z = max(self._effective_transit_z_m(), raw_transit_z)
+            # Enforce >= min_floor_clearance_m over tilted floor at drop point
+            min_drop_tcp_z = self.floor.z_at(dx, dy) + self.min_floor_clearance_m + FINGERTIP_BELOW_TCP_M
+            drop_z = max(raw_drop_z, min_drop_tcp_z)
+
+            block_angle = spread.target.detection.angle_deg if getattr(spread, "target", None) is not None else None
+            pick_yaw_opt = getattr(spread, "pick_yaw_deg", None)
+            pick_syaw_opt = getattr(spread, "pick_short_yaw_rad", None)
+            pick_quat, pick_ok, pick_reason = self._select_spread_quat(
+                px, py, grasp_z, base_quat,
+                desired_base_yaw_deg=None if pick_yaw_opt is None else float(pick_yaw_opt),
+                opening_mm=preopen_mm,
+                color=target_color,
+                current_wrist3_rad=cur_w3,
+                block_angle_deg=block_angle,
+                block_short_yaw_rad=None if pick_syaw_opt is None else float(pick_syaw_opt),
+                allow_fallback=False,
+            )
+            if not pick_ok:
+                return StageResult(ok=False, reason=f"spread pick refused: {pick_reason}", error_kind="wall_clearance", elapsed_s=time.monotonic() - t0)
+
+            # Predict wrist_3 after pick_quat so drop_quat picks the branch nearest post-pick wrist_3 (no mid-air 180 deg spin!)
+            pick_w3 = cur_w3
+            if cur_w3 is not None and math.isfinite(float(cur_w3)):
+                R_pick = quat_xyzw_to_rotmat(*[float(v) for v in pick_quat])
+                base_yaw = math.atan2(float(R_now[1, 0]), float(R_now[0, 0]))
+                pick_yaw_actual = math.atan2(float(R_pick[1, 0]), float(R_pick[0, 0]))
+                delta_pick_w3 = (base_yaw - pick_yaw_actual + math.pi) % (2.0 * math.pi) - math.pi
+                pick_w3 = float(cur_w3) + delta_pick_w3
+
+            drop_yaw = float(getattr(spread, "drop_yaw_deg", 90.0))
+            drop_quat, drop_ok, drop_reason = self._select_spread_quat(
+                dx, dy, drop_z, pick_quat,
+                desired_base_yaw_deg=drop_yaw,
+                opening_mm=preopen_mm,
+                color=target_color,
+                current_wrist3_rad=pick_w3,
+                block_angle_deg=None,
+                allow_fallback=False,
+            )
+            if not drop_ok:
+                return StageResult(ok=False, reason=f"spread drop refused: {drop_reason}", error_kind="wall_clearance", elapsed_s=time.monotonic() - t0)
+
+            # M2/M3 guard: verify jaws are empty BEFORE pre-opening over source_bin!
+            ok_empty_start, empty_start_note = self._check_jaws_empty_before_wide_open(
+                stop_event, context="spread_source_above"
+            )
+            if not ok_empty_start:
+                return StageResult(
+                    ok=False,
+                    reason=empty_start_note,
+                    error_kind="jaws_occupied_at_start",
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # 1) Pre-open (with readback verify >= preopen - 3 mm), approach, guarded descend, grasp, Step A/B/C verify
+            ok_pre, pre_w, pre_rsn = self._command_gripper_mm(
+                preopen_mm, stop_event=stop_event, verify_open_tol_mm=3.0
+            )
+            if not ok_pre:
+                return StageResult(
+                    ok=False,
+                    reason=f"spread pre-open verification failed: {pre_rsn}",
+                    error_kind="gripper_preopen_failed",
+                    last_gripper_width_m=pre_w,
+                    elapsed_s=time.monotonic() - t0,
+                )
+            self._safe_move_l([px, py, max(grasp_z + self.approach_height_m, transit_z)], pick_quat, stop_event,
+                              opening_mm=preopen_mm, color=target_color, label="spread pick approach")
+            desc_ok, desc_reason = self._guarded_descend(
+                [px, py, grasp_z], pick_quat, stop_event, opening_mm=preopen_mm, color=target_color
+            )
+            if not desc_ok:
+                if not self.dry_run_motions:
+                    self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=desc_reason,
+                    error_kind="descent_contact",
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            self._check_not_stopped(stop_event)
+            close_stop_mm = self.close_stop_actual_mm(target_color, width_mm=grasp_w_mm)
+            close_cmd_m = self.close_stop_command_m(target_color, width_mm=grasp_w_mm)
+            bottom_slot = None
+            if self.dry_run_motions:
+                self._planned_motions.append(
+                    f"dry-run: spread gripper_move(close={close_cmd_m:.4f} m <- {close_stop_mm:.1f} mm, force={self.gripper_force_n})"
+                )
+                held_width = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
+                ok_grasp, note_grasp = True, "dry-run ok"
+            else:
+                # Force-limited partial close to w_block - 7 mm (not empty_close_m!) so tips stay >= +1 mm above
+                # bin floor even on a miss while stalling cleanly on a held block.
+                self.cell.gripper_move(close_cmd_m, self.gripper_force_n)
+                gs = self.cell.gripper_state()
+                held_width = gs.get("width") if isinstance(gs, dict) else None
+                if self.use_cam2_grasp_verify:
+                    bottom_bgr = self._capture_cam2_held_bgr(stop_event)
+                    bottom_slot = assess_held_slot_cam2(bottom_bgr, target_color, stage="bottom")
+                    ok_grasp, note_grasp = True, f"bottom_slot(occ={bottom_slot.occupied}, frac={bottom_slot.frac:.2f})"
+                else:
+                    ok_grasp, note_grasp = self.check_grasp_width(held_width, color=target_color)
+
+            # Step A verification: BEFORE lifting out of bin
+            if not ok_grasp:
+                self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"spread missed grasp after close: {held_width} ({note_grasp})",
+                    error_kind="missed_grasp",
+                    min_gripper_width_m=held_width,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if not self.dry_run_motions:
+                self._invalidate_empty_jaw_ref(self.source_pose)
+
+            lift_tip_rise: float | None = None
+            lift_tip_floor: float | None = None
+            if self.gripper_calib.has_width_map:
+                if held_width is not None and math.isfinite(float(held_width)):
+                    actual_held_mm = self.gripper_calib.actual_mm_for_reading_m(float(held_width))
+                else:
+                    actual_held_mm = close_stop_mm
+                lift_tip_rise = min(0.013, max(0.0, self.gripper_calib.delta_m(actual_held_mm)))
+                if lift_tip_rise > 0.0:
+                    lift_tip_floor = MIN_CLOSE_STOP_FLOOR_CLEARANCE_M
+
+            # Step B: +3 cm straight-up test lift & 3-state cam2 held-block verification (M1) BEFORE transiting
+            test_lift_z = min(transit_z, grasp_z + 0.030)
+            self._safe_move_l(
+                [px, py, test_lift_z],
+                pick_quat,
+                stop_event,
+                opening_mm=preopen_mm,
+                color=target_color,
+                monotonic_z_dir="up",
+                label="spread +3cm test lift",
+                gripper_tip_rise_m=lift_tip_rise,
+                min_fingertip_floor_m=lift_tip_floor,
+            )
+            if self.dry_run_motions:
+                w_lift3 = held_width
+                ok_b, note_b = True, "dry-run ok"
+            elif self.use_cam2_grasp_verify:
+                gs_b = self.cell.gripper_state()
+                w_lift3 = gs_b.get("width") if isinstance(gs_b, dict) else None
+                lift_bgr = self._capture_cam2_held_bgr(stop_event)
+                cam_status, note_b = classify_held_block_cam2(bottom_slot, lift_bgr, target_color, stage="after_lift")
+                if cam_status == "uncertain":
+                    # M1 safety invariant: NEVER open jaws on unreadable/uncertain cam2!
+                    return StageResult(
+                        ok=False,
+                        reason=f"spread cam2 held-block verification uncertain after lift: {note_b}",
+                        error_kind="cam2_verify_failed",
+                        min_gripper_width_m=held_width,
+                        last_gripper_width_m=w_lift3,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                ok_b = cam_status == "held"
+            else:
+                gs_b = self.cell.gripper_state()
+                w_lift3 = gs_b.get("width") if isinstance(gs_b, dict) else None
+                ok_b, note_b = self.check_grasp_width(w_lift3, color=target_color)
+            if not ok_b:
+                # Only open here when explicitly confirmed empty (at low +3cm test lift height)
+                self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+                self.lift_straight_up(transit_z, stop_event=stop_event)
+                return StageResult(
+                    ok=False,
+                    reason=f"spread dropped block on +3cm test lift: {w_lift3} ({note_b})",
+                    error_kind="dropped_on_lift",
+                    min_gripper_width_m=w_lift3,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if test_lift_z < transit_z - 1e-4:
+                self._safe_move_l(
+                    [px, py, transit_z],
+                    pick_quat,
+                    stop_event,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    monotonic_z_dir="up",
+                    label="spread post-grasp lift",
+                    gripper_tip_rise_m=lift_tip_rise,
+                    min_fingertip_floor_m=lift_tip_floor,
+                )
+
+            # 2) Transit above rim to emptiest drop spot, Step C 3-state cam2 pre-release verify BEFORE descending
+            self._safe_move_l([dx, dy, transit_z], drop_quat, stop_event,
+                              opening_mm=preopen_mm, color=target_color, label="spread transit to drop")
+            if self.dry_run_motions:
+                w_dest = w_lift3
+                ok_c, note_c = True, "dry-run ok"
+            elif self.use_cam2_grasp_verify:
+                gs_c = self.cell.gripper_state()
+                w_dest = gs_c.get("width") if isinstance(gs_c, dict) else None
+                dest_bgr = self._capture_cam2_held_bgr(stop_event)
+                dest_status, note_c = classify_held_block_cam2(bottom_slot, dest_bgr, target_color, stage="before_release")
+                if dest_status == "uncertain":
+                    # NEVER open jaws at transit_z (0.262 m)!
+                    return StageResult(
+                        ok=False,
+                        reason=f"spread cam2 held-block verification uncertain before release: {note_c}",
+                        error_kind="cam2_verify_failed",
+                        min_gripper_width_m=held_width,
+                        last_gripper_width_m=w_dest,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+                ok_c = dest_status == "held"
+            else:
+                gs_c = self.cell.gripper_state()
+                w_dest = gs_c.get("width") if isinstance(gs_c, dict) else None
+                ok_c, note_c = self.check_grasp_width(w_dest, color=target_color)
+            if not ok_c:
+                # M1/M2 safety invariant: NEVER open jaws at transit_z (0.262 m) on dropped_in_transit!
+                return StageResult(
+                    ok=False,
+                    reason=f"spread dropped block in transit: {w_dest} ({note_c})",
+                    error_kind="dropped_in_transit",
+                    min_gripper_width_m=w_dest,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            # Release low (~15 mm tips above floor.z_at) via _command_gripper_mm(preopen_mm) — NEVER full open!
+            self._safe_move_l([dx, dy, drop_z], drop_quat, stop_event,
+                              opening_mm=preopen_mm, color=target_color, monotonic_z_dir="down", label="spread low release descent")
+
+            self._command_gripper_mm(preopen_mm, stop_event=stop_event)
+            if self.dry_run_motions:
+                after_width = self.gripper_calib.reading_m_for_actual_mm(preopen_mm)
+            else:
+                gs_after = self.cell.gripper_state()
+                after_width = gs_after.get("width") if isinstance(gs_after, dict) else None
+                self._invalidate_empty_jaw_ref(self.source_pose)
+
+            self._safe_move_l([dx, dy, transit_z], drop_quat, stop_event,
+                              opening_mm=preopen_mm, color=target_color, monotonic_z_dir="up", label="spread post-release lift")
+
+            # M7/M8 post-release cam2 empty-jaw verification (catches blocks hooked on pink tips)
+            if not self.dry_run_motions and self.use_cam2_grasp_verify:
+                post_bgr = self._capture_cam2_held_bgr(stop_event)
+                empty_ok, empty_note = verify_jaws_empty_cam2(
+                    post_bgr, empty_ref_bgr=None, color=target_color, held_ref=bottom_slot
+                )
+                if not empty_ok:
+                    return StageResult(
+                        ok=False,
+                        reason=f"spread post-release jaws not empty: {empty_note}",
+                        error_kind="block_stuck_on_tip",
+                        min_gripper_width_m=held_width,
+                        last_gripper_width_m=after_width,
+                        elapsed_s=time.monotonic() - t0,
+                    )
+
+            min_reopen_reading_m = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm + 4.0)
+            reopened = after_width is not None and float(after_width) >= min_reopen_reading_m
+            return StageResult(
+                ok=reopened,
+                reason=f"spread_pick_drop complete ({spread.reason})" if reopened else f"spread gripper did not reopen ({after_width})",
+                min_gripper_width_m=held_width,
+                last_gripper_width_m=after_width,
+                steps=8,
+                elapsed_s=time.monotonic() - t0,
+            )
+        except Exception as exc:
+            if self._soft_stopped.is_set() or stop_event.is_set():
+                return StageResult(
+                    ok=False,
+                    reason=f"spread_pick_drop stopped: {exc}",
+                    error_kind="stopped",
+                    elapsed_s=time.monotonic() - t0,
+                )
+            self.emergency_stop()
+            return StageResult(
+                ok=False,
+                reason=f"spread_pick_drop failed (E-STOP latched): {exc}",
+                error_kind="estopped",
+                elapsed_s=time.monotonic() - t0,
+            )
 
     def soft_stop(self) -> str:
         """Stop active motion without latching E-STOP; aborts any in-flight go_home/_move_pose RPC."""
