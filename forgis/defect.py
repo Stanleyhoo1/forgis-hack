@@ -75,14 +75,34 @@ NORM_STD_FLOOR = 8.0  # grey levels: a near-uniform (closed) face isn't blown up
 
 # ----- segmentation ------------------------------------------------------------------------------------------------
 
+_COLOR_ALIASES: dict[str, str] = {
+    "blue": "blue",
+    "black": "black",
+    "beige": "beige",
+    "grey": "beige",
+    "gray": "beige",
+}
+
+
+def _normalize_expected_color(color: str | None) -> str | None:
+    """Normalize an optional expected block colour (mapping grey/gray -> beige); return None if unset/unknown."""
+    if not color:
+        return None
+    return _COLOR_ALIASES.get(str(color).strip().lower())
+
+
 def colour_masks(bgr: np.ndarray) -> dict[str, np.ndarray]:
-    """Per-colour boolean masks: forgis.fallback_pick.detect_blocks' HSV thresholds, beige slightly wider."""
+    """Per-colour boolean masks: forgis.fallback_pick.detect_blocks' HSV thresholds, beige slightly wider.
+
+    Black excludes saturated blue (S >= 110) so dark shadowed sides of a blue RS PRO never form a black blob,
+    while preserving cool-LED-tinted black plastic pixels (H 92..138, S 55..106) inside real black blocks."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     glare = (v > 248) & (s < 25)
+    strong_blue = (h >= 92) & (h <= 138) & (s >= 110) & (v >= 35)
     return {
         "blue": (h >= 92) & (h <= 138) & (s >= 55) & (v >= 35) & ~glare,
-        "black": (v <= 68) & (s <= 120) & ~glare,
+        "black": (v <= 68) & (s <= 120) & ~strong_blue & ~glare,
         # beige slightly wider than detect_blocks (h 10-38, s <= 135, v <= 246): a lit closed face reaches v ~250
         "beige": (h >= 8) & (h <= 40) & (s >= 22) & (s <= 140) & (v >= 115) & (v <= 250) & ~glare,
     }
@@ -99,8 +119,12 @@ class Block:
 
 
 def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_frac: float = 0.003,
-               max_area_frac: float = 0.12) -> Block | None:
+               max_area_frac: float = 0.12, expected_color: str | None = None) -> Block | None:
     """The block whose silhouette is nearest the image centre (the hover centres cam2 over its target).
+
+    When ``expected_color`` is set and valid (blue/black/beige, with grey/gray -> beige), restricts the contour
+    search to that colour so a closer neighbour of another colour in a crowded bin cannot steal the inspection,
+    while still scoring ``color_conf`` against all three colour masks.
 
     At the hover (camera ~26 cm over the block) a block covers ~2-4 % of the centre crop; blobs over 12 % are the
     bin's shadowed floor or the gripper's black parts (seen on the cell, 2026-12-12), not a block."""
@@ -108,10 +132,12 @@ def find_block(bgr: np.ndarray, max_center_dist_frac: float = 0.35, min_area_fra
         return None
     h, w = bgr.shape[:2]
     masks = colour_masks(bgr)
+    target_color = _normalize_expected_color(expected_color)
+    search_items = ((target_color, masks[target_color]),) if target_color is not None else masks.items()
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     cx0, cy0 = w / 2.0, h / 2.0
     best: tuple[float, str, np.ndarray] | None = None
-    for color, m in masks.items():
+    for color, m in search_items:
         mu8 = m.astype(np.uint8) * 255
         # CLOSE before OPEN: the beige WTN 4's open face is thin walls + metal + gaps, and opening first shreds it
         # below min_area (0/5 beige found on the cell, 2026-12-12; 36/36 shots right with this order)
@@ -336,14 +362,18 @@ def load_model(path: Path | None = None) -> InspectorModel:
 
 # ----- the verdict -------------------------------------------------------------------------------------------------
 
-def inspect(bgr: np.ndarray, model: InspectorModel | None = None) -> dict[str, Any]:
+def inspect(bgr: np.ndarray, model: InspectorModel | None = None,
+            expected_color: str | None = None) -> dict[str, Any]:
     """CompositeInspector's defect_fn: a dict with color, intact, confidence, face, anomaly_score,
     anomaly_threshold, outline_ok, defect_reason, explanation, source."""
     model = model or load_model()
-    block = find_block(bgr)
+    target_color = _normalize_expected_color(expected_color)
+    block = find_block(bgr, expected_color=target_color)
     if block is None:
+        reason = (f"no {target_color} block found near the image centre (fail-closed)"
+                  if target_color else "no block found near the image centre (fail-closed)")
         return {"color": None, "intact": False, "confidence": 0.0, "face": "unknown", "outline_ok": False,
-                "defect_reason": "no block found near the image centre (fail-closed)", "source": "forgis.defect"}
+                "defect_reason": reason, "source": "forgis.defect"}
     ff = face_features(bgr, block)
     face, face_conf = model.face(block.color, ff)
     key = f"{block.color}_{face}"
@@ -580,10 +610,11 @@ def evaluate(samples: Sequence[Sample], model: InspectorModel) -> list[str]:
     return lines
 
 
-def debug_image(bgr: np.ndarray, model: InspectorModel | None = None) -> np.ndarray:
-    v = inspect(bgr, model)
+def debug_image(bgr: np.ndarray, model: InspectorModel | None = None,
+                expected_color: str | None = None) -> np.ndarray:
+    v = inspect(bgr, model, expected_color=expected_color)
     out = bgr.copy()
-    block = find_block(bgr)
+    block = find_block(bgr, expected_color=expected_color)
     if block is not None:
         cv2.drawContours(out, [block.contour], -1, (0, 255, 0) if v.get("intact") else (0, 0, 255), 2)
     text = f"{v.get('color')} {v.get('face')} {'INTACT' if v.get('intact') else 'REJECT'} {v.get('confidence', 0):.2f}"

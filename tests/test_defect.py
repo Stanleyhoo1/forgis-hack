@@ -20,7 +20,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from forgis import defect  # noqa: E402
-from forgis.inspector import CompositeInspector  # noqa: E402
+from forgis.inspector import CompositeInspector, CosmosReason2Inspector  # noqa: E402
+from forgis.kit_state import InspectionVerdict  # noqa: E402
 from synth_blocks import render  # noqa: E402
 
 
@@ -209,6 +210,122 @@ class CompositeInspectorHookTest(unittest.TestCase):
         self.assertEqual((verdict.color, verdict.face), ("blue", "open"))
         self.assertFalse(verdict.intact)  # no model: fail-closed
         self.assertEqual(verdict.source, "forgis.defect")
+
+    @staticmethod
+    def _crowded_blue_and_black_crop() -> np.ndarray:
+        """666x499 hover crop with a closer black neighbour (dy=+18 px) and a slightly offset blue target (dy=-95 px)."""
+        img = np.full((499, 666, 3), 128, np.uint8)
+        # Closer black block near centre (333, 267)
+        cv2.rectangle(img, (285, 225), (381, 309), (32, 32, 34), -1)
+        # Target blue block slightly above centre (333, 154) — still well within max_center_dist_frac=0.35 (174 px)
+        cv2.rectangle(img, (285, 112), (381, 196), (195, 85, 25), -1)
+        return img
+
+    def test_expected_color_picks_target_over_closer_neighbour_and_normalizes_aliases(self) -> None:
+        crowded = self._crowded_blue_and_black_crop()
+        # Default expected_color=None picks the closer black neighbour
+        blk_any = defect.find_block(crowded)
+        self.assertIsNotNone(blk_any)
+        self.assertEqual(blk_any.color, "black")
+
+        # expected_color="blue" picks the blue target instead of the closer black neighbour
+        blk_blue = defect.find_block(crowded, expected_color="blue")
+        self.assertIsNotNone(blk_blue)
+        self.assertEqual(blk_blue.color, "blue")
+        self.assertGreater(blk_blue.color_conf, 0.85)
+        self.assertLess(blk_blue.center[1], blk_any.center[1])
+
+        v_blue = defect.inspect(crowded, defect.InspectorModel(), expected_color="blue")
+        self.assertEqual(v_blue["color"], "blue")
+
+        # Missing expected colour fails closed and normalizes gray/grey -> beige
+        self.assertIsNone(defect.find_block(crowded, expected_color="gray"))
+        v_miss = defect.inspect(crowded, defect.InspectorModel(), expected_color="grey")
+        self.assertIsNone(v_miss["color"])
+        self.assertFalse(v_miss["intact"])
+        self.assertIn("no beige block found", v_miss["defect_reason"])
+
+        # Crowded beige offset from a closer blue block: grey/gray alias finds beige
+        img_bg = np.full((499, 666, 3), 120, np.uint8)
+        cv2.rectangle(img_bg, (285, 220), (381, 304), (195, 85, 25), -1)  # closer blue
+        cv2.rectangle(img_bg, (285, 105), (381, 189), (150, 190, 215), -1)  # offset beige
+        self.assertEqual(defect.find_block(img_bg).color, "blue")
+        for alias in ("beige", "grey", "gray", "GREY"):
+            blk = defect.find_block(img_bg, expected_color=alias)
+            self.assertIsNotNone(blk, alias)
+            self.assertEqual(blk.color, "beige", alias)
+
+    def test_strong_blue_excluded_from_black_without_eroding_cool_led_black(self) -> None:
+        # Patch 1: dark saturated shadowed blue (HSV H=112, S=150, V=50) -> blue, NOT black
+        hsv_dark_blue = np.full((499, 666, 3), (0, 0, 128), np.uint8)
+        hsv_dark_blue[200:300, 280:386] = (112, 150, 50)
+        bgr_dark_blue = cv2.cvtColor(hsv_dark_blue, cv2.COLOR_HSV2BGR)
+        masks_db = defect.colour_masks(bgr_dark_blue)
+        self.assertGreater(int(np.count_nonzero(masks_db["blue"][200:300, 280:386])), 9000)
+        self.assertEqual(int(np.count_nonzero(masks_db["black"][200:300, 280:386])), 0)
+        self.assertIsNone(defect.find_block(bgr_dark_blue, expected_color="black"))
+
+        # Patch 2: cool-LED-tinted real black plastic (HSV H=118, S=70, V=40) -> STILL in black mask!
+        hsv_cool_blk = np.full((499, 666, 3), (0, 0, 128), np.uint8)
+        hsv_cool_blk[200:300, 280:386] = (118, 70, 40)
+        bgr_cool_blk = cv2.cvtColor(hsv_cool_blk, cv2.COLOR_HSV2BGR)
+        masks_cb = defect.colour_masks(bgr_cool_blk)
+        self.assertGreater(int(np.count_nonzero(masks_cb["black"][200:300, 280:386])), 9000)
+        blk = defect.find_block(bgr_cool_blk, expected_color="black")
+        self.assertIsNotNone(blk)
+        self.assertEqual(blk.color, "black")
+
+    def test_composite_inspector_forwards_expected_color_and_supports_one_arg_defect_fn(self) -> None:
+        crowded = self._crowded_blue_and_black_crop()
+        full = np.full((768, 1024, 3), 128, np.uint8)
+        h, w = crowded.shape[:2]
+        full[(768 - h) // 2:(768 - h) // 2 + h, (1024 - w) // 2:(1024 - w) // 2 + w] = crowded
+        ok, jpg = cv2.imencode(".jpg", full, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        self.assertTrue(ok)
+        jpg_bytes = jpg.tobytes()
+
+        # 1. Forwards expected_color to forgis.defect.inspect (picks blue instead of closer black)
+        comp = CompositeInspector(
+            defect_fn=lambda bgr, expected_color=None: defect.inspect(
+                bgr, defect.InspectorModel(), expected_color=expected_color
+            )
+        )
+        v_any = comp.inspect(jpg_bytes)
+        v_blue = comp.inspect(jpg_bytes, expected_color="blue")
+        self.assertEqual(v_any.color, "black")
+        self.assertEqual(v_blue.color, "blue")
+
+        # 2. When expected_color is missing in the crop, base.color stays None and explainer gets expected_color hint
+        seen_hints: list[str | None] = []
+
+        class _StubCosmos(CosmosReason2Inspector):
+            def inspect(self, image_jpeg: bytes, *, color_hint: str | None = None) -> InspectionVerdict:
+                seen_hints.append(color_hint)
+                return InspectionVerdict(color_hint, False, 0.5, "stub note", source="cosmos-reason2")
+
+        comp_expl = CompositeInspector(
+            defect_fn=lambda bgr, expected_color=None: defect.inspect(
+                bgr, defect.InspectorModel(), expected_color=expected_color
+            ),
+            explainer=_StubCosmos(endpoint_url=""),
+            cosmos_has_vote=False,
+        )
+        v_miss = comp_expl.inspect(jpg_bytes, expected_color="gray")
+        self.assertIsNone(v_miss.color)
+        self.assertFalse(v_miss.intact)
+        self.assertEqual(seen_hints, ["beige"])
+
+        # 3. Backwards-compatible with 1-arg custom defect_fn (does not raise TypeError)
+        called: list[int] = []
+
+        def one_arg_fn(bgr: np.ndarray) -> dict[str, object]:
+            called.append(bgr.shape[0])
+            return {"color": "blue", "intact": True, "confidence": 0.95, "face": "open"}
+
+        v_legacy = CompositeInspector(defect_fn=one_arg_fn).inspect(jpg_bytes, expected_color="blue")
+        self.assertTrue(v_legacy.intact)
+        self.assertEqual(v_legacy.color, "blue")
+        self.assertEqual(len(called), 1)
 
 
 if __name__ == "__main__":
