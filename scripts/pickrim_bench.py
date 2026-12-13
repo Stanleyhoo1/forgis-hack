@@ -1636,8 +1636,8 @@ def nudge_destination(runner, b: dict, others, w3: float, yaw: float):
     grid.sort(key=lambda d: math.dist(d, b["c"]))
     fallback = None
     for d in grid:
-        if math.dist(d, b["c"]) < 0.012:
-            continue
+        if math.dist(d, b["c"]) < 0.02:  # plan_nudge drops drags under 1.5 cm: a spot 12 mm away left NO plan, and the
+            continue                      # last block (7 cm from the east wall, long side at it) stayed (Yubo 08:40)
         if len(others) and int((np.hypot(*(others - np.asarray(d)).T) < 0.035).sum()) >= 5:
             continue
         ev = evaluate_part(runner, dict(b, c=np.asarray(d)), b.get("colour", "blue"), w3, yaw, others)
