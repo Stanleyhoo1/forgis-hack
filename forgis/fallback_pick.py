@@ -154,6 +154,26 @@ GRASP_ALIGN_STEP_DEG = 2.0                    # search resolution for progressiv
 MIN_ALIGN_CORNER_CLEARANCE_MM = 1.5           # jaws must clear rotated block corners by >= 1.5 mm
 STUCK_OPEN_MARGIN_M = 0.005                   # gross stuck-open check after close (> preopen_raw - 5 mm => didn't close)
 
+# Two-phase force-limited close (Yubo 04:05 FINAL spec, #221):
+#   Phase 1 at bottom (grasp_z): force-limited close (60 N RS PRO short / 50 N RS PRO long / 50 N WTN 4) clamped at
+#     w_block - 20 mm (close_stop_command_m -> -0.7 / -1.7 / -0.7 mm soft-tip flex on miss).
+#   Slow initial free-air lift (+2.0 cm @ 0.03 m/s, wall-checked monotonic up): puts 0 mm closed tips >= +13.1..+16.5 mm
+#     in free air above the bin floor; any 1-2 cm slip back into the bin is harmless.
+#   Phase 2 in free air (at grasp_z + 2.0 cm): full force-limited close to 0 mm (command_m_for_actual_mm(0.0) = 0.0148 m)
+#     + ~0.4 s settle; read encoder width: width_held = (reading_m > empty_close_m + 0.008).
+#   Finish lifting straight up to transit_z (>= +15 cm so floor-left blocks clear SLOT_CORE) and combine width_held + cam2:
+#     - "held"      iff width_held is True  AND cam2 == "held"
+#     - "empty"     iff width_held is False AND cam2 == "empty" -> open wide & return recoverable missed_grasp/dropped_on_lift
+#     - "uncertain" on ANY disagreement, cam2 == "uncertain", or unreadable width -> KEEP JAWS CLOSED & halt cam2_verify_failed.
+CLOSE_FORCE_SHORT_N = 60.0                    # RS PRO short (46.5 mm) force-limited close
+CLOSE_FORCE_LONG_N = 50.0                     # RS PRO long (60.0 mm) force-limited close
+CLOSE_FORCE_WTN4_N = 50.0                     # Wieland WTN 4 (beige/grey, 40.9 mm) force-limited close
+TWO_PHASE_FREE_AIR_LIFT_M = 0.020             # +2.0 cm slow free-air lift before Phase 2 full close
+TWO_PHASE_MIN_FREE_AIR_LIFT_M = 0.015         # hard floor so 0 mm closed tips clear bin floor >= +8 mm at Phase 2
+TWO_PHASE_LIFT_SPEED_M_S = 0.03               # slow initial free-air lift speed (m/s)
+TWO_PHASE_SETTLE_S = 0.4                      # Phase 2 full-close settle wait (s, interruptible)
+TWO_PHASE_HELD_MARGIN_M = 0.008               # width_held iff reading_m > empty_close_m + 0.008 (~23.9 mm on real cell)
+
 # Gripper-masked wrist-cam2 held-block verifier constants (#150 calibrated on 125+ real 1024x768 cam2 frames).
 # Excludes both black 2F-140 inner finger links (>=20 px margin even at 0 mm close), bottom linkage (y>=675),
 # floor-left blocks after >= +15 cm lift (y<=380), and reject_above blue box (y<=382).
@@ -2628,6 +2648,35 @@ def verify_held_block_cam2(
     return (status == "held"), reason
 
 
+def combine_two_phase_held_verdict(
+    width_held: bool | None,
+    cam2_status: str,
+    *,
+    width_note: str = "",
+    cam2_note: str = "",
+) -> tuple[str, str]:
+    """Combine Phase-2 free-air encoder width verdict with 3-state wrist-cam2 verdict (Yubo 04:05 FINAL spec).
+
+    Returns `(status, reason)` where `status in ("held", "empty", "uncertain")`:
+      - `"held"`      ONLY if `width_held is True` AND `cam2_status == "held"`.
+      - `"empty"`     ONLY if `width_held is False` AND `cam2_status == "empty"`.
+      - `"uncertain"` on ANY disagreement (`True` vs `"empty"`, `False` vs `"held"`), `cam2_status == "uncertain"`,
+        or unreadable width (`width_held is None`). Callers MUST KEEP JAWS CLOSED and halt fatal `cam2_verify_failed`!
+    """
+    cam_norm = str(cam2_status).strip().lower()
+    w_tag = width_note or ("held" if width_held is True else ("empty" if width_held is False else "unreadable"))
+    c_tag = cam2_note or cam_norm
+    if width_held is None:
+        return "uncertain", f"uncertain(width_unreadable: {w_tag}; cam2={c_tag})"
+    if cam_norm not in ("held", "empty"):
+        return "uncertain", f"uncertain(width={w_tag}; cam2={c_tag})"
+    if width_held and cam_norm == "held":
+        return "held", f"held(width={w_tag}; cam2={c_tag})"
+    if (not width_held) and cam_norm == "empty":
+        return "empty", f"empty(width={w_tag}; cam2={c_tag})"
+    return "uncertain", f"uncertain(disagreement: width={w_tag} vs cam2={c_tag})"
+
+
 def _open_tip_windows(bgr: np.ndarray) -> list[tuple[int, int, int, int, int, int]]:
     """Detect the 2 wide-open pink fingertips in cam2 and return inner next-to-tip windows `(x0, y0, x1, y1, tx0, tx1)`.
 
@@ -2850,6 +2899,14 @@ class FallbackPolicyRunner:
         staging_pose: str = "staging_above",
         gripper_force_n: float = 18.0,
         close_force_n: float = DEFAULT_CLOSE_FORCE_N,
+        use_two_phase_close: bool = True,
+        close_force_short_n: float = CLOSE_FORCE_SHORT_N,
+        close_force_long_n: float = CLOSE_FORCE_LONG_N,
+        close_force_wtn4_n: float = CLOSE_FORCE_WTN4_N,
+        two_phase_lift_m: float = TWO_PHASE_FREE_AIR_LIFT_M,
+        two_phase_lift_speed_m_s: float = TWO_PHASE_LIFT_SPEED_M_S,
+        two_phase_settle_s: float | None = None,
+        two_phase_held_margin_m: float = TWO_PHASE_HELD_MARGIN_M,
         use_cam2_grasp_verify: bool = True,
         use_post_release_empty_check: bool = True,
         settle_s: float = DEFAULT_SETTLE_S,
@@ -2918,9 +2975,34 @@ class FallbackPolicyRunner:
         self.staging_pose = staging_pose
         self.gripper_force_n = float(gripper_force_n)
         self.close_force_n = float(close_force_n)
+        self.use_two_phase_close = bool(use_two_phase_close)
+        self.close_force_short_n = float(close_force_short_n)
+        self.close_force_long_n = float(close_force_long_n)
+        self.close_force_wtn4_n = float(close_force_wtn4_n)
+        tp_lift = _finite_float(two_phase_lift_m, "two_phase_lift_m")
+        if tp_lift < TWO_PHASE_MIN_FREE_AIR_LIFT_M:
+            raise ValueError(
+                f"two_phase_lift_m must be >= {TWO_PHASE_MIN_FREE_AIR_LIFT_M:.3f} m so 0 mm closed tips clear floor, "
+                f"got {two_phase_lift_m!r}"
+            )
+        self.two_phase_lift_m = tp_lift
+        self.two_phase_lift_speed_m_s = min(
+            0.08, max(0.005, _finite_float(two_phase_lift_speed_m_s, "two_phase_lift_speed_m_s"))
+        )
         self.use_cam2_grasp_verify = bool(use_cam2_grasp_verify)
         self.use_post_release_empty_check = bool(use_post_release_empty_check)
         self.settle_s = float(settle_s)
+        if two_phase_settle_s is None:
+            self.two_phase_settle_s = 0.0 if self.settle_s <= 0.0 else TWO_PHASE_SETTLE_S
+        else:
+            tp_set = _finite_float(two_phase_settle_s, "two_phase_settle_s")
+            if tp_set < 0.0:
+                raise ValueError(f"two_phase_settle_s must be >= 0, got {two_phase_settle_s!r}")
+            self.two_phase_settle_s = tp_set
+        tp_margin = _finite_float(two_phase_held_margin_m, "two_phase_held_margin_m")
+        if tp_margin < 0.0:
+            raise ValueError(f"two_phase_held_margin_m must be >= 0, got {two_phase_held_margin_m!r}")
+        self.two_phase_held_margin_m = tp_margin
         self.empty_bin_bgr = empty_bin_bgr
         self.max_hover_redetect_jump_m = float(max_hover_redetect_jump_m)
         self.dry_run_motions = bool(dry_run_motions)
@@ -3313,6 +3395,60 @@ class FallbackPolicyRunner:
         if not self.gripper_calib.has_width_map:
             return float(self.gripper_calib.empty_close_m)
         return self.gripper_calib.command_m_for_actual_mm(self.close_stop_actual_mm(color, width_mm=width_mm))
+
+    def close_force_for_grip(
+        self,
+        color: str | None = None,
+        *,
+        side: str | None = None,
+        width_mm: float | None = None,
+    ) -> float:
+        """Force-limited close force (N) for the current grasp (Yubo 04:05 FINAL spec).
+
+        When `use_two_phase_close=True`:
+          - Wieland WTN 4 (`beige` / `grey` / `gray`): `close_force_wtn4_n` (default 50 N)
+          - RS PRO long axis (`side == "long"` or `width_mm >= 55.0`): `close_force_long_n` (default 50 N)
+          - RS PRO short axis (`blue` / `black` / default): `close_force_short_n` (default 60 N)
+        When `use_two_phase_close=False`: returns `self.close_force_n` (default 40 N).
+        """
+        if not self.use_two_phase_close:
+            return float(self.close_force_n)
+        c = (color or "").strip().lower()
+        if c in ("beige", "grey", "gray"):
+            return float(self.close_force_wtn4_n)
+        s = (side or "").strip().lower()
+        if s == "long":
+            return float(self.close_force_long_n)
+        if s == "short":
+            return float(self.close_force_short_n)
+        if width_mm is not None and math.isfinite(float(width_mm)) and float(width_mm) >= 55.0:
+            return float(self.close_force_long_n)
+        return float(self.close_force_short_n)
+
+    def two_phase_full_close_command_m(self) -> float:
+        """Calibrated Phase-2 free-air full-close command width (m): `command_m_for_actual_mm(0.0)` (~0.0148 m)."""
+        if self.gripper_calib.has_width_map:
+            return float(self.gripper_calib.command_m_for_actual_mm(0.0))
+        return float(self.gripper_calib.empty_close_m)
+
+    def is_two_phase_width_held(self, reading_m: float | None) -> tuple[bool | None, str]:
+        """Classify Phase-2 encoder width reading against `empty_close_m + two_phase_held_margin_m` (default +8 mm).
+
+        Returns `(True, note)` when held (`reading_m > threshold`), `(False, note)` when closed empty
+        (`reading_m <= threshold`), or `(None, note)` when unreadable/non-finite (caller MUST fail closed).
+        """
+        if reading_m is None:
+            return None, "w=None"
+        try:
+            w = float(reading_m)
+        except (TypeError, ValueError):
+            return None, f"w={reading_m!r}"
+        if not math.isfinite(w):
+            return None, f"w={w!r}"
+        thresh = float(self.gripper_calib.empty_close_m) + self.two_phase_held_margin_m
+        if w > thresh:
+            return True, f"held({w * 1000:.1f}mm>{thresh * 1000:.1f}mm)"
+        return False, f"empty({w * 1000:.1f}mm<={thresh * 1000:.1f}mm)"
 
     def check_grasp_width(
         self,
@@ -5643,18 +5779,25 @@ class FallbackPolicyRunner:
                 # Step C wrist-cam2 3-state held-block verification right at rim_above (BEFORE descending to release!).
                 # M2/M3: "uncertain" MUST fail closed (cam2_verify_failed, fatal, jaws closed — NEVER dropped_before_flip!).
                 if wp.name == "transit_over_rim" and self.use_cam2_grasp_verify and not self.dry_run_motions:
+                    gs_rim = self.cell.gripper_state()
+                    w_rim = gs_rim.get("width") if isinstance(gs_rim, dict) else pre_width
                     rim_bgr = self._capture_cam2_held_bgr(stop_event)
                     if eff_ref is not None:
                         cam_status, cam_note = classify_held_block_cam2(eff_ref, rim_bgr, color, stage="before_release")
                     else:
                         cam_status, cam_note = _classify_single_frame_held_cam2(rim_bgr, color, stage="before_release")
+                    if self.use_two_phase_close:
+                        wh_rim, wh_rim_note = self.is_two_phase_width_held(w_rim)
+                        cam_status, cam_note = combine_two_phase_held_verdict(
+                            wh_rim, cam_status, width_note=wh_rim_note, cam2_note=cam_note
+                        )
                     if cam_status == "uncertain":
                         return StageResult(
                             ok=False,
                             reason=f"cam2 held-block verification uncertain/failed over rim ({cam_note})",
                             error_kind="cam2_verify_failed",
                             min_gripper_width_m=min_held,
-                            last_gripper_width_m=pre_width,
+                            last_gripper_width_m=w_rim,
                             elapsed_s=time.monotonic() - t0,
                         )
                     if cam_status != "held":
@@ -5663,7 +5806,7 @@ class FallbackPolicyRunner:
                             reason=f"aborted rim ledge flip: block not held at rim_above ({cam_note})",
                             error_kind="dropped_before_flip",
                             min_gripper_width_m=min_held,
-                            last_gripper_width_m=pre_width,
+                            last_gripper_width_m=w_rim,
                             elapsed_s=time.monotonic() - t0,
                         )
                     rim_cam2_note = f", rim_cam2={cam_note}"
@@ -8045,14 +8188,22 @@ class FallbackPolicyRunner:
                 )
             self._check_not_stopped(stop_event)
             close_cmd_m = self.close_stop_command_m(target_color, width_mm=grasp_w_mm)
+            close_force = self.close_force_for_grip(
+                target_color,
+                side=grasp_plan.side if grasp_plan is not None else None,
+                width_mm=grasp_w_mm,
+            )
+            phase2_z = min(lift_target_z, float(grasp[2]) + self.two_phase_lift_m)
+            phase2_xyz = [float(grasp[0]), float(grasp[1]), phase2_z]
+            full_close_cmd_m = self.two_phase_full_close_command_m()
             if self.dry_run_motions:
                 self._planned_motions.append(
-                    f"dry-run: gripper_move(close={close_cmd_m:.4f} m <- {close_stop_mm:.1f} mm, force={self.close_force_n})"
+                    f"dry-run: gripper_move(close={close_cmd_m:.4f} m <- {close_stop_mm:.1f} mm, force={close_force})"
                 )
                 w_close: float | None = self.gripper_calib.reading_m_for_actual_mm(grasp_w_mm)
                 measured_grasp_tcp_z: float | None = float(grasp_z)
             else:
-                self.cell.gripper_move(close_cmd_m, self.close_force_n)
+                self.cell.gripper_move(close_cmd_m, close_force)
                 gs_a = self.cell.gripper_state()
                 w_close = gs_a.get("width") if isinstance(gs_a, dict) else None
                 st_close = self.cell.state()
@@ -8166,6 +8317,157 @@ class FallbackPolicyRunner:
                 # floor-left block shifts completely out of SLOT_CORE before comparing!
                 if not from_staging:
                     self._invalidate_empty_jaw_ref(self.source_pose)
+                if self.use_two_phase_close:
+                    # Two-phase force-limited close (Yubo 04:05 FINAL spec, #221):
+                    #   1. Slow +2.0 cm initial free-air lift (~0.03 m/s, wall-checked monotonic up): puts 0 mm closed
+                    #      tips >= +13.1..+16.5 mm in free air; any 1-2 cm slip back into bin is harmless.
+                    #   2. Phase 2 full force-limited close (command_m_for_actual_mm(0.0) @ close_force) + settle ->
+                    #      encoder width cleanly drops to empty_close_m (~15.9 mm) on any miss or slip!
+                    #   3. Finish straight-up lift to transit_z (>= +15 cm so floor blocks clear SLOT_CORE) with
+                    #      gripper_tip_rise_m=0.0 (no open-jaw credit needed in free air!) and combine width_held + cam2.
+                    self._safe_move_l(
+                        phase2_xyz,
+                        grasp_quat,
+                        stop_event,
+                        speed=self.two_phase_lift_speed_m_s,
+                        check_walls=pick_check_walls,
+                        opening_mm=preopen_mm,
+                        color=target_color,
+                        monotonic_z_dir="up",
+                        label="post-grasp +2cm free-air lift",
+                        gripper_tip_rise_m=lift_tip_rise,
+                        min_fingertip_floor_m=lift_tip_floor,
+                        should_stop=should_stop,
+                    )
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason="stopped before phase-2 close",
+                            error_kind="stopped",
+                            min_gripper_width_m=w_close,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    self._check_not_stopped(stop_event)
+                    self.cell.gripper_move(full_close_cmd_m, close_force)
+                    if self.two_phase_settle_s > 0.0:
+                        deadline_p2 = time.monotonic() + self.two_phase_settle_s
+                        while time.monotonic() < deadline_p2:
+                            if _stopped():
+                                return StageResult(
+                                    ok=False,
+                                    reason="stopped during phase-2 close settle",
+                                    error_kind="stopped",
+                                    min_gripper_width_m=w_close,
+                                    elapsed_s=time.monotonic() - t0,
+                                )
+                            time.sleep(min(0.02, max(0.0, deadline_p2 - time.monotonic())))
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason="stopped after phase-2 close",
+                            error_kind="stopped",
+                            min_gripper_width_m=w_close,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    gs_p2 = self.cell.gripper_state()
+                    w_phase2 = gs_p2.get("width") if isinstance(gs_p2, dict) else None
+                    wh_p2, wh_p2_note = self.is_two_phase_width_held(w_phase2)
+                    if phase2_z < lift_target_z - 1e-4:
+                        self._safe_move_l(
+                            lift,
+                            grasp_quat,
+                            stop_event,
+                            check_walls=pick_check_walls,
+                            opening_mm=preopen_mm,
+                            color=target_color,
+                            monotonic_z_dir="up",
+                            label="post-grasp lift",
+                            gripper_tip_rise_m=0.0,
+                            min_fingertip_floor_m=None,
+                            should_stop=should_stop,
+                        )
+                    if _stopped():
+                        return StageResult(
+                            ok=False,
+                            reason="stopped after transit lift",
+                            error_kind="stopped",
+                            min_gripper_width_m=w_phase2 if w_phase2 is not None else w_close,
+                            last_gripper_width_m=w_phase2,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    gs_b = self.cell.gripper_state()
+                    w_lift = gs_b.get("width") if isinstance(gs_b, dict) else None
+                    wh_lift, wh_lift_note = self.is_two_phase_width_held(w_lift)
+                    lift_bgr = self._capture_cam2_held_bgr(stop_event)
+                    cam_status, cam2_note = classify_held_block_cam2(
+                        bottom_slot, lift_bgr, target_color, stage="after_lift"
+                    )
+                    if wh_p2 is None or wh_lift is None:
+                        width_held: bool | None = None
+                        width_note = f"p2={wh_p2_note},lift={wh_lift_note}"
+                    elif (not wh_p2) and wh_lift:
+                        width_held = None
+                        width_note = f"inconsistent(p2={wh_p2_note}->lift={wh_lift_note})"
+                    else:
+                        width_held = wh_lift
+                        width_note = wh_lift_note if wh_p2 == wh_lift else f"p2={wh_p2_note}->lift={wh_lift_note}"
+
+                    final_status, combined_note = combine_two_phase_held_verdict(
+                        width_held, cam_status, width_note=width_note, cam2_note=cam2_note
+                    )
+                    w_close_s = f"{float(w_close) * 1000:.1f}mm" if w_close is not None else "None"
+                    w_p2_s = f"{float(w_phase2) * 1000:.1f}mm" if w_phase2 is not None else "None"
+                    w_lift_s = f"{float(w_lift) * 1000:.1f}mm" if w_lift is not None else "None"
+                    ckpt_a = f"close={w_close_s}(ref_frac={bottom_slot.frac:.2f})"
+                    ckpt_b = f"p2={w_p2_s},lift_cam2={cam2_note}(w={w_lift_s})"
+
+                    if final_status == "uncertain":
+                        # Yubo 04:05 + 00:34 safety invariant: NEVER open high over the bin on disagreement or uncertain!
+                        valid_ws_u = [float(w_v) for w_v in (w_close, w_phase2, w_lift) if w_v is not None]
+                        return StageResult(
+                            ok=False,
+                            reason=(
+                                f"two-phase held-block verification uncertain/disagreed after lift "
+                                f"({combined_note}): {ckpt_a}, {ckpt_b}"
+                            ),
+                            error_kind="cam2_verify_failed",
+                            min_gripper_width_m=min(valid_ws_u) if valid_ws_u else w_close,
+                            last_gripper_width_m=w_lift,
+                            steps=6,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    if final_status != "held":
+                        # Both width_held=False AND cam2=="empty" -> safe to open WIDE at transit_z (well above rim)!
+                        self._open_gripper_for_release(preopen_mm, stop_event=stop_event, wide=True)
+                        err_k = "missed_grasp" if not bottom_slot.occupied else "dropped_on_lift"
+                        valid_ws_e = [float(w_v) for w_v in (w_phase2, w_lift) if w_v is not None]
+                        return StageResult(
+                            ok=False,
+                            reason=f"{err_k} confirmed by two-phase width+cam2 after lift ({combined_note}): {ckpt_a}, {ckpt_b}",
+                            error_kind=err_k,
+                            min_gripper_width_m=min(valid_ws_e) if valid_ws_e else w_close,
+                            last_gripper_width_m=w_lift,
+                            steps=6,
+                            elapsed_s=time.monotonic() - t0,
+                        )
+
+                    self._last_held_cam2_ref = bottom_slot
+                    self._last_grasp_checkpoints = (ckpt_a, ckpt_b, w_close, w_lift)
+                    valid_ws = [float(w_v) for w_v in (w_close, w_phase2, w_lift) if w_v is not None]
+                    min_held = min(valid_ws) if valid_ws else w_close
+                    return StageResult(
+                        ok=True,
+                        reason=(
+                            f"grasped and lifted {target_color or 'block'}{side_tag} to transit z={lift_target_z:.3f}m "
+                            f"({ckpt_a}, {ckpt_b})"
+                        ),
+                        min_gripper_width_m=min_held,
+                        last_gripper_width_m=w_lift,
+                        steps=6,
+                        elapsed_s=time.monotonic() - t0,
+                        verified_by_camera=True,
+                    )
+
                 self._safe_move_l(
                     lift,
                     grasp_quat,
@@ -8259,6 +8561,54 @@ class FallbackPolicyRunner:
                     reason="stopped before lift",
                     error_kind="stopped",
                     min_gripper_width_m=w_close,
+                    elapsed_s=time.monotonic() - t0,
+                )
+
+            if self.dry_run_motions and self.use_two_phase_close:
+                self._safe_move_l(
+                    phase2_xyz,
+                    grasp_quat,
+                    stop_event,
+                    speed=self.two_phase_lift_speed_m_s,
+                    check_walls=pick_check_walls,
+                    opening_mm=preopen_mm,
+                    color=target_color,
+                    monotonic_z_dir="up",
+                    label="post-grasp +2cm free-air lift",
+                    gripper_tip_rise_m=lift_tip_rise,
+                    min_fingertip_floor_m=lift_tip_floor,
+                    should_stop=should_stop,
+                )
+                self._planned_motions.append(
+                    f"dry-run: gripper_move(phase2_full_close={full_close_cmd_m:.4f} m <- 0.0 mm, "
+                    f"force={close_force}, settle={self.two_phase_settle_s:.2f}s)"
+                )
+                if phase2_z < lift_target_z - 1e-4:
+                    self._safe_move_l(
+                        lift,
+                        grasp_quat,
+                        stop_event,
+                        check_walls=pick_check_walls,
+                        opening_mm=preopen_mm,
+                        color=target_color,
+                        monotonic_z_dir="up",
+                        label="post-grasp lift",
+                        gripper_tip_rise_m=0.0,
+                        min_fingertip_floor_m=None,
+                        should_stop=should_stop,
+                    )
+                w_lift3: float | None = w_close
+                ckpt_b = f"p2={_fmt_w(w_close, True)},lift_cam2=dry-run"
+                self._last_grasp_checkpoints = (ckpt_a, ckpt_b, w_close, w_lift3)
+                return StageResult(
+                    ok=True,
+                    reason=(
+                        f"grasped and lifted {target_color or 'block'}{side_tag} to transit z={lift_target_z:.3f}m "
+                        f"({ckpt_a}, {ckpt_b})"
+                    ),
+                    min_gripper_width_m=w_close,
+                    last_gripper_width_m=w_lift3,
+                    steps=6,
                     elapsed_s=time.monotonic() - t0,
                 )
 
@@ -8499,6 +8849,11 @@ class FallbackPolicyRunner:
                 w_pre_rel = gs_c.get("width") if isinstance(gs_c, dict) else None
                 dest_bgr = self._capture_cam2_held_bgr(stop_event)
                 dest_status, note_c = classify_held_block_cam2(held_cam2_ref, dest_bgr, target_color, stage="before_release")
+                if self.use_two_phase_close:
+                    wh_dest, wh_dest_note = self.is_two_phase_width_held(w_pre_rel)
+                    dest_status, note_c = combine_two_phase_held_verdict(
+                        wh_dest, dest_status, width_note=wh_dest_note, cam2_note=note_c
+                    )
                 ok_c = dest_status == "held"
                 w_pre_s = f"{float(w_pre_rel) * 1000:.1f}mm" if w_pre_rel is not None else "None"
                 ckpt_c = f"dest_cam2={note_c}(w={w_pre_s})"
