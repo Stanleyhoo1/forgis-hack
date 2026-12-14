@@ -116,3 +116,13 @@ def test_a_dry_run_never_sends_a_stop_to_the_cell():
     proxy.servo_stop()
     proxy.servo_start()
     assert sent == [], sent
+
+
+def test_exit_code_is_zero_only_for_a_normal_ending():
+    """run_opening.sh moves the arm again only on exit 0: a STOP latch, E-STOP, fence refusal or Ctrl-C must not."""
+    for kind in (None, "", "timeout"):
+        assert trial.exit_code_for({"error_kind": kind}) == 0
+    for kind in ("stop_latch", "estopped", "arm_moved", "speed_violation", "fk_violation", "wall_violation",
+                 "invalid_policy_output", "stopped", "protective_stop", "servo_ended", "error"):
+        assert trial.exit_code_for({"error_kind": kind}) == 3
+    assert trial.exit_code_for(None) == 3

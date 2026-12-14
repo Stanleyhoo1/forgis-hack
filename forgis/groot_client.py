@@ -87,6 +87,7 @@ def observation(obs: dict, task: str, open_m: float | None = None, closed_m: flo
     """The cell's observation as GR00T's batched one: video (1, 1, H, W, 3) uint8 RGB, state (1, 1, D) float32.
 
     The gripper state is obs["gripper"] (0..1), else obs["gripper_width"] (m, policy_loop.py's) scaled by open_m/closed_m.
+    obs["target"] (x, y), if given, goes in as state.target (1, 1, 2) float32, for a target-conditioned model.
     With jpeg_quality each video entry is JPEG bytes instead, for scripts/groot_server.py to decode (decode_video).
     """
     missing = [cam for cam in VIDEO if cam not in obs["images"]]
@@ -98,6 +99,8 @@ def observation(obs: dict, task: str, open_m: float | None = None, closed_m: flo
         "single_arm": np.asarray(obs["position"], dtype=np.float32).reshape(1, 1, 6),
         "gripper": np.asarray([gripper_state(obs, open_m, closed_m)], dtype=np.float32).reshape(1, 1, 1),
     }
+    if obs.get("target") is not None:  # a target-conditioned model (forgis.learned_trial.TargetFeed): TCP (x, y), m
+        state["target"] = np.asarray(obs["target"], dtype=np.float32).reshape(1, 1, 2)
     return {"video": video, "state": state, "language": {LANGUAGE_KEY: [[task]]}}
 
 
