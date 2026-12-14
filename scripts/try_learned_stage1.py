@@ -52,7 +52,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
@@ -414,14 +414,23 @@ def main(argv: list[str] | None = None) -> int:
         print("\nCtrl-C: servo stopped", flush=True)
 
     signal.signal(signal.SIGINT, on_sigint)
-    run_trial(
+    rec = run_trial(
         ctrl_cell, estop_cell, policy, args.colour, args.timeout, frame_source=frame_source, cam_cells=cam_cells,
         stop_and_go=not args.continuous, dry_run=args.dry_run, from_here=args.from_here, stop_event=stop_event,
         out_dir=Path(args.out),
         target_xy=args.target, target_from_detector=args.target_from_detector, target_offset=args.target_offset,
         black_cam1=args.black_cam1, slow=args.slow, steps=args.steps,
     )
-    return 0
+    return exit_code_for(rec)
+
+
+NORMAL_ENDINGS = (None, "", "timeout")  # hovered (ok) or the stage-1 timeout ended a quiet hover
+
+
+def exit_code_for(rec: Optional[dict]) -> int:
+    """0 only for a normal ending; 3 for a STOP latch, E-STOP, fence refusal, bad policy output, Ctrl-C or anything
+    else, so a wrapper (groot_target/run_opening.sh) never moves the arm again after a stop."""
+    return 0 if rec is not None and rec.get("error_kind") in NORMAL_ENDINGS else 3
 
 
 if __name__ == "__main__":

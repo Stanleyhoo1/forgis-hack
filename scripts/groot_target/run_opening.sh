@@ -6,7 +6,7 @@
 # (lift it with: $PY scripts/go_home.py). Needs the B3 tunnel on localhost:5581 and the Jetson frame server.
 set -u
 cd "$(dirname "$0")/../.."
-PY="env -u PYTHONPATH /home/yubow/forgis-hack/venv/bin/python"
+PY="${FORGIS_PY:-env -u PYTHONPATH /home/yubow/forgis-hack/venv/bin/python}"  # override with FORGIS_PY
 FRAMES=http://192.168.252.41:5570
 trap 'echo; echo "!! interrupted: the arm stays where it is. Lift + home: $PY scripts/go_home.py"; exit 130' INT
 
@@ -32,7 +32,10 @@ $PY scripts/try_learned_stage1.py --colour "$colour" --groot-port 5581 --frame-s
   | grep --line-buffered -v -i token | grep --line-buffered -E "moved to home|^chunk [0-9]+:|fence|wall|refus|result:|TCP ends|E-STOP|rror" \
   | sed -u -E 's/ -> \[4\].*-> \[12\]/ -> [12]/'
 rc=${PIPESTATUS[0]}
-[ "$rc" -ge 128 ] && { echo "!! GR00T interrupted: the arm stays where it is"; exit 130; }
+if [ "$rc" -ne 0 ]; then  # STOP latch, E-STOP, fence refusal, bad output, Ctrl-C...: never move again on our own
+  echo "!! GR00T did not end normally (exit $rc): NOT moving further. Check the arm, then lift + home: $PY scripts/go_home.py"
+  exit 4
+fi
 
 echo "== 4/4 lift straight up and home"
 $PY scripts/go_home.py || { echo "!! go_home refused: check the arm (mode ready?)"; exit 1; }

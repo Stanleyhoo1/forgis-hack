@@ -39,10 +39,11 @@ python scripts/try_learned_stage1.py --colour blue --groot-port 5581 \
 ```
 Survey the block from `source_above`. From home, main's detector reads the whole bin as a black block.
 
-## Not safe yet for the demo
-- **There is no bin-wall check in the learned loop.** Only the floor fence (fingertips at base z 0.030) and the speed
-  fence run. With the jaws wide open, a block within ~7 cm of a wall can put a fingertip over the rim, and a settled
-  hover only clears the rim by 0.5-1 cm. Devin's PR #75 adds a wall fence; it is under review.
+## Limits
+- **Bin-wall fence:** PR #75 (`forgis/bin_walls.py`) is merged into this branch and on by default in
+  `LiveCellPolicyRunner`: every sent waypoint is checked against the source-bin walls at the live opening, and a
+  refusal lifts straight up. Still pick targets >= 7 cm from the walls (`pick_target.py` does): a settled hover only
+  clears the rim by 0.5-1 cm.
 - Mid-approach, the model descends 64-83 mm per 16-step chunk (the demos do about 24 mm).
 
 ## Rebuild

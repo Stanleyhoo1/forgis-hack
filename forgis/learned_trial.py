@@ -1,6 +1,6 @@
 """Helpers for scripts/try_learned_stage1.py: a target-conditioned GR00T model, the cell monitor's STOP latch, and the
-first chunk's predicted TCP path. Kept out of forgis/orchestrator.py on purpose: LiveCellPolicyRunner is unchanged and
-all of this wraps its cell and its policy_fn.
+first chunk's predicted TCP path. Kept out of forgis/orchestrator.py on purpose: all of this wraps LiveCellPolicyRunner's cell
+and its policy_fn (the runner itself only gained PR #75's bin-wall fence).
 
 Target conditioning (GR00T model B, gpu-f:5559; config tgt/ur12e_target_config.py): every request carries
 state.target, float32 shape (1, 1, 2), the TCP (x, y) in the base frame (m) where the policy should end its hover.
