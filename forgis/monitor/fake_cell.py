@@ -277,11 +277,9 @@ class FakeCell:
                 raise CellError(f"the arm is {self._mode!r}, not 'ready'")
             self._gripper_target = width
             self._gripper_busy = True
-            self._stopped.clear()      # an earlier STOP doesn't latch (as in _move)
         while True:
             with self._lock:
-                if self._stopped.is_set() or not self._gripper_busy:  # stop() / gripper_stop()
-                    self._gripper_busy = False
+                if not self._gripper_busy:  # only gripper_stop() stops the gripper (stop() is arm-only)
                     return "stopped"
                 d = self._gripper_target - self._gripper_width
                 if abs(d) < 0.002:

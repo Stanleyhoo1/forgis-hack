@@ -131,14 +131,31 @@ camLoop('cam1'); camLoop('cam2');
 /* ---------- motion actions: in-page two-step confirm, never modal ---------- */
 const STOP_BENCH_WARN = ' — Stop the bench / any active script first!';
 const INACTIVE_RUNNER_STATES = new Set(['idle', 'done', 'stopped', 'error']);
+const FALSY_ACTIVE_STRINGS = new Set(['false', '0', 'no', 'off', 'inactive', 'idle', 'done', 'stopped', 'error']);
+function parseActiveFlag(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return (Number.isFinite(val) && val === 0) ? false : true;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (!s) return null;
+    return !FALSY_ACTIVE_STRINGS.has(s);
+  }
+  return !!val;
+}
 function externalRunnerActive(rs) {
-  if (!rs || !rs.present || rs.stale || rs.error || !rs.data) return null;
+  if (!rs || !rs.present) return null;
+  if (rs.parse_error || rs.error) return 'unreadable run_status.json (' + (rs.parse_error || rs.error) + ')';
+  if (rs.stale) return null;
   const rd = rs.data;
+  if (!rd || typeof rd !== 'object') return 'invalid run_status.json';
   const runner = rd.runner || 'external runner';
-  if (rd.active === true) return runner;
-  if (rd.active === false) return null;
+  const act = parseActiveFlag(rd.active);
+  if (act === true) return runner;
+  if (act === false) return null;
   const st = String(rd.stage ?? rd.state ?? '').trim().toLowerCase();
-  return (st && !INACTIVE_RUNNER_STATES.has(st)) ? runner : null;
+  if (!st) return runner;
+  return !INACTIVE_RUNNER_STATES.has(st) ? runner : null;
 }
 const CONFIRM = {
   go_home: 'The ARM will move to home: lift to transit z then joint move at 0.1 rad/s' + STOP_BENCH_WARN,
@@ -177,7 +194,7 @@ function whyNot(act) {
   const mode = st.mode, moving = st.moving;
   if (!snap || !snap.allow_motion) return 'motion is disabled';
   if (snap.motion && snap.motion.busy) return 'another action is running';
-  if (act !== 'freedrive_off') {
+  if (!['freedrive_off', 'recover'].includes(act)) {
     const ext = externalRunnerActive(snap.run_status);
     if (ext) return `external runner '${ext}' is active — stop the bench / any active script first`;
   }
@@ -321,16 +338,33 @@ function render(s) {
     + (s.last_stop ? ` | last STOP (${s.last_stop.reason}): ${s.last_stop.results?.stop ?? ''}` : '');
 
   const rs = s.run_status || {};
+  const advEl = $('run-advisory');
   if ($('run-status')) {
+    const parseErr = rs.parse_error || rs.error;
+    const staleS = rs.stale_s ?? rs.age_s;
     if (!rs.present) {
       $('run-status').textContent = 'Run status unknown (no runner reporting)';
       $('run-stale').classList.add('hidden');
-    } else if (rs.error) {
-      $('run-status').textContent = 'Run status unknown (status error: ' + rs.error + ')';
+      if (advEl) {
+        advEl.textContent = 'Run-status interlock is advisory until a runner writes ~/.forgis/run_status.json with a <10 s heartbeat.';
+        advEl.classList.remove('hidden');
+      }
+    } else if (parseErr) {
+      $('run-status').textContent = 'Run status unknown (unreadable/corrupt — motion blocked: ' + parseErr + ')';
+      $('run-stale').textContent = 'CORRUPT';
       $('run-stale').classList.remove('hidden');
+      if (advEl) {
+        advEl.textContent = 'Fail-closed: fix or remove ~/.forgis/run_status.json and stop any active script first.';
+        advEl.classList.remove('hidden');
+      }
     } else if (rs.stale) {
-      $('run-status').textContent = 'Run status unknown (no runner reporting; stale ' + fmt(rs.age_s, 1) + 's)';
+      $('run-status').textContent = 'Run status unknown (no runner reporting; stale ' + fmt(staleS, 1) + 's)';
+      $('run-stale').textContent = 'STALE';
       $('run-stale').classList.remove('hidden');
+      if (advEl) {
+        advEl.textContent = 'Run-status interlock is advisory until a runner writes ~/.forgis/run_status.json with a <10 s heartbeat.';
+        advEl.classList.remove('hidden');
+      }
     } else {
       const rd = rs.data || {};
       const parts = [];
@@ -341,9 +375,13 @@ function render(s) {
       if (rd.kit_progress) parts.push('kit=' + (typeof rd.kit_progress === 'string' ? rd.kit_progress : JSON.stringify(rd.kit_progress)));
       if (rd.active_block) parts.push('block=' + rd.active_block);
       if (rd.last_verdict) parts.push('verdict=' + rd.last_verdict);
-      if (rs.age_s != null) parts.push('age=' + fmt(rs.age_s, 1) + 's');
+      if (staleS != null) parts.push('age=' + fmt(staleS, 1) + 's');
       $('run-status').textContent = parts.join(' | ') || 'active';
       $('run-stale').classList.add('hidden');
+      if (advEl) {
+        advEl.textContent = 'Live runner heartbeat (<10 s): interlock active.';
+        advEl.classList.remove('hidden');
+      }
     }
   }
   const pbtn = $('run-pause');
@@ -396,7 +434,7 @@ function render(s) {
     let ok = s.allow_motion && !s.motion.busy && !st.moving && !extActive;
     if (['go_home', 'goto_pose', 'gripper_open', 'gripper_close', 'freedrive_on'].includes(a)) ok &&= mode === 'ready';
     if (a === 'freedrive_off') ok = s.allow_motion && mode === 'freedrive';
-    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy && !extActive;
+    if (a === 'recover') ok = s.allow_motion && mode === 'protective_stop' && !s.motion.busy;
     b.disabled = !ok;
   });
 
